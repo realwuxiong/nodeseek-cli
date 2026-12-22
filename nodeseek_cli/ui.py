@@ -12,8 +12,12 @@ from typing import Iterable
 from nodeseek_cli.client import CheckinResult
 from nodeseek_cli.parsers import (
     AccountDashboard,
+    MessageConversation,
+    MessageThread,
+    NotificationItem,
     PostDetail,
     PostSummary,
+    UnreadCounts,
     category_short,
     format_count,
     format_relative_time,
@@ -336,7 +340,9 @@ def render_account_dashboard(dash: AccountDashboard, *, max_entries: int = 20) -
     if u.stardust is not None:
         head += f"  星尘: {u.stardust}"
     if u.unread_count:
-        head += f"  未读: {u.unread_count}"
+        detail_parts = u.unread_counts.summary_parts()
+        unread_suffix = f" ({' · '.join(detail_parts)})" if detail_parts else ""
+        head += f"  🔔 未读: {u.unread_count}{unread_suffix}"
     lines.append(paint(head, Style.GREEN, Style.BOLD))
 
     meta_parts: list[str] = []
@@ -408,4 +414,151 @@ def render_account_dashboard(dash: AccountDashboard, *, max_entries: int = 20) -
 
     lines.append("")
     lines.append(paint("注: 今日发帖/评论数基于 NodeSeek /credit 鸡腿流水统计（超出每日奖励上限的发帖/回帖不计入流水）。", Style.DIM))
+    return "\n".join(lines)
+
+
+def render_notifications_overview(
+    counts: UnreadCounts,
+    *,
+    at_me: list[NotificationItem] | None = None,
+    replies: list[NotificationItem] | None = None,
+    conversations: list[MessageConversation] | None = None,
+    unread_only: bool = False,
+    limit: int = 15,
+    base_url: str = "https://www.nodeseek.com",
+) -> str:
+    width = term_width()
+    sep = paint("═" * width, Style.CYAN)
+    thin = paint("─" * width, Style.GRAY)
+    lines: list[str] = [sep]
+
+    if counts.total > 0:
+        badge = paint(f"● 未读 {counts.total} 条（{counts.summary_text()}）", Style.YELLOW, Style.BOLD)
+    else:
+        badge = paint("✓ 当前全部已读", Style.GREEN)
+    lines.append(f"{paint('🔔 NodeSeek 通知中心', Style.BOLD, Style.CYAN)}  {badge}")
+    lines.append(sep)
+
+    def _slice(seq: list) -> tuple[list, int]:
+        if limit and limit > 0 and len(seq) > limit:
+            return seq[:limit], len(seq) - limit
+        return seq, 0
+
+    if at_me is not None:
+        items = [x for x in at_me if not x.viewed] if unread_only else at_me
+        shown, hidden = _slice(items)
+        lines.append(paint(f"@我（未读 {counts.at_me} · 共 {len(items)} 条）", Style.BOLD, Style.MAGENTA))
+        lines.append(thin)
+        if not shown:
+            lines.append(paint("  （暂无 @我 通知）", Style.DIM))
+        else:
+            for item in shown:
+                dot = paint("●", Style.YELLOW, Style.BOLD) if not item.viewed else paint("○", Style.DIM)
+                rel = format_relative_time(item.created_ts) or item.time_local[:16]
+                floor_s = f"#{item.floor_id}" if item.floor_id else ""
+                title_s = truncate_display(item.title, max(20, width - 36))
+                who = paint(item.commenter_name, Style.GREEN, Style.BOLD if not item.viewed else "")
+                title_p = paint(title_s, Style.BOLD) if not item.viewed else title_s
+                lines.append(
+                    f"  {dot} {who} 在《{title_p}》{paint(floor_s, Style.MAGENTA)} @了你  "
+                    f"{paint(rel, Style.DIM)}"
+                )
+                lines.append(f"    {paint(f'ID:{item.id}  {item.link(base_url)}', Style.GRAY)}")
+            if hidden:
+                lines.append(paint(f"  ... 还有 {hidden} 条（使用 -n 0 显示全部）", Style.DIM))
+        lines.append("")
+
+    if replies is not None:
+        items = [x for x in replies if not x.viewed] if unread_only else replies
+        shown, hidden = _slice(items)
+        lines.append(paint(f"主题回复（未读 {counts.reply} · 共 {len(items)} 条）", Style.BOLD, Style.CYAN))
+        lines.append(thin)
+        if not shown:
+            lines.append(paint("  （暂无主题回复通知）", Style.DIM))
+        else:
+            for item in shown:
+                dot = paint("●", Style.YELLOW, Style.BOLD) if not item.viewed else paint("○", Style.DIM)
+                rel = format_relative_time(item.created_ts) or item.time_local[:16]
+                floor_s = f"#{item.floor_id}" if item.floor_id else ""
+                title_s = truncate_display(item.title, max(20, width - 36))
+                who = paint(item.commenter_name, Style.GREEN, Style.BOLD if not item.viewed else "")
+                title_p = paint(title_s, Style.BOLD) if not item.viewed else title_s
+                lines.append(
+                    f"  {dot} {who} 回复了《{title_p}》{paint(floor_s, Style.MAGENTA)}  "
+                    f"{paint(rel, Style.DIM)}"
+                )
+                lines.append(f"    {paint(f'ID:{item.id}  {item.link(base_url)}', Style.GRAY)}")
+            if hidden:
+                lines.append(paint(f"  ... 还有 {hidden} 条（使用 -n 0 显示全部）", Style.DIM))
+        lines.append("")
+
+    if conversations is not None:
+        convs = [c for c in conversations if not c.viewed] if unread_only else conversations
+        shown, hidden = _slice(convs)
+        lines.append(paint(f"私信 / 系统通知（未读 {counts.message} · 共 {len(convs)} 个会话）", Style.BOLD, Style.BLUE))
+        lines.append(thin)
+        if not shown:
+            lines.append(paint("  （暂无私信或系统通知）", Style.DIM))
+        else:
+            for conv in shown:
+                dot = paint("●", Style.YELLOW, Style.BOLD) if not conv.viewed else paint("○", Style.DIM)
+                rel = format_relative_time(conv.latest_ts) or conv.time_local[:16]
+                who_color = Style.YELLOW if conv.peer_id == 5230 or conv.peer_name == "系统通知" else Style.GREEN
+                who = paint(conv.peer_name, who_color, Style.BOLD if not conv.viewed else "")
+                uid_tag = paint(f"(UID:{conv.peer_id})", Style.DIM)
+                dir_tag = paint("[我] ", Style.DIM) if conv.last_from_me else ""
+                preview = truncate_display(conv.latest_preview or "（空消息）", max(20, width - 12))
+                lines.append(f"  {dot} {who} {uid_tag}  {paint(rel, Style.DIM)}")
+                lines.append(f"    {dir_tag}{paint(preview, Style.BOLD) if not conv.viewed else preview}")
+            if hidden:
+                lines.append(paint(f"  ... 还有 {hidden} 个会话（使用 -n 0 显示全部）", Style.DIM))
+        lines.append("")
+
+    lines.append(
+        paint(
+            "提示: `nodeseek notify talk <UID>` 查看私信对话 · `nodeseek notify read all` 全部已读 · `nodeseek notify watch` 实时提醒",
+            Style.DIM,
+        )
+    )
+    return "\n".join(lines)
+
+
+def render_message_thread(
+    thread: MessageThread,
+    *,
+    my_uid: int | None = None,
+    limit: int = 30,
+) -> str:
+    width = term_width()
+    sep = paint("═" * width, Style.CYAN)
+    thin = paint("─" * width, Style.GRAY)
+    lines: list[str] = [sep]
+
+    rank_s = f"  Lv.{thread.peer_rank}" if thread.peer_rank else ""
+    lines.append(
+        paint(f"💬 与 {thread.peer_name} (UID: {thread.peer_id}{rank_s}) 的对话", Style.BOLD, Style.CYAN)
+    )
+    lines.append(sep)
+
+    msgs = thread.messages[-limit:] if (limit and limit > 0 and len(thread.messages) > limit) else thread.messages
+    if len(thread.messages) > len(msgs):
+        lines.append(paint(f"  （已折叠更早的 {len(thread.messages) - len(msgs)} 条消息，使用 -n 0 查看全部）", Style.DIM))
+        lines.append(thin)
+
+    if not msgs:
+        lines.append(paint("  （暂无消息记录）", Style.DIM))
+    else:
+        for idx, msg in enumerate(msgs):
+            if idx > 0:
+                lines.append(thin)
+            is_me = my_uid is not None and msg.sender_id == my_uid
+            sender_label = paint("我", Style.CYAN, Style.BOLD) if is_me else paint(thread.peer_name, Style.GREEN, Style.BOLD)
+            unread_tag = paint(" [未读]", Style.YELLOW, Style.BOLD) if (not msg.viewed and not is_me) else ""
+            time_s = paint(msg.time_local or msg.created_at, Style.DIM)
+            lines.append(f"  {sender_label}{unread_tag}  {time_s}")
+            lines.extend(_wrap_body(msg.content or "（空消息）", width, indent="    "))
+
+    lines.append("")
+    if thread.peer_id and thread.peer_id != 5230:
+        lines.append(paint(f"回复私信: nodeseek notify send {thread.peer_id} <消息内容>", Style.DIM))
     return "\n".join(lines)

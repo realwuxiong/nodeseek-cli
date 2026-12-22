@@ -16,16 +16,24 @@ from nodeseek_cli.config import Config
 from nodeseek_cli.parsers import (
     AccountDashboard,
     CreditEntry,
+    MessageConversation,
+    MessageThread,
+    NotificationItem,
     PostDetail,
     PostListPage,
     PostSummary,
+    UnreadCounts,
     UserProfile,
     build_account_dashboard,
     extract_user_from_html,
     parse_credit_entries,
+    parse_message_conversations,
+    parse_message_thread,
+    parse_notification_items,
     parse_post_html,
     parse_post_list_html,
     parse_rss_feed,
+    parse_unread_counts,
     parse_user_from_embedded,
 )
 
@@ -494,26 +502,181 @@ class NodeSeekClient:
 
         return all_entries
 
-    def fetch_unread_count(self) -> int | None:
-        url = f"{self.config.base_url}/api/notification/unread-count"
-        try:
-            status, _, body = self._request(
-                url,
-                method="GET",
-                headers=self._base_headers(
-                    include_cookie=True,
-                    extra={"Accept": "application/json, text/plain, */*"},
-                ),
+    def _notification_api_json(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: dict[str, Any] | None = None,
+        action_label: str = "通知操作",
+    ) -> dict[str, Any]:
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                f"未配置 NodeSeek Cookie，无法执行{action_label}。"
+                "请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
             )
-            if status == 200:
-                data = json.loads(body)
-                if isinstance(data, dict) and data.get("success"):
-                    val = data.get("unreadCount")
-                    if isinstance(val, (int, float)):
-                        return int(val)
+        url = f"{self.config.base_url}{path}"
+        extra = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{self.config.base_url}/notification",
+        }
+        data: bytes | None = None
+        if method.upper() == "POST":
+            extra["Origin"] = self.config.base_url
+            if payload is not None:
+                extra["Content-Type"] = "application/json"
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            else:
+                data = b""
+
+        status, resp_headers, body = self._request(
+            url,
+            method=method.upper(),
+            data=data,
+            headers=self._base_headers(include_cookie=True, extra=extra),
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                f"{action_label}触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        if status in (401, 403):
+            raise AuthRequiredError(f"Cookie 已失效或未登录，无法执行{action_label}。")
+        if status != 200:
+            raise NodeSeekError(f"{action_label}失败（HTTP {status}）")
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise NodeSeekError(f"解析{action_label}响应失败: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise NodeSeekError(f"{action_label}返回数据格式异常。")
+        if obj.get("success") is False:
+            msg = str(obj.get("message") or obj.get("msg") or "请求失败").strip()
+            low = msg.lower()
+            if "未登录" in msg or "unauthorized" in low or "user not found" in low:
+                raise AuthRequiredError(f"Cookie 已失效或未登录（{msg}）")
+            raise NodeSeekError(f"{action_label}失败：{msg}")
+        return obj
+
+    def fetch_unread_counts(self) -> UnreadCounts:
+        """Fetch structured unread notification counts from /api/notification/unread-count."""
+        data = self._notification_api_json(
+            "/api/notification/unread-count",
+            method="GET",
+            action_label="获取未读通知数",
+        )
+        return parse_unread_counts(data.get("unreadCount"))
+
+    def fetch_unread_count(self) -> int | None:
+        """Best-effort unread total count (returns None on any error)."""
+        try:
+            return self.fetch_unread_counts().total
         except Exception:
-            pass
-        return None
+            return None
+
+    def fetch_at_me_notifications(self) -> list[NotificationItem]:
+        """Fetch '@我' notifications from /api/notification/at-me/list."""
+        data = self._notification_api_json(
+            "/api/notification/at-me/list",
+            method="GET",
+            action_label="获取 @我 通知",
+        )
+        rows = data.get("data")
+        return parse_notification_items(rows if isinstance(rows, list) else [], kind="at_me")
+
+    def fetch_reply_notifications(self) -> list[NotificationItem]:
+        """Fetch '主题回复' notifications from /api/notification/reply-to-me/list."""
+        data = self._notification_api_json(
+            "/api/notification/reply-to-me/list",
+            method="GET",
+            action_label="获取主题回复通知",
+        )
+        rows = data.get("data")
+        return parse_notification_items(rows if isinstance(rows, list) else [], kind="reply")
+
+    def fetch_message_conversations(self, *, my_uid: int | None = None) -> list[MessageConversation]:
+        """Fetch private message & system notification conversations from /api/notification/message/list."""
+        data = self._notification_api_json(
+            "/api/notification/message/list",
+            method="GET",
+            action_label="获取私信与系统通知列表",
+        )
+        rows = data.get("msgArray")
+        return parse_message_conversations(rows if isinstance(rows, list) else [], my_uid=my_uid)
+
+    def fetch_message_thread(self, peer_uid: int) -> MessageThread:
+        """Fetch full message history with a specific peer (including 系统通知 UID 5230)."""
+        data = self._notification_api_json(
+            f"/api/notification/message/with/{int(peer_uid)}",
+            method="GET",
+            action_label="获取私信对话详情",
+        )
+        return parse_message_thread(data)
+
+    def mark_notifications_read(
+        self,
+        kind: str,
+        ids: list[int] | None = None,
+        *,
+        mark_all: bool = False,
+    ) -> bool:
+        """Mark notifications as read for kind in ('at_me', 'reply', 'message', 'all')."""
+        norm = kind.strip().lower()
+        if norm == "all":
+            if not mark_all:
+                raise NodeSeekError("标记全部类型已读时必须指定 mark_all=True。")
+            for sub_kind in ("at_me", "reply", "message"):
+                self.mark_notifications_read(sub_kind, mark_all=True)
+            return True
+
+        route_map = {
+            "at_me": ("/api/notification/at-me/markViewed", "atMe", "标记 @我 已读"),
+            "at": ("/api/notification/at-me/markViewed", "atMe", "标记 @我 已读"),
+            "reply": ("/api/notification/reply-to-me/markViewed", "replys", "标记主题回复已读"),
+            "message": ("/api/notification/message/markViewed", "messages", "标记私信已读"),
+            "msg": ("/api/notification/message/markViewed", "messages", "标记私信已读"),
+        }
+        entry = route_map.get(norm)
+        if entry is None:
+            raise NodeSeekError(f"不支持的通知类型: {kind}")
+        endpoint, field_name, label = entry
+        if mark_all:
+            self._notification_api_json(f"{endpoint}?all=true", method="POST", payload=None, action_label=label)
+            return True
+        clean_ids = [int(i) for i in (ids or []) if int(i) > 0]
+        if not clean_ids:
+            return True
+        self._notification_api_json(
+            endpoint,
+            method="POST",
+            payload={field_name: clean_ids},
+            action_label=label,
+        )
+        return True
+
+    def send_private_message(
+        self,
+        receiver_uid: int,
+        content: str,
+        *,
+        markdown: bool = True,
+    ) -> tuple[bool, str]:
+        """Send a private message via /api/notification/message/send."""
+        text = content.strip()
+        if not text:
+            raise NodeSeekError("私信内容不能为空。")
+        data = self._notification_api_json(
+            "/api/notification/message/send",
+            method="POST",
+            payload={
+                "receiverUid": int(receiver_uid),
+                "content": text,
+                "markdown": bool(markdown),
+            },
+            action_label="发送私信",
+        )
+        msg = str(data.get("message") or data.get("msg") or "发送成功").strip()
+        return True, msg
 
     def fetch_account_dashboard(
         self,
@@ -535,13 +698,17 @@ class NodeSeekClient:
             if detailed is not None:
                 if detailed.unread_count == 0 and user.unread_count:
                     detailed.unread_count = user.unread_count
+                    detailed.unread_counts = user.unread_counts
                 user = detailed
         except NodeSeekError:
             pass
 
-        unread = self.fetch_unread_count()
-        if unread is not None:
-            user.unread_count = unread
+        try:
+            unread_counts = self.fetch_unread_counts()
+            user.unread_counts = unread_counts
+            user.unread_count = unread_counts.total
+        except NodeSeekError:
+            pass
 
         entries = self.fetch_credit_entries(max_pages=5)
         dash = build_account_dashboard(user, entries)

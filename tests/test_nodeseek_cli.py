@@ -33,21 +33,33 @@ from nodeseek_cli.config import (
     read_cli_logs,
     save_config,
 )
+from nodeseek_cli.cli import build_parser
 from nodeseek_cli.parsers import (
+    MessageConversation,
+    MessageThread,
+    NotificationItem,
     PostDetail,
     PostFloor,
     PostSummary,
+    PrivateMessage,
+    UnreadCounts,
     UserProfile,
     build_account_dashboard,
+    clean_markdown_preview,
     extract_post_id,
     extract_user_from_html,
+    floor_to_page,
     html_to_plain_text,
     normalize_category,
     normalize_sort_by,
     parse_credit_entries,
+    parse_message_conversations,
+    parse_message_thread,
+    parse_notification_items,
     parse_post_html,
     parse_post_list_html,
     parse_rss_feed,
+    parse_unread_counts,
 )
 from nodeseek_cli.tui import (
     ADAPTIVE_THEME,
@@ -60,7 +72,13 @@ from nodeseek_cli.tui import (
     parse_osc11_theme,
     resolve_theme,
 )
-from nodeseek_cli.ui import display_width, pad_display, truncate_display
+from nodeseek_cli.ui import (
+    display_width,
+    pad_display,
+    render_message_thread,
+    render_notifications_overview,
+    truncate_display,
+)
 from nodeseek_cli.updater import (
     UpdateInfo,
     extract_version_from_init,
@@ -622,6 +640,226 @@ class TestUpdater(unittest.TestCase):
 
         cmds = match_slash_commands("/up")
         self.assertTrue(any(c.name == "/update" for c in cmds))
+
+
+class TestNotificationsAndReminders(unittest.TestCase):
+    def test_parse_unread_counts_dict_and_int(self) -> None:
+        uc = parse_unread_counts({"message": 1, "atMe": 2, "reply": 3, "all": 6})
+        self.assertEqual(uc.at_me, 2)
+        self.assertEqual(uc.reply, 3)
+        self.assertEqual(uc.message, 1)
+        self.assertEqual(uc.total, 6)
+        self.assertIn("@我 2", uc.summary_text())
+        self.assertIn("回复 3", uc.summary_text())
+        self.assertIn("私信 1", uc.summary_text())
+
+        uc_int = parse_unread_counts(4)
+        self.assertEqual(uc_int.total, 4)
+
+        # Embedded user HTML with real NodeSeek dict unViewedCount
+        payload = {
+            "user": {
+                "member_id": 72074,
+                "member_name": "demo",
+                "rank": 4,
+                "coin": 100,
+                "unViewedCount": {"message": 1, "atMe": 2, "reply": 0, "all": 3},
+            }
+        }
+        b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        user = extract_user_from_html(f'<script id="temp-script">{b64}</script>')
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertEqual(user.unread_count, 3)
+        self.assertEqual(user.unread_counts.at_me, 2)
+        self.assertEqual(user.unread_counts.message, 1)
+
+    def test_floor_to_page_and_notification_parsers(self) -> None:
+        self.assertEqual(floor_to_page(1), 1)
+        self.assertEqual(floor_to_page(10), 1)
+        self.assertEqual(floor_to_page(11), 2)
+        self.assertEqual(floor_to_page(16), 2)
+        self.assertEqual(floor_to_page(21), 3)
+
+        at_rows = [
+            {
+                "id": 4607352,
+                "viewed": 0,
+                "comment_id": 15239762,
+                "floor_id": 16,
+                "created_at": "2026-12-22T08:55:26.000Z",
+                "commenter_id": 38599,
+                "title": "日区学生活动什么时候结束",
+                "post_id": 1147311,
+                "commenter_name": "rocky",
+            }
+        ]
+        items = parse_notification_items(at_rows, kind="at_me")
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].viewed)
+        self.assertEqual(items[0].page, 2)
+        self.assertEqual(items[0].link(), "https://www.nodeseek.com/post-1147311-2#16")
+
+        msg_rows = [
+            {
+                "receiver_id": 72074,
+                "sender_id": 5230,
+                "max_id": 10075096,
+                "content": "您的 [评论](https://www.nodeseek.com/post-1-1#2) 被用户 [小明](https://www.nodeseek.com/space/2) 投喂鸡腿",
+                "created_at": "2026-12-22T07:27:22.000Z",
+                "viewed": 0,
+                "sender_name": "系统通知",
+                "receiver_name": "me",
+            },
+            {
+                "receiver_id": 99999,
+                "sender_id": 72074,
+                "max_id": 9760074,
+                "content": "你好，还在吗？",
+                "created_at": "2026-12-21T09:00:00.000Z",
+                "viewed": 0,
+                "sender_name": "me",
+                "receiver_name": "alice",
+            },
+        ]
+        convs = parse_message_conversations(msg_rows, my_uid=72074)
+        self.assertEqual(len(convs), 2)
+        self.assertEqual(convs[0].peer_id, 5230)
+        self.assertFalse(convs[0].viewed)
+        self.assertEqual(convs[0].latest_preview, "您的 评论 被用户 小明 投喂鸡腿")
+        self.assertEqual(convs[1].peer_id, 99999)
+        self.assertEqual(convs[1].peer_name, "alice")
+        self.assertTrue(convs[1].last_from_me)
+        self.assertTrue(convs[1].viewed)
+
+        thread = parse_message_thread(
+            {
+                "success": True,
+                "talkTo": {"member_id": 5230, "member_name": "系统通知", "rank": 3},
+                "msgArray": [
+                    {
+                        "id": 1,
+                        "sender_id": 5230,
+                        "receiver_id": 72074,
+                        "viewed": 1,
+                        "content": "第一条系统消息",
+                        "created_at": "2026-12-22T07:00:00.000Z",
+                        "is_markdown": 1,
+                    }
+                ],
+            }
+        )
+        self.assertEqual(thread.peer_name, "系统通知")
+        self.assertEqual(len(thread.messages), 1)
+        self.assertEqual(clean_markdown_preview("[链接](https://a.b)"), "链接")
+
+    def test_cli_ui_and_tui_notifications_and_reminders(self) -> None:
+        counts = UnreadCounts(at_me=1, reply=2, message=1, total=4)
+        at_item = NotificationItem(
+            id=10,
+            kind="at_me",
+            viewed=False,
+            comment_id=100,
+            floor_id=12,
+            post_id=1147311,
+            title="测试通知帖子",
+            commenter_id=20,
+            commenter_name="rocky",
+            time_local="2026-12-22 16:55:26",
+        )
+        conv = MessageConversation(
+            peer_id=5230,
+            peer_name="系统通知",
+            latest_id=999,
+            latest_content="收到投喂",
+            latest_preview="收到投喂",
+            time_local="2026-12-22 15:27:22",
+            viewed=False,
+        )
+        overview = render_notifications_overview(counts, at_me=[at_item], replies=[], conversations=[conv])
+        self.assertIn("未读 4 条", overview)
+        self.assertIn("测试通知帖子", overview)
+        self.assertIn("系统通知", overview)
+
+        thread = MessageThread(
+            peer_id=5230,
+            peer_name="系统通知",
+            messages=[
+                PrivateMessage(
+                    id=1,
+                    sender_id=5230,
+                    receiver_id=72074,
+                    viewed=False,
+                    content="投喂鸡腿通知",
+                    time_local="2026-12-22 15:27:22",
+                )
+            ],
+        )
+        th_out = render_message_thread(thread, my_uid=72074)
+        self.assertIn("投喂鸡腿通知", th_out)
+
+        # CLI argument parser checks
+        parser = build_parser()
+        ns = parser.parse_args(["notify", "-u", "-t", "at"])
+        self.assertIn(ns.notify_action, (None, "list"))
+        self.assertTrue(ns.unread)
+        self.assertEqual(ns.type, "at")
+        ns_list = parser.parse_args(["notify", "list", "-u"])
+        self.assertEqual(ns_list.notify_action, "list")
+        self.assertTrue(ns_list.unread)
+        ns_watch = parser.parse_args(["notify", "watch", "-i", "30", "--desktop"])
+        self.assertEqual(ns_watch.notify_action, "watch")
+        self.assertEqual(ns_watch.interval, 30)
+        self.assertTrue(ns_watch.desktop)
+
+        # TUI slash match, live reminder alerting, header badge, and light-theme readability
+        cmds = match_slash_commands("/no")
+        self.assertTrue(any(c.name == "/notify" for c in cmds))
+
+        app = NodeSeekTUI(theme_override="light")
+        app.cfg.notify_bell = True
+        app.login_status.logged_in = True
+        app.login_status.state = "logged_in"
+        app.login_status.user = UserProfile(member_id=72074, username="alice", rank=4, coin=500)
+
+        # Initial unread triggers startup reminder + bell
+        alerted = app._apply_unread_counts_locked(UnreadCounts(at_me=1, reply=1, message=0, total=2))
+        self.assertTrue(alerted)
+        self.assertTrue(app._pending_bell)
+        self.assertIn("2 条未读通知", app.status_msg)
+        app._pending_bell = False
+
+        # Same count does NOT re-alert
+        alerted_same = app._apply_unread_counts_locked(UnreadCounts(at_me=1, reply=1, message=0, total=2))
+        self.assertFalse(alerted_same)
+        self.assertFalse(app._pending_bell)
+
+        # Increased count triggers new-notification reminder + bell
+        alerted_new = app._apply_unread_counts_locked(UnreadCounts(at_me=2, reply=1, message=1, total=4))
+        self.assertTrue(alerted_new)
+        self.assertTrue(app._pending_bell)
+        self.assertIn("收到 2 条新通知", app.status_msg)
+
+        app.notify_at_me = [at_item]
+        app.notify_conversations = [conv]
+        app.view = "notifications"
+        app._hit_regions = []
+        hdr = app._render_header(100)
+        self.assertIn("4未读", hdr[0])
+        actions_hdr = {r[3] for r in app._hit_regions}
+        self.assertIn("header_notify", actions_hdr)
+        self.assertIn("notify_tab", actions_hdr)
+        self.assertIn("notify_read_all", actions_hdr)
+
+        body = "\n".join(app._render_notifications_view(100, 14))
+        self.assertIn("测试通知帖子", body)
+        self.assertNotIn("\x1b[97m", body)
+
+        app.current_thread = thread
+        app.view = "message_thread"
+        th_body = "\n".join(app._render_message_thread_view(100, 14))
+        self.assertIn("投喂鸡腿通知", th_body)
+        self.assertNotIn("\x1b[97m", th_body)
 
 
 if __name__ == "__main__":

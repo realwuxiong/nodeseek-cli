@@ -50,9 +50,13 @@ from nodeseek_cli.config import (
 from nodeseek_cli.parsers import (
     CATEGORY_LABELS,
     AccountDashboard,
+    MessageConversation,
+    MessageThread,
+    NotificationItem,
     PostDetail,
     PostFloor,
     PostSummary,
+    UnreadCounts,
     UserProfile,
     category_short,
     extract_post_id,
@@ -255,6 +259,12 @@ CATEGORY_TABS: list[tuple[str, str]] = [
     ("expose", "曝光"),
 ]
 
+NOTIFY_TABS: list[tuple[str, str]] = [
+    ("at_me", "@我"),
+    ("reply", "主题回复"),
+    ("message", "私信/系统"),
+]
+
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -268,6 +278,7 @@ class SlashCommand:
 
 
 SLASH_COMMANDS: list[SlashCommand] = [
+    SlashCommand("/notify", "/notify [at|reply|msg|read|bell]", "查看通知中心（@我/回复/私信），支持未读实时提醒与标记已读", aliases=("/notif", "/inbox", "/msg", "/bell")),
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
     SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
     SlashCommand("/reply", "/reply [#楼层] <内容>", "在当前帖子发表评论（帖子页也可直接输入发送）", needs_arg=True, aliases=("/r", "/comment")),
@@ -555,8 +566,10 @@ class NodeSeekTUI:
         self.sort_by: str = norm_sort or self.cfg.effective_sort_by()
 
         # Navigation & data state
-        self.view: str = "list"  # "list" | "post" | "help" | "history" | "login"
+        self.view: str = "list"  # "list" | "post" | "notifications" | "message_thread" | "help" | "history" | "login" | "status" | "autocheckin"
         self.prev_view: str = "list"
+        self._post_return_view: str = "list"
+        self._pending_target_floor: int | None = None
         self.all_posts: list[PostSummary] = []
         self.posts: list[PostSummary] = []
         self.tab_index: int = 0
@@ -587,6 +600,7 @@ class NodeSeekTUI:
         self.mouse_enabled: bool = True
         self._hit_regions: list[tuple[int, int, int, str, Any]] = []  # (row, col_start, col_end, action, data)
         self._last_click_post: tuple[int, float] = (-1, 0.0)
+        self._last_click_notify: tuple[int, float] = (-1, 0.0)
 
         # Auth / Login status & account dashboard
         self.login_status: LoginStatus = LoginStatus(
@@ -599,6 +613,23 @@ class NodeSeekTUI:
         self.auto_checkin_status: AutoCheckinStatus | None = None
         self.auto_checkin_logs: list[str] = []
         self.update_info: UpdateInfo | None = None
+
+        # Notifications & live unread reminders
+        self.unread_counts: UnreadCounts = UnreadCounts()
+        self._unread_initialized: bool = False
+        self._last_unread_poll: float = 0.0
+        self._unread_poll_inflight: bool = False
+        self._pending_bell: bool = False
+        self.notify_tab_idx: int = 0
+        self.notify_at_me: list[NotificationItem] = []
+        self.notify_replies: list[NotificationItem] = []
+        self.notify_conversations: list[MessageConversation] = []
+        self.notify_selected_idx: int = 0
+        self.notify_scroll: int = 0
+        self.current_thread: MessageThread | None = None
+        self.thread_scroll: int = 0
+        self.thread_rendered_lines: list[str] = []
+        self.thread_render_width: int = 0
 
         # Input box state
         self.input_text: str = ""
@@ -696,6 +727,7 @@ class NodeSeekTUI:
                     self.list_source = "web"
                     self.sort_by = page_data.sort_by
                     self._apply_filters()
+                    alerted = False
                     if page_data.current_user is not None:
                         self.login_status = LoginStatus(
                             logged_in=True,
@@ -703,17 +735,22 @@ class NodeSeekTUI:
                             user=page_data.current_user,
                             message=f"已登录: {page_data.current_user.username}",
                         )
+                        alerted = self._apply_unread_counts_locked(
+                            page_data.current_user.unread_counts,
+                            notify_user=True,
+                        )
                     elif self.cfg.effective_cookie():
                         self.login_status = LoginStatus(
                             logged_in=False,
                             state="expired",
                             message="Cookie 已失效或未登录",
                         )
-                    self.status_msg = (
-                        f"已加载「{cat_label}」· {sort_label(self.sort_by)} · "
-                        f"第 {page_data.page}/{page_data.total_pages} 页（共 {len(self.posts)} 篇）"
-                    )
-                    self.status_level = "ok"
+                    if not alerted:
+                        self.status_msg = (
+                            f"已加载「{cat_label}」· {sort_label(self.sort_by)} · "
+                            f"第 {page_data.page}/{page_data.total_pages} 页（共 {len(self.posts)} 篇）"
+                        )
+                        self.status_level = "ok"
                     self._dirty = True
             except CloudflareChallengeError:
                 # Graceful fallback to RSS if main site triggers Cloudflare verification
@@ -745,10 +782,297 @@ class NodeSeekTUI:
 
         self._run_async(f"正在加载主站「{cat_label}」第 {target_page} 页...", task)
 
+    def _apply_unread_counts_locked(self, counts: UnreadCounts, *, notify_user: bool = True) -> bool:
+        """Update cached unread counts (caller must hold self._lock). Returns True if a reminder toast was emitted."""
+        prev_total = self.unread_counts.total
+        first_seen = not self._unread_initialized
+        self.unread_counts = counts
+        self._unread_initialized = True
+        if self.login_status.user is not None:
+            self.login_status.user.unread_counts = counts
+            self.login_status.user.unread_count = counts.total
+
+        if not notify_user:
+            return False
+
+        if first_seen and counts.total > 0:
+            self.status_msg = (
+                f"🔔 你有 {counts.total} 条未读通知（{counts.summary_text()}），"
+                "输入 /notify 或点击顶部 🔔 查看"
+            )
+            self.status_level = "warn"
+            if self.cfg.effective_notify_bell():
+                self._pending_bell = True
+            return True
+
+        if not first_seen and counts.total > prev_total:
+            diff = counts.total - prev_total
+            self.status_msg = (
+                f"🔔 收到 {diff} 条新通知（共 {counts.total} 条未读：{counts.summary_text()}），"
+                "输入 /notify 或点击顶部 🔔 查看"
+            )
+            self.status_level = "warn"
+            if self.cfg.effective_notify_bell():
+                self._pending_bell = True
+            return True
+
+        return False
+
+    def poll_unread_async(self) -> None:
+        """Lightweight background unread-count poll for live notification reminders."""
+        if not self.cfg.effective_cookie():
+            return
+        with self._lock:
+            if self._unread_poll_inflight:
+                return
+            self._unread_poll_inflight = True
+            self._last_unread_poll = time.monotonic()
+
+        def worker() -> None:
+            refresh_view = False
+            try:
+                counts = self.client.fetch_unread_counts()
+                with self._lock:
+                    prev_total = self.unread_counts.total
+                    alerted = self._apply_unread_counts_locked(counts, notify_user=True)
+                    if alerted or counts.total != prev_total:
+                        self._dirty = True
+                        if alerted and self.view == "notifications":
+                            refresh_view = True
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._unread_poll_inflight = False
+            if refresh_view:
+                self.open_notifications_async(open_view=False, auto_pick_unread=False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _active_notify_items(self) -> list[Any]:
+        slug = NOTIFY_TABS[self.notify_tab_idx][0]
+        if slug == "at_me":
+            return self.notify_at_me
+        if slug == "reply":
+            return self.notify_replies
+        return self.notify_conversations
+
+    def _clamp_notify_selection(self) -> None:
+        items = self._active_notify_items()
+        if items:
+            self.notify_selected_idx = max(0, min(self.notify_selected_idx, len(items) - 1))
+        else:
+            self.notify_selected_idx = 0
+            self.notify_scroll = 0
+
+    def open_notifications_async(
+        self,
+        *,
+        tab: str | None = None,
+        open_view: bool = True,
+        auto_pick_unread: bool = True,
+    ) -> None:
+        if not self.cfg.effective_cookie():
+            self._set_status("请先使用 /login 配置登录 Cookie 后再查看通知。", "warn")
+            return
+
+        tab_idx_override: int | None = None
+        if tab:
+            low = tab.lower().strip()
+            if low in ("at", "at_me", "@", "@我"):
+                tab_idx_override = 0
+            elif low in ("reply", "replies", "回复", "主题回复"):
+                tab_idx_override = 1
+            elif low in ("msg", "message", "messages", "dm", "私信", "系统"):
+                tab_idx_override = 2
+
+        if open_view:
+            if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread"):
+                self.prev_view = self.view
+            self.view = "notifications"
+            if tab_idx_override is not None:
+                self.notify_tab_idx = tab_idx_override
+                self.notify_selected_idx = 0
+                self.notify_scroll = 0
+            elif auto_pick_unread and self.unread_counts.total > 0:
+                if self.unread_counts.at_me > 0:
+                    self.notify_tab_idx = 0
+                elif self.unread_counts.reply > 0:
+                    self.notify_tab_idx = 1
+                elif self.unread_counts.message > 0:
+                    self.notify_tab_idx = 2
+                self.notify_selected_idx = 0
+                self.notify_scroll = 0
+
+        def task() -> None:
+            try:
+                counts = self.client.fetch_unread_counts()
+                at_me = self.client.fetch_at_me_notifications()
+                replies = self.client.fetch_reply_notifications()
+                my_uid = self.login_status.user.member_id if self.login_status.user else None
+                convs = self.client.fetch_message_conversations(my_uid=my_uid)
+                with self._lock:
+                    self.notify_at_me = at_me
+                    self.notify_replies = replies
+                    self.notify_conversations = convs
+                    self._apply_unread_counts_locked(counts, notify_user=False)
+                    if open_view and tab_idx_override is None and auto_pick_unread and counts.total > 0:
+                        if counts.at_me > 0:
+                            self.notify_tab_idx = 0
+                        elif counts.reply > 0:
+                            self.notify_tab_idx = 1
+                        elif counts.message > 0:
+                            self.notify_tab_idx = 2
+                    self._clamp_notify_selection()
+                    if counts.total > 0:
+                        self.status_msg = f"🔔 未读通知 {counts.total} 条（{counts.summary_text()}）· Enter 打开 · a 本页已读"
+                        self.status_level = "warn"
+                    else:
+                        self.status_msg = f"通知中心已刷新（@我 {len(at_me)} · 回复 {len(replies)} · 私信 {len(convs)}，全部已读）"
+                        self.status_level = "ok"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"获取通知失败: {exc}", "err")
+
+        self._run_async("正在加载通知中心...", task)
+
+    def mark_notifications_read_async(
+        self,
+        *,
+        kind: str = "all",
+        item_id: int | None = None,
+        silent: bool = False,
+    ) -> None:
+        def task() -> None:
+            try:
+                if item_id is not None:
+                    self.client.mark_notifications_read(kind, ids=[item_id])
+                else:
+                    self.client.mark_notifications_read(kind, mark_all=True)
+                counts = self.client.fetch_unread_counts()
+                with self._lock:
+                    self._apply_unread_counts_locked(counts, notify_user=False)
+                    if kind in ("at_me", "all"):
+                        for it in self.notify_at_me:
+                            if item_id is None or it.id == item_id:
+                                it.viewed = True
+                    if kind in ("reply", "all"):
+                        for it in self.notify_replies:
+                            if item_id is None or it.id == item_id:
+                                it.viewed = True
+                    if kind in ("message", "all") and item_id is None:
+                        for c in self.notify_conversations:
+                            c.viewed = True
+                    if not silent:
+                        if item_id is not None:
+                            self.status_msg = f"已标记为已读（剩余未读 {counts.total} 条）"
+                        elif kind == "all":
+                            self.status_msg = "已将全部通知标记为已读"
+                        else:
+                            tab_name = {"at_me": "@我", "reply": "主题回复", "message": "私信"}.get(kind, kind)
+                            self.status_msg = f"已将「{tab_name}」全部标记为已读（剩余未读 {counts.total} 条）"
+                        self.status_level = "ok"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                if not silent:
+                    self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                if not silent:
+                    self._set_status(f"标记已读失败: {exc}", "err")
+
+        if silent:
+            threading.Thread(target=task, daemon=True).start()
+        else:
+            self._run_async("正在标记通知已读...", task)
+
+    def open_notification_item(self, idx: int) -> None:
+        items = self._active_notify_items()
+        if not (0 <= idx < len(items)):
+            return
+        slug = NOTIFY_TABS[self.notify_tab_idx][0]
+        if slug in ("at_me", "reply"):
+            item: NotificationItem = items[idx]
+            if not item.viewed:
+                item.viewed = True
+                self.mark_notifications_read_async(kind=slug, item_id=item.id, silent=True)
+            self._post_return_view = "notifications"
+            self._pending_target_floor = item.floor_id if item.floor_id > 0 else None
+            self.open_post_async(item.post_id, page=item.page)
+        else:
+            conv: MessageConversation = items[idx]
+            self.open_message_thread_async(conv.peer_id)
+
+    def open_message_thread_async(self, peer_uid: int) -> None:
+        def task() -> None:
+            try:
+                thread = self.client.fetch_message_thread(peer_uid)
+                my_uid = self.login_status.user.member_id if self.login_status.user else None
+                unread_ids = [
+                    m.id
+                    for m in thread.messages
+                    if (not m.viewed and (my_uid is None or m.receiver_id == my_uid))
+                ]
+                if unread_ids:
+                    try:
+                        self.client.mark_notifications_read("message", ids=unread_ids)
+                        for m in thread.messages:
+                            if m.id in unread_ids:
+                                m.viewed = True
+                    except NodeSeekError:
+                        pass
+                counts = None
+                try:
+                    counts = self.client.fetch_unread_counts()
+                except NodeSeekError:
+                    pass
+                with self._lock:
+                    self.current_thread = thread
+                    self.view = "message_thread"
+                    self.thread_render_width = 0
+                    self.thread_scroll = 999999  # Jump to newest messages at bottom
+                    for c in self.notify_conversations:
+                        if c.peer_id == peer_uid:
+                            c.viewed = True
+                    if counts is not None:
+                        self._apply_unread_counts_locked(counts, notify_user=False)
+                    self.status_msg = f"与 {thread.peer_name} (UID:{thread.peer_id}) 的对话（共 {len(thread.messages)} 条消息）"
+                    self.status_level = "ok"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"打开私信对话失败: {exc}", "err")
+
+        self._run_async(f"正在加载与 UID:{peer_uid} 的对话...", task)
+
+    def send_dm_async(self, peer_uid: int, content: str) -> None:
+        def task() -> None:
+            try:
+                _, msg = self.client.send_private_message(peer_uid, content, markdown=True)
+                self._set_status(f"私信已发送（{msg}），正在刷新对话...", "ok")
+                thread = self.client.fetch_message_thread(peer_uid)
+                with self._lock:
+                    self.current_thread = thread
+                    self.thread_render_width = 0
+                    self.thread_scroll = 999999
+                    self.status_msg = f"私信发送成功！（共 {len(thread.messages)} 条消息）"
+                    self.status_level = "ok"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"发送私信失败: {exc}", "err")
+
+        self._run_async("正在发送私信...", task)
+
     def _check_login_sync(self, sample_post_id: int | None = None) -> None:
         st = self.client.fetch_login_status(sample_post_id=sample_post_id)
         with self._lock:
             self.login_status = st
+            if st.logged_in and st.user:
+                self._apply_unread_counts_locked(st.user.unread_counts, notify_user=True)
             self._dirty = True
 
     def check_login_async(self, *, announce: bool = False) -> None:
@@ -757,11 +1081,13 @@ class NodeSeekTUI:
             st = self.client.fetch_login_status(sample_post_id=sample_id)
             with self._lock:
                 self.login_status = st
+                if st.logged_in and st.user:
+                    self._apply_unread_counts_locked(st.user.unread_counts, notify_user=not announce)
                 if announce:
                     if st.logged_in and st.user:
                         u = st.user
                         coin_txt = f" · 鸡腿 {u.coin}" if u.coin is not None else ""
-                        unread_txt = f" · 未读 {u.unread_count}" if u.unread_count else ""
+                        unread_txt = f" · 🔔未读 {u.unread_count}" if u.unread_count else ""
                         self.status_msg = f"已登录: {u.username} (UID {u.member_id} · Lv.{u.rank}{coin_txt}{unread_txt})"
                         self.status_level = "ok"
                     else:
@@ -773,7 +1099,7 @@ class NodeSeekTUI:
 
     def load_dashboard_async(self, *, open_view: bool = True) -> None:
         if open_view:
-            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+            if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread"):
                 self.prev_view = self.view
             self.view = "status"
             self.status_scroll = 0
@@ -789,6 +1115,8 @@ class NodeSeekTUI:
                 with self._lock:
                     self.login_status = st
                     self.auto_checkin_status = auto_st
+                    if st.logged_in and st.user:
+                        self._apply_unread_counts_locked(st.user.unread_counts, notify_user=False)
                     if dash is not None:
                         self.dashboard = dash
                         self.status_msg = (
@@ -818,6 +1146,13 @@ class NodeSeekTUI:
                     self.post_scroll = 0
                     self.selected_floor_idx = -1
                     self.post_render_width = 0  # trigger re-wrap
+                    target_floor = self._pending_target_floor
+                    if target_floor is not None:
+                        floor_tag = f"#{target_floor}"
+                        for fidx, fl in enumerate(detail.floors):
+                            if fl.floor == floor_tag:
+                                self.selected_floor_idx = fidx
+                                break
                     if detail.current_user is not None:
                         self.login_status = LoginStatus(
                             logged_in=True,
@@ -825,6 +1160,7 @@ class NodeSeekTUI:
                             user=detail.current_user,
                             message=f"已登录: {detail.current_user.username}",
                         )
+                        self._apply_unread_counts_locked(detail.current_user.unread_counts, notify_user=True)
                     elif self.cfg.effective_cookie() and self.login_status.state == "checking":
                         self.login_status = LoginStatus(
                             logged_in=False,
@@ -1194,7 +1530,11 @@ class NodeSeekTUI:
         if not raw:
             if self.view == "list" and self.posts:
                 post = self.posts[self.selected_idx]
+                self._post_return_view = "list"
+                self._pending_target_floor = None
                 self.open_post_async(post.post_id, page=1, summary_fallback=post)
+            elif self.view == "notifications":
+                self.open_notification_item(self.notify_selected_idx)
             elif self.view in ("help", "history", "autocheckin"):
                 self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
             return
@@ -1221,6 +1561,19 @@ class NodeSeekTUI:
 
         # Non-slash plain text input:
         self.input_history.append(raw)
+        if self.view == "message_thread" and self.current_thread is not None:
+            if not self.cfg.effective_cookie():
+                self._set_status("请先使用 /login 配置登录 Cookie 后再发送私信。", "warn")
+                return
+            if self.current_thread.peer_id == 5230:
+                self._set_status("系统通知会话不支持回复。", "warn")
+                return
+            msg_body = raw
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.send_dm_async(self.current_thread.peer_id, msg_body)
+            return
+
         if self.view == "post" and self.current_post is not None:
             # Directly post comment in post detail view!
             if not self.cfg.effective_cookie():
@@ -1260,15 +1613,65 @@ class NodeSeekTUI:
             self._running = False
             return
 
+        if cmd in ("/notify", "/notif", "/inbox", "/msg", "/bell"):
+            low = arg.lower().strip()
+            if cmd == "/bell" or low.startswith("bell"):
+                sub = low[4:].strip() if low.startswith("bell") else low
+                if sub in ("on", "true", "1", "开", "开启"):
+                    self.cfg.notify_bell = True
+                elif sub in ("off", "false", "0", "关", "关闭"):
+                    self.cfg.notify_bell = False
+                else:
+                    self.cfg.notify_bell = not self.cfg.effective_notify_bell()
+                save_config(self.cfg)
+                state_s = "开启" if self.cfg.notify_bell else "关闭"
+                self._set_status(f"新通知终端响铃提醒已{state_s}（每 {self.cfg.effective_notify_interval()} 秒后台检测）", "ok")
+                return
+            if low.startswith("read") or low in ("已读", "全部已读"):
+                sub = low[4:].strip() if low.startswith("read") else ("all" if "全部" in low else "")
+                if sub in ("all", "全部"):
+                    self.mark_notifications_read_async(kind="all")
+                elif sub in ("at", "at_me", "@", "@我"):
+                    self.mark_notifications_read_async(kind="at_me")
+                elif sub in ("reply", "回复"):
+                    self.mark_notifications_read_async(kind="reply")
+                elif sub in ("msg", "message", "私信"):
+                    self.mark_notifications_read_async(kind="message")
+                elif self.view == "notifications":
+                    self.mark_notifications_read_async(kind=NOTIFY_TABS[self.notify_tab_idx][0])
+                else:
+                    self.mark_notifications_read_async(kind="all")
+                return
+            if low.startswith("talk ") or low.startswith("dm "):
+                uid_str = arg.split(None, 1)[1].strip()
+                if uid_str.isdigit():
+                    self.open_message_thread_async(int(uid_str))
+                else:
+                    self._set_status("用法: /notify talk <UID>（如 /notify talk 5230 查看系统通知）", "warn")
+                return
+            if low in ("at", "at_me", "@", "@我", "reply", "replies", "回复", "msg", "message", "messages", "dm", "私信", "系统"):
+                self.open_notifications_async(tab=low, open_view=True, auto_pick_unread=False)
+                return
+            self.open_notifications_async(open_view=True, auto_pick_unread=True)
+            return
+
         if cmd in ("/help", "/h"):
-            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+            if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread"):
                 self.prev_view = self.view
             self.view = "help"
             return
 
         if cmd in ("/back", "/b"):
-            self.view = "list"
-            self._set_status("已返回帖子列表", "info")
+            if self.view == "message_thread":
+                self.view = "notifications"
+                self._set_status("已返回通知中心", "info")
+            elif self.view == "post" and self._post_return_view == "notifications":
+                self.view = "notifications"
+                self._post_return_view = "list"
+                self._set_status("已返回通知中心", "info")
+            else:
+                self.view = "list"
+                self._set_status("已返回帖子列表", "info")
             return
 
         if cmd in ("/checkin", "/qd", "/signin"):
@@ -1360,7 +1763,13 @@ class NodeSeekTUI:
             self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
             self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="未登录")
             self.dashboard = None
-            if self.view == "status":
+            self.unread_counts = UnreadCounts()
+            self._unread_initialized = False
+            self.notify_at_me = []
+            self.notify_replies = []
+            self.notify_conversations = []
+            self.current_thread = None
+            if self.view in ("status", "notifications", "message_thread"):
                 self.view = "list"
             self._set_status("已清除本地 Cookie 并退出登录状态。", "ok")
             return
@@ -1404,6 +1813,10 @@ class NodeSeekTUI:
         if cmd in ("/refresh", "/rf"):
             if self.view == "post" and self.current_post is not None:
                 self.open_post_async(self.current_post.post_id, page=self.current_post.page)
+            elif self.view == "notifications":
+                self.open_notifications_async(open_view=False, auto_pick_unread=False)
+            elif self.view == "message_thread" and self.current_thread is not None:
+                self.open_message_thread_async(self.current_thread.peer_id)
             elif self.view == "status":
                 self.load_dashboard_async(open_view=False)
             elif self.view == "autocheckin":
@@ -1469,6 +1882,8 @@ class NodeSeekTUI:
             # Check list index first if small number
             if target.isdigit() and 1 <= int(target) <= len(self.posts):
                 p = self.posts[int(target) - 1]
+                self._post_return_view = "list"
+                self._pending_target_floor = None
                 self.open_post_async(p.post_id, page=page_override or 1, summary_fallback=p)
                 return
             pid, url_page = extract_post_id(target)
@@ -1476,6 +1891,8 @@ class NodeSeekTUI:
                 self._set_status(f"无法识别帖子 ID: {target}", "err")
                 return
             fallback = next((p for p in self.all_posts if p.post_id == pid), None)
+            self._post_return_view = "list"
+            self._pending_target_floor = None
             self.open_post_async(pid, page=page_override or url_page or 1, summary_fallback=fallback)
             return
 
@@ -1559,15 +1976,29 @@ class NodeSeekTUI:
             self.post_scroll = max(0, line_start - 1)
         self._set_status(f"已选中 {floor.floor} ({floor.author})，输入内容后回车即可回复（Esc 取消）", "info")
 
+    def _navigate_back(self) -> None:
+        if self.view == "message_thread":
+            self.view = "notifications"
+            self.selected_floor_idx = -1
+        elif self.view == "post":
+            dest = self._post_return_view if self._post_return_view in ("list", "notifications") else "list"
+            self._post_return_view = "list"
+            self.view = dest
+            self.selected_floor_idx = -1
+        elif self.view in ("help", "history", "login", "status", "autocheckin", "notifications"):
+            self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
+            self.selected_floor_idx = -1
+
     def _handle_mouse_click(self, col: int, row: int) -> None:
         for r, c1, c2, action, data in reversed(self._hit_regions):
             if r == row and c1 <= col <= c2:
                 if action == "header_back":
                     if self.view != "list":
-                        self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
-                        self.selected_floor_idx = -1
+                        self._navigate_back()
                     else:
                         self.load_list_async(page=self.list_page)
+                elif action == "header_notify":
+                    self.open_notifications_async(open_view=True, auto_pick_unread=True)
                 elif action == "header_login":
                     if self.cfg.effective_cookie():
                         self.load_dashboard_async(open_view=True)
@@ -1579,6 +2010,31 @@ class NodeSeekTUI:
                         self.tab_index = idx
                         self.view = "list"
                         self.load_list_async(page=1, reset_cursor=True)
+                elif action == "notify_tab":
+                    idx = int(data)
+                    if 0 <= idx < len(NOTIFY_TABS):
+                        self.notify_tab_idx = idx
+                        self.notify_selected_idx = 0
+                        self.notify_scroll = 0
+                        self._clamp_notify_selection()
+                elif action == "notify_read_tab":
+                    self.mark_notifications_read_async(kind=NOTIFY_TABS[self.notify_tab_idx][0])
+                elif action == "notify_read_all":
+                    self.mark_notifications_read_async(kind="all")
+                elif action == "notify_item":
+                    idx = int(data)
+                    items = self._active_notify_items()
+                    if 0 <= idx < len(items):
+                        now = time.monotonic()
+                        prev_idx, prev_t = self._last_click_notify
+                        was_selected = idx == self.notify_selected_idx
+                        is_double = (idx == prev_idx) and (now - prev_t <= 0.6)
+                        self.notify_selected_idx = idx
+                        self._last_click_notify = (idx, now)
+                        if was_selected or is_double:
+                            self.open_notification_item(idx)
+                        else:
+                            self._set_status("已选中通知，再次点击或按 Enter 打开（按 r 标为已读）", "info")
                 elif action == "toggle_sort":
                     self.sort_by = "replyTime" if self.sort_by == "postTime" else "postTime"
                     self.cfg.sort_by = self.sort_by
@@ -1599,6 +2055,8 @@ class NodeSeekTUI:
                         self._last_click_post = (idx, now)
                         if was_selected or is_double:
                             post = self.posts[idx]
+                            self._post_return_view = "list"
+                            self._pending_target_floor = None
                             self.open_post_async(post.post_id, page=1, summary_fallback=post)
                         else:
                             post = self.posts[idx]
@@ -1639,9 +2097,8 @@ class NodeSeekTUI:
             return
 
         if kind == "mouse_right_click":
-            if self.view in ("post", "help", "history", "login", "status", "autocheckin"):
-                self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
-                self.selected_floor_idx = -1
+            if self.view != "list":
+                self._navigate_back()
                 self._dirty = True
             return
 
@@ -1670,6 +2127,23 @@ class NodeSeekTUI:
                 self.toggle_auto_checkin_async()
                 self._dirty = True
                 return
+            if not self.input_text and self.view == "notifications":
+                if ch.lower() == "r":
+                    items = self._active_notify_items()
+                    slug = NOTIFY_TABS[self.notify_tab_idx][0]
+                    if 0 <= self.notify_selected_idx < len(items):
+                        if slug in ("at_me", "reply"):
+                            it: NotificationItem = items[self.notify_selected_idx]
+                            self.mark_notifications_read_async(kind=slug, item_id=it.id)
+                        else:
+                            conv: MessageConversation = items[self.notify_selected_idx]
+                            self.open_message_thread_async(conv.peer_id)
+                    self._dirty = True
+                    return
+                if ch.lower() == "a":
+                    self.mark_notifications_read_async(kind=NOTIFY_TABS[self.notify_tab_idx][0])
+                    self._dirty = True
+                    return
             self.input_text = (
                 self.input_text[: self.cursor_pos] + ch + self.input_text[self.cursor_pos :]
             )
@@ -1719,9 +2193,8 @@ class NodeSeekTUI:
                 self.input_text = ""
                 self.cursor_pos = 0
                 self.cmd_popup_idx = 0
-            elif self.view in ("post", "help", "history", "login", "status", "autocheckin"):
-                self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
-                self.selected_floor_idx = -1
+            elif self.view != "list":
+                self._navigate_back()
             elif self.search_keyword:
                 self.search_keyword = ""
                 self._apply_filters()
@@ -1818,6 +2291,11 @@ class NodeSeekTUI:
             elif self.view == "list":
                 self.tab_index = (self.tab_index - 1) % len(CATEGORY_TABS)
                 self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "notifications":
+                self.notify_tab_idx = (self.notify_tab_idx - 1) % len(NOTIFY_TABS)
+                self.notify_selected_idx = 0
+                self.notify_scroll = 0
+                self._clamp_notify_selection()
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page > 1:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
@@ -1833,6 +2311,11 @@ class NodeSeekTUI:
             elif self.view == "list":
                 self.tab_index = (self.tab_index + 1) % len(CATEGORY_TABS)
                 self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "notifications":
+                self.notify_tab_idx = (self.notify_tab_idx + 1) % len(NOTIFY_TABS)
+                self.notify_selected_idx = 0
+                self.notify_scroll = 0
+                self._clamp_notify_selection()
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page < self.current_post.total_pages:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
@@ -1846,6 +2329,10 @@ class NodeSeekTUI:
             step = 3 if key == "WHEEL_UP" else 1
             if self.view == "list" and self.posts:
                 self.selected_idx = max(0, self.selected_idx - step)
+            elif self.view == "notifications" and self._active_notify_items():
+                self.notify_selected_idx = max(0, self.notify_selected_idx - step)
+            elif self.view == "message_thread":
+                self.thread_scroll = max(0, self.thread_scroll - step)
             elif self.view == "post":
                 self.post_scroll = max(0, self.post_scroll - step)
             elif self.view == "status":
@@ -1857,6 +2344,10 @@ class NodeSeekTUI:
             step = 3 if key == "WHEEL_DOWN" else 1
             if self.view == "list" and self.posts:
                 self.selected_idx = min(len(self.posts) - 1, self.selected_idx + step)
+            elif self.view == "notifications" and self._active_notify_items():
+                self.notify_selected_idx = min(len(self._active_notify_items()) - 1, self.notify_selected_idx + step)
+            elif self.view == "message_thread":
+                self.thread_scroll += step
             elif self.view == "post":
                 self.post_scroll += step
             elif self.view == "status":
@@ -1871,6 +2362,10 @@ class NodeSeekTUI:
                     self.load_list_async(page=self.list_page - 1, reset_cursor=True)
                 else:
                     self.selected_idx = max(0, self.selected_idx - jump)
+            elif self.view == "notifications" and self._active_notify_items():
+                self.notify_selected_idx = max(0, self.notify_selected_idx - jump)
+            elif self.view == "message_thread":
+                self.thread_scroll = max(0, self.thread_scroll - jump)
             elif self.view == "post":
                 self.post_scroll = max(0, self.post_scroll - jump)
             elif self.view == "status":
@@ -1885,6 +2380,10 @@ class NodeSeekTUI:
                     self.load_list_async(page=self.list_page + 1, reset_cursor=True)
                 else:
                     self.selected_idx = min(len(self.posts) - 1, self.selected_idx + jump)
+            elif self.view == "notifications" and self._active_notify_items():
+                self.notify_selected_idx = min(len(self._active_notify_items()) - 1, self.notify_selected_idx + jump)
+            elif self.view == "message_thread":
+                self.thread_scroll += jump
             elif self.view == "post":
                 self.post_scroll += jump
             elif self.view == "status":
@@ -1961,6 +2460,28 @@ class NodeSeekTUI:
         self.post_floor_line_starts = floor_starts
         self.post_line_floor_map = line_map
         self.post_render_width = width
+        if self._pending_target_floor is not None:
+            target_tag = f"#{self._pending_target_floor}"
+            for line_start, fl in floor_starts:
+                if fl.floor == target_tag:
+                    self.post_scroll = max(0, line_start - 1)
+                    break
+            self._pending_target_floor = None
+
+    def _notify_badge(self) -> tuple[str, int]:
+        t = self.theme
+        if not self.login_status.logged_in and not self.cfg.effective_cookie():
+            return "", 0
+        cnt = self.unread_counts.total
+        if cnt == 0 and self.login_status.user and self.login_status.user.unread_count:
+            cnt = self.login_status.user.unread_count
+        if cnt > 0:
+            plain = f"🔔 {cnt}未读"
+            return f"{t.yellow}{BOLD}{plain}{RESET}", display_width(plain)
+        if self.login_status.logged_in:
+            plain = "🔔 通知"
+            return f"{t.muted}{plain}{RESET}", display_width(plain)
+        return "", 0
 
     def _login_badge(self) -> tuple[str, int]:
         t = self.theme
@@ -1972,8 +2493,6 @@ class NodeSeekTUI:
                 parts.append(f"Lv.{u.rank}")
             if u.coin is not None:
                 parts.append(f"鸡腿 {u.coin}")
-            if u.unread_count:
-                parts.append(f"未读 {u.unread_count}")
             plain = " · ".join(parts)
             return f"{t.green}{BOLD}{plain}{RESET}", display_width(plain)
         if st.state == "checking":
@@ -1987,9 +2506,14 @@ class NodeSeekTUI:
 
     def _render_header(self, w: int) -> list[str]:
         t = self.theme
+        notify_ansi, notify_w = self._notify_badge()
         badge_ansi, badge_w = self._login_badge()
         if self.view == "post" and self.current_post is not None:
             left_plain = f" ‹ 返回 │ 帖子 #{self.current_post.post_id} (第 {self.current_post.page}/{self.current_post.total_pages} 页) "
+        elif self.view == "notifications":
+            left_plain = " ‹ 返回 │ 通知中心 "
+        elif self.view == "message_thread" and self.current_thread is not None:
+            left_plain = f" ‹ 通知 │ 对话：{truncate_display(self.current_thread.peer_name, 16)} "
         elif self.view == "login":
             left_plain = " ‹ 返回 │ 登录配置 "
         elif self.view == "help":
@@ -2005,18 +2529,74 @@ class NodeSeekTUI:
 
         left_w = display_width(left_plain)
         inner_w = max(10, w - 2)
-        dash_len = max(1, inner_w - left_w - badge_w - 2)
+        right_block_w = badge_w + (notify_w + 3 if notify_w > 0 else 0)
+        dash_len = max(1, inner_w - left_w - right_block_w - 2)
+        if notify_w > 0:
+            right_render = f"{notify_ansi} {t.divider}│{RESET} {badge_ansi}"
+        else:
+            right_render = badge_ansi
         top = (
             f"{t.accent}╭{BOLD}{left_plain}{RESET}{t.accent}{'─' * dash_len} "
-            f"{badge_ansi}{t.accent} ╮{RESET}"
+            f"{right_render}{t.accent} ╮{RESET}"
         )
         # Register Row 1 hitboxes
         self._hit_regions.append((1, 2, 1 + left_w, "header_back", None))
-        badge_col_start = 1 + left_w + dash_len + 1
+        right_col_start = 1 + left_w + dash_len + 1
+        if notify_w > 0:
+            self._hit_regions.append((1, right_col_start, right_col_start + notify_w, "header_notify", None))
+            badge_col_start = right_col_start + notify_w + 3
+        else:
+            badge_col_start = right_col_start
         self._hit_regions.append((1, badge_col_start, badge_col_start + badge_w + 1, "header_login", None))
 
         # Second header row
-        if self.view == "post" and self.current_post is not None:
+        if self.view == "notifications":
+            uc = self.unread_counts
+            tab_counts = [uc.at_me, uc.reply, uc.message]
+            right_btn1 = "[本页已读]"
+            right_btn2 = "[全部已读]"
+            right_plain = f"{right_btn1} {right_btn2}"
+            right_w = display_width(right_plain)
+            tab_chunks: list[str] = []
+            used_w = 0
+            cur_col = 3
+            for idx, (_, label) in enumerate(NOTIFY_TABS):
+                cnt = tab_counts[idx]
+                cell_plain = f" {label} ({cnt}) " if cnt > 0 else f" {label} "
+                cw = display_width(cell_plain)
+                if idx == self.notify_tab_idx:
+                    tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
+                elif cnt > 0:
+                    tab_chunks.append(f"{t.yellow}{BOLD}{cell_plain}{RESET}")
+                else:
+                    tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + cw - 1, "notify_tab", idx))
+                cur_col += cw + 1
+                used_w += cw + 1
+            tabs_str = " ".join(tab_chunks)
+            tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
+            pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
+            b1_col = 3 + tabs_plain_w + pad
+            b1_w = display_width(right_btn1)
+            b2_col = b1_col + b1_w + 1
+            b2_w = display_width(right_btn2)
+            self._hit_regions.append((2, b1_col, b1_col + b1_w - 1, "notify_read_tab", None))
+            self._hit_regions.append((2, b2_col, b2_col + b2_w - 1, "notify_read_all", None))
+            mid = (
+                f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
+                f"{t.accent}{right_btn1}{RESET} {t.yellow}{right_btn2}{RESET} {t.accent}│{RESET}"
+            )
+        elif self.view == "message_thread" and self.current_thread is not None:
+            th = self.current_thread
+            rank_s = f" · Lv.{th.peer_rank}" if th.peer_rank else ""
+            readonly_s = " · 系统只读" if th.peer_id == 5230 else ""
+            summary_txt = truncate_display(
+                f"💬 与 {th.peer_name} (UID:{th.peer_id}{rank_s}) 的对话 · 共 {len(th.messages)} 条消息{readonly_s}",
+                max(12, inner_w - 2),
+            )
+            pad = max(1, inner_w - 2 - display_width(summary_txt))
+            mid = f"{t.accent}│{RESET} {BOLD}{t.text}{summary_txt}{RESET}{' ' * pad} {t.accent}│{RESET}"
+        elif self.view == "post" and self.current_post is not None:
             d = self.current_post
             cat_badge = f"[{category_short(d.category)}]" if d.category else ""
             meta = f"楼主: {d.author} · {len(d.floors)} 楼"
@@ -2407,7 +2987,10 @@ class NodeSeekTUI:
         if u.collection_count is not None:
             cum_parts.append(f"收藏: {u.collection_count}")
         if u.unread_count:
-            cum_parts.append(f"未读通知: {t.yellow}{BOLD}{u.unread_count}{RESET}")
+            u_detail = u.unread_counts.summary_text()
+            cum_parts.append(f"🔔 未读通知: {t.yellow}{BOLD}{u.unread_count}{RESET} {t.muted}({u_detail}){RESET}")
+            if self.status_scroll == 0 and 4 + len(lines) < 4 + h:
+                self._hit_regions.append((4 + len(lines), 5, w - 2, "header_notify", None))
         lines.append("    " + ("    ".join(cum_parts) if cum_parts else f"{t.muted}（无更多概览信息）{RESET}"))
         lines.append("")
 
@@ -2481,6 +3064,171 @@ class NodeSeekTUI:
         max_sc = max(0, len(lines) - h)
         self.status_scroll = max(0, min(self.status_scroll, max_sc))
         chunk = lines[self.status_scroll : self.status_scroll + h]
+        while len(chunk) < h:
+            chunk.append("")
+        return chunk[:h]
+
+    def _render_notifications_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        slug, tab_label = NOTIFY_TABS[self.notify_tab_idx]
+        items = self._active_notify_items()
+        lines: list[str] = []
+
+        st_w = 4
+        who_w = 14
+        time_w = 9
+        if slug in ("at_me", "reply"):
+            floor_w = 6
+            body_w = max(16, w - (2 + st_w + 2 + who_w + 2 + floor_w + 2 + time_w + 3))
+            hdr = (
+                f"  {pad_display('状态', st_w)}  {pad_display('用户', who_w)}  "
+                f"{pad_display('帖子标题', body_w)}  {pad_display('楼层', floor_w, 'right')}  "
+                f"{pad_display('时间', time_w, 'right')}"
+            )
+        else:
+            floor_w = 0
+            body_w = max(16, w - (2 + st_w + 2 + who_w + 2 + time_w + 3))
+            hdr = (
+                f"  {pad_display('状态', st_w)}  {pad_display('会话对象', who_w)}  "
+                f"{pad_display('最新消息', body_w)}  {pad_display('时间', time_w, 'right')}"
+            )
+        lines.append(f"{t.muted}{BOLD}{hdr}{RESET}")
+        lines.append(f"{t.divider}{'─' * w}{RESET}")
+
+        rows_for_items = max(1, h - 4)
+        if not items:
+            msg = f"正在加载「{tab_label}」..." if self.busy_count > 0 else f"（暂无「{tab_label}」通知，可按 ←/→ 切换其他分类或 Ctrl+R 刷新）"
+            lines.append(f"  {t.muted}{truncate_display(msg, w - 4)}{RESET}")
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        self._clamp_notify_selection()
+        if self.notify_selected_idx < self.notify_scroll:
+            self.notify_scroll = self.notify_selected_idx
+        elif self.notify_selected_idx >= self.notify_scroll + rows_for_items:
+            self.notify_scroll = self.notify_selected_idx - rows_for_items + 1
+
+        visible = items[self.notify_scroll : self.notify_scroll + rows_for_items]
+        for offset, obj in enumerate(visible):
+            real_idx = self.notify_scroll + offset
+            screen_row = 6 + offset
+            self._hit_regions.append((screen_row, 1, w, "notify_item", real_idx))
+            is_sel = real_idx == self.notify_selected_idx
+
+            if slug in ("at_me", "reply"):
+                it: NotificationItem = obj
+                unread = not it.viewed
+                st_plain = "●新" if unread else "○读"
+                who_plain = it.commenter_name
+                body_plain = it.title
+                fl_plain = f"#{it.floor_id}" if it.floor_id else "-"
+                rel_t = format_relative_time(it.created_ts) or it.time_local[:10]
+            else:
+                conv: MessageConversation = obj
+                unread = not conv.viewed
+                st_plain = "●新" if unread else "○读"
+                who_plain = conv.peer_name
+                prefix = "[我] " if conv.last_from_me else ""
+                body_plain = prefix + (conv.latest_preview or "（空消息）")
+                fl_plain = ""
+                rel_t = format_relative_time(conv.latest_ts) or conv.time_local[:10]
+
+            if is_sel and t.sel_uses_reverse:
+                if slug in ("at_me", "reply"):
+                    row_plain = (
+                        f"▸ {pad_display(st_plain, st_w)}  {pad_display(who_plain, who_w)}  "
+                        f"{pad_display(body_plain, body_w)}  {pad_display(fl_plain, floor_w, 'right')}  "
+                        f"{pad_display(rel_t, time_w, 'right')}"
+                    )
+                else:
+                    row_plain = (
+                        f"▸ {pad_display(st_plain, st_w)}  {pad_display(who_plain, who_w)}  "
+                        f"{pad_display(body_plain, body_w)}  {pad_display(rel_t, time_w, 'right')}"
+                    )
+                lines.append(f"{t.sel_bg}{BOLD}{row_plain}{RESET}")
+            else:
+                bg = t.sel_bg if is_sel else ""
+                ptr = f"{t.accent}{BOLD}▸{RESET}{bg}" if is_sel else " "
+                st_col = f"{t.yellow}{BOLD}" if unread else t.muted
+                who_col = t.yellow if (slug == "message" and getattr(obj, "peer_id", 0) == 5230) else t.green
+                body_style = f"{BOLD}{t.text}" if (is_sel or unread) else t.text
+                if slug in ("at_me", "reply"):
+                    row = (
+                        f"{bg}{ptr} "
+                        f"{st_col}{pad_display(st_plain, st_w)}{RESET}{bg}  "
+                        f"{who_col}{pad_display(who_plain, who_w)}{RESET}{bg}  "
+                        f"{body_style}{pad_display(body_plain, body_w)}{RESET}{bg}  "
+                        f"{t.magenta}{pad_display(fl_plain, floor_w, 'right')}{RESET}{bg}  "
+                        f"{t.muted}{pad_display(rel_t, time_w, 'right')}{RESET}"
+                    )
+                else:
+                    row = (
+                        f"{bg}{ptr} "
+                        f"{st_col}{pad_display(st_plain, st_w)}{RESET}{bg}  "
+                        f"{who_col}{pad_display(who_plain, who_w)}{RESET}{bg}  "
+                        f"{body_style}{pad_display(body_plain, body_w)}{RESET}{bg}  "
+                        f"{t.muted}{pad_display(rel_t, time_w, 'right')}{RESET}"
+                    )
+                lines.append(row)
+
+        while len(lines) < h - 2:
+            lines.append("")
+
+        # Selected notification preview bar
+        lines.append(f"{t.divider}{'─' * w}{RESET}")
+        sel = items[self.notify_selected_idx]
+        if slug in ("at_me", "reply"):
+            verb = "@了你" if slug == "at_me" else "回复了你的主题"
+            info_txt = f"{sel.commenter_name} {verb} · {sel.time_local} · {sel.link(self.cfg.base_url)}"
+            tag = f"#{sel.post_id}"
+        else:
+            info_txt = f"UID:{sel.peer_id} · {sel.time_local} · {sel.latest_preview}"
+            tag = sel.peer_name
+        lines.append(
+            f"  {t.accent}{truncate_display(tag, 12)}{RESET} "
+            f"{t.muted}{truncate_display(info_txt, max(10, w - 18))}{RESET}"
+        )
+        return lines[:h]
+
+    def _build_thread_lines(self, width: int) -> None:
+        if self.current_thread is None:
+            self.thread_rendered_lines = []
+            self.thread_render_width = width
+            return
+
+        t = self.theme
+        th = self.current_thread
+        my_uid = self.login_status.user.member_id if self.login_status.user else None
+        body_w = max(24, width - 6)
+        thin = f"  {t.divider}{'─' * max(10, width - 4)}{RESET}"
+        lines: list[str] = []
+
+        if not th.messages:
+            lines.append(f"  {t.muted}（暂无对话消息）{RESET}")
+        else:
+            for idx, msg in enumerate(th.messages):
+                if idx > 0:
+                    lines.append(thin)
+                is_me = my_uid is not None and msg.sender_id == my_uid
+                who_s = f"{t.accent}{BOLD}我{RESET}" if is_me else f"{t.green}{BOLD}{th.peer_name}{RESET}"
+                unread_s = f" {t.yellow}{BOLD}[未读]{RESET}" if (not msg.viewed and not is_me) else ""
+                time_s = f"  {t.muted}{msg.time_local or msg.created_at}{RESET}"
+                lines.append(f"  {who_s}{unread_s}{time_s}")
+                for wrapped in _wrap_text_cjk(msg.content or "（空消息）", body_w):
+                    lines.append(f"    {t.text}{wrapped}{RESET}" if t.text else f"    {wrapped}")
+                lines.append("")
+
+        self.thread_rendered_lines = lines
+        self.thread_render_width = width
+
+    def _render_message_thread_view(self, w: int, h: int) -> list[str]:
+        if self.thread_render_width != w:
+            self._build_thread_lines(w)
+        total = len(self.thread_rendered_lines)
+        max_sc = max(0, total - h)
+        self.thread_scroll = max(0, min(self.thread_scroll, max_sc))
+        chunk = self.thread_rendered_lines[self.thread_scroll : self.thread_scroll + h]
         while len(chunk) < h:
             chunk.append("")
         return chunk[:h]
@@ -2579,6 +3327,20 @@ class NodeSeekTUI:
             title = " 后台自动签到管理（按 Space 一键开关） "
             right_tag = " [Space 开关 · Tab 切模式 · Esc 返回] "
             placeholder = "按 Space 一键开关，或输入 /autocheckin on|off|00:00|delay 30..."
+        elif self.view == "notifications":
+            bell_s = "开" if self.cfg.effective_notify_bell() else "关"
+            title = f" 通知中心（响铃提醒:{bell_s} · /notify bell 切换） "
+            right_tag = " [←→ 切分类 · Enter 打开 · a 本页已读] "
+            placeholder = "Enter 打开帖子/私信 · r 标单条已读 · a 本页已读 · /notify read all"
+        elif self.view == "message_thread":
+            if self.current_thread is not None and self.current_thread.peer_id == 5230:
+                title = " 系统通知（只读会话） "
+                right_tag = " [↑↓ 滚动 · Esc 返回通知中心] "
+                placeholder = "系统通知不支持回复，输入 / 命令或按 Esc 返回..."
+            else:
+                title = " 输入私信内容直接回车发送，或输入 / 命令 "
+                right_tag = " [↑↓ 滚动 · Esc 返回通知中心] "
+                placeholder = "输入要发送的私信内容..."
         elif self.view == "post":
             title = " 输入评论直接回车发送，或输入 / 命令 "
             right_tag = " [Tab 选楼层 · ←→ 翻页] "
@@ -2641,6 +3403,10 @@ class NodeSeekTUI:
         t = self.theme
         if self.view == "post":
             hint = " 点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→/点击 ‹› 翻页  Enter 发送评论  右键/Esc 返回"
+        elif self.view == "notifications":
+            hint = " 单击选中·双击/Enter 打开  ←→ 切分类(@我/回复/私信)  r 标当前已读  a 本页已读  Ctrl+R 刷新  Esc 返回"
+        elif self.view == "message_thread":
+            hint = " ↑↓/滚轮 滚动对话  输入文字回车发送私信  Ctrl+R 刷新  右键/Esc 返回通知中心"
         elif self.view == "status":
             hint = " ↑↓/滚轮 滚动明细  /checkin 签到  /autocheckin 自动签到  Ctrl+R 刷新  右键/Esc 返回"
         elif self.view == "autocheckin":
@@ -2664,6 +3430,10 @@ class NodeSeekTUI:
             header_lines = self._render_header(w)
             if self.view == "post":
                 body_lines = self._render_post_view(w, vh)
+            elif self.view == "notifications":
+                body_lines = self._render_notifications_view(w, vh)
+            elif self.view == "message_thread":
+                body_lines = self._render_message_thread_view(w, vh)
             elif self.view == "help":
                 body_lines = self._render_help_view(w, vh)
             elif self.view == "history":
@@ -2739,6 +3509,7 @@ class NodeSeekTUI:
 
             self.load_list_async(page=1)
             self.check_update_async(silent=True)
+            self._last_unread_poll = time.monotonic()
             self._render_frame()
 
             last_spin = time.monotonic()
@@ -2752,6 +3523,25 @@ class NodeSeekTUI:
                     self._spinner_tick += 1
                     last_spin = now
                     self._dirty = True
+
+                # Periodic background notification polling & terminal bell reminder
+                poll_interval = self.cfg.effective_notify_interval()
+                if (
+                    poll_interval > 0
+                    and self.cfg.effective_cookie()
+                    and not self._unread_poll_inflight
+                    and (now - self._last_unread_poll) >= poll_interval
+                ):
+                    self.poll_unread_async()
+
+                ring_bell = False
+                with self._lock:
+                    if self._pending_bell:
+                        ring_bell = True
+                        self._pending_bell = False
+                if ring_bell:
+                    sys.stdout.write("\a")
+                    sys.stdout.flush()
 
                 if self._dirty:
                     self._render_frame()

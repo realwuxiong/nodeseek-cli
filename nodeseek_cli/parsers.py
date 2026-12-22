@@ -167,6 +167,164 @@ class PostListPage:
 
 
 @dataclass
+class UnreadCounts:
+    at_me: int = 0
+    reply: int = 0
+    message: int = 0
+    total: int = 0
+
+    def summary_parts(self) -> list[str]:
+        parts: list[str] = []
+        if self.at_me:
+            parts.append(f"@我 {self.at_me}")
+        if self.reply:
+            parts.append(f"回复 {self.reply}")
+        if self.message:
+            parts.append(f"私信 {self.message}")
+        return parts
+
+    def summary_text(self) -> str:
+        parts = self.summary_parts()
+        if parts:
+            return " · ".join(parts)
+        return f"共 {self.total} 条" if self.total else "无未读"
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "at_me": self.at_me,
+            "reply": self.reply,
+            "message": self.message,
+            "all": self.total,
+        }
+
+
+def parse_unread_counts(raw: Any) -> UnreadCounts:
+    """Parse NodeSeek unreadCount / unViewedCount (either dict or legacy int)."""
+    if isinstance(raw, UnreadCounts):
+        return UnreadCounts(
+            at_me=raw.at_me,
+            reply=raw.reply,
+            message=raw.message,
+            total=raw.total,
+        )
+    if isinstance(raw, dict):
+        def _to_int(val: Any) -> int:
+            return max(0, int(val)) if isinstance(val, (int, float)) else 0
+
+        at_me = _to_int(raw.get("atMe") if "atMe" in raw else raw.get("at_me"))
+        reply = _to_int(raw.get("reply"))
+        message = _to_int(raw.get("message"))
+        raw_total = raw.get("all") if "all" in raw else raw.get("total")
+        total = _to_int(raw_total) if isinstance(raw_total, (int, float)) else (at_me + reply + message)
+        return UnreadCounts(at_me=at_me, reply=reply, message=message, total=total)
+    if isinstance(raw, (int, float)):
+        val = max(0, int(raw))
+        return UnreadCounts(total=val)
+    return UnreadCounts()
+
+
+def floor_to_page(floor_id: int, per_page: int = 10) -> int:
+    """Match NodeSeek's floor-to-page formula (10 comments per page)."""
+    fid = max(0, int(floor_id))
+    step = max(1, int(per_page))
+    if fid <= step:
+        return 1
+    return ((fid - 1) // step) + 1
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+
+def clean_markdown_preview(text: str) -> str:
+    """Turn a markdown message body into a concise single-line preview."""
+    cleaned = _MD_LINK_RE.sub(r"\1", text or "")
+    cleaned = re.sub(r"[`*_~]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()
+
+
+@dataclass
+class NotificationItem:
+    id: int
+    kind: str  # "at_me" | "reply"
+    viewed: bool
+    comment_id: int
+    floor_id: int
+    post_id: int
+    title: str
+    commenter_id: int
+    commenter_name: str
+    created_at: str = ""
+    created_ts: float = 0.0
+    time_local: str = ""
+
+    @property
+    def page(self) -> int:
+        return floor_to_page(self.floor_id)
+
+    def link(self, base_url: str = "https://www.nodeseek.com") -> str:
+        base = base_url.rstrip("/")
+        if self.floor_id > 0:
+            return f"{base}/post-{self.post_id}-{self.page}#{self.floor_id}"
+        return f"{base}/post-{self.post_id}-1"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["page"] = self.page
+        d["link"] = self.link()
+        return d
+
+
+@dataclass
+class MessageConversation:
+    peer_id: int
+    peer_name: str
+    latest_id: int
+    latest_content: str
+    latest_preview: str
+    latest_created_at: str = ""
+    latest_ts: float = 0.0
+    time_local: str = ""
+    viewed: bool = True
+    last_from_me: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PrivateMessage:
+    id: int
+    sender_id: int
+    receiver_id: int
+    viewed: bool
+    content: str
+    created_at: str = ""
+    created_ts: float = 0.0
+    time_local: str = ""
+    is_markdown: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MessageThread:
+    peer_id: int
+    peer_name: str
+    peer_rank: int = 0
+    messages: list[PrivateMessage] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "peer_id": self.peer_id,
+            "peer_name": self.peer_name,
+            "peer_rank": self.peer_rank,
+            "messages": [m.to_dict() for m in self.messages],
+        }
+
+
+@dataclass
 class UserProfile:
     member_id: int
     username: str
@@ -174,6 +332,7 @@ class UserProfile:
     coin: int | None = None
     stardust: int | None = None
     unread_count: int = 0
+    unread_counts: UnreadCounts = field(default_factory=UnreadCounts)
     is_admin: bool = False
     n_post: int | None = None
     n_comment: int | None = None
@@ -184,7 +343,9 @@ class UserProfile:
     created_at_str: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["unread_counts"] = self.unread_counts.to_dict()
+        return d
 
 
 @dataclass
@@ -745,7 +906,10 @@ def parse_user_from_embedded(embedded: dict[str, Any]) -> UserProfile | None:
     rank_val = user.get("rank")
     coin_val = user.get("coin")
     stardust_val = user.get("stardust")
-    unread_val = user.get("unViewedCount") or user.get("unreadCount") or 0
+    unread_raw = user.get("unViewedCount")
+    if unread_raw is None:
+        unread_raw = user.get("unreadCount")
+    unread_counts = parse_unread_counts(unread_raw)
     n_post_val = user.get("nPost")
     n_comment_val = user.get("nComment")
     follows_val = user.get("follows")
@@ -757,7 +921,8 @@ def parse_user_from_embedded(embedded: dict[str, Any]) -> UserProfile | None:
         rank=int(rank_val) if isinstance(rank_val, (int, float)) else 0,
         coin=int(coin_val) if isinstance(coin_val, (int, float)) else None,
         stardust=int(stardust_val) if isinstance(stardust_val, (int, float)) else None,
-        unread_count=int(unread_val) if isinstance(unread_val, (int, float)) else 0,
+        unread_count=unread_counts.total,
+        unread_counts=unread_counts,
         is_admin=bool(user.get("isAdmin", False)),
         n_post=int(n_post_val) if isinstance(n_post_val, (int, float)) else None,
         n_comment=int(n_comment_val) if isinstance(n_comment_val, (int, float)) else None,
@@ -1233,6 +1398,146 @@ def parse_post_list_html(
         sort_by=parser.selected_sort or sort_by or "replyTime",
         current_user=current_user,
     )
+
+
+def parse_notification_items(raw_rows: list[Any], *, kind: str) -> list[NotificationItem]:
+    """Parse /api/notification/at-me/list or /api/notification/reply-to-me/list data rows."""
+    items: list[NotificationItem] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            nid = int(row.get("id", 0))
+            post_id = int(row.get("post_id", 0))
+        except (TypeError, ValueError):
+            continue
+        if not nid:
+            continue
+        comment_id = int(row.get("comment_id", 0)) if str(row.get("comment_id", "")).isdigit() else 0
+        floor_id = int(row.get("floor_id", 0)) if str(row.get("floor_id", "")).isdigit() else 0
+        commenter_id = int(row.get("commenter_id", 0)) if str(row.get("commenter_id", "")).isdigit() else 0
+        created_at = str(row.get("created_at") or "").strip()
+        ts, time_local = _parse_iso_timestamp(created_at)
+        items.append(
+            NotificationItem(
+                id=nid,
+                kind=kind,
+                viewed=bool(row.get("viewed", 0)),
+                comment_id=comment_id,
+                floor_id=floor_id,
+                post_id=post_id,
+                title=clean_text(str(row.get("title") or f"帖子 #{post_id}")),
+                commenter_id=commenter_id,
+                commenter_name=clean_text(str(row.get("commenter_name") or f"UID:{commenter_id}")),
+                created_at=created_at,
+                created_ts=ts,
+                time_local=time_local,
+            )
+        )
+    return items
+
+
+def parse_message_conversations(
+    raw_rows: list[Any],
+    *,
+    my_uid: int | None = None,
+) -> list[MessageConversation]:
+    """Parse /api/notification/message/list msgArray into deduplicated conversations sorted newest-first."""
+    by_peer: dict[int, MessageConversation] = {}
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            sender_id = int(row.get("sender_id", 0))
+            receiver_id = int(row.get("receiver_id", 0))
+        except (TypeError, ValueError):
+            continue
+        if not sender_id and not receiver_id:
+            continue
+        sender_name = clean_text(str(row.get("sender_name") or f"UID:{sender_id}"))
+        receiver_name = clean_text(str(row.get("receiver_name") or f"UID:{receiver_id}"))
+
+        if my_uid and sender_id == my_uid:
+            peer_id = receiver_id
+            peer_name = receiver_name
+            last_from_me = True
+        elif my_uid and receiver_id == my_uid:
+            peer_id = sender_id
+            peer_name = sender_name
+            last_from_me = False
+        else:
+            peer_id = sender_id
+            peer_name = sender_name
+            last_from_me = False
+
+        created_at = str(row.get("created_at") or "").strip()
+        ts, time_local = _parse_iso_timestamp(created_at)
+        content = str(row.get("content") or "").strip()
+        latest_id = int(row.get("max_id") or row.get("id") or 0)
+        viewed = True if last_from_me else bool(row.get("viewed", 0))
+
+        conv = MessageConversation(
+            peer_id=peer_id,
+            peer_name=peer_name,
+            latest_id=latest_id,
+            latest_content=content,
+            latest_preview=clean_markdown_preview(content),
+            latest_created_at=created_at,
+            latest_ts=ts,
+            time_local=time_local,
+            viewed=viewed,
+            last_from_me=last_from_me,
+        )
+        existing = by_peer.get(peer_id)
+        if existing is None or conv.latest_ts > existing.latest_ts or (
+            conv.latest_ts == existing.latest_ts and conv.latest_id > existing.latest_id
+        ):
+            # Preserve unread state if any row in this conversation is unread
+            if existing is not None and not existing.viewed:
+                conv.viewed = False
+            by_peer[peer_id] = conv
+        elif not conv.viewed:
+            existing.viewed = False
+
+    return sorted(by_peer.values(), key=lambda c: (c.latest_ts, c.latest_id), reverse=True)
+
+
+def parse_message_thread(payload: dict[str, Any]) -> MessageThread:
+    """Parse /api/notification/message/with/{uid} JSON payload into MessageThread."""
+    talk_to = payload.get("talkTo") if isinstance(payload.get("talkTo"), dict) else {}
+    peer_id = int(talk_to.get("member_id") or 0)
+    peer_name = clean_text(str(talk_to.get("member_name") or f"UID:{peer_id}"))
+    rank_val = talk_to.get("rank")
+    peer_rank = int(rank_val) if isinstance(rank_val, (int, float)) else 0
+
+    msgs: list[PrivateMessage] = []
+    raw_rows = payload.get("msgArray") if isinstance(payload.get("msgArray"), list) else []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            mid = int(row.get("id", 0))
+            sender_id = int(row.get("sender_id", 0))
+            receiver_id = int(row.get("receiver_id", 0))
+        except (TypeError, ValueError):
+            continue
+        created_at = str(row.get("created_at") or "").strip()
+        ts, time_local = _parse_iso_timestamp(created_at)
+        msgs.append(
+            PrivateMessage(
+                id=mid,
+                sender_id=sender_id,
+                receiver_id=receiver_id,
+                viewed=bool(row.get("viewed", 0)),
+                content=str(row.get("content") or ""),
+                created_at=created_at,
+                created_ts=ts,
+                time_local=time_local,
+                is_markdown=bool(row.get("is_markdown", 1)),
+            )
+        )
+    msgs.sort(key=lambda m: (m.created_ts, m.id))
+    return MessageThread(peer_id=peer_id, peer_name=peer_name, peer_rank=peer_rank, messages=msgs)
 
 
 def format_relative_time(ts: float, now: float | None = None) -> str:

@@ -6,6 +6,8 @@ import argparse
 import getpass
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -68,6 +70,8 @@ from nodeseek_cli.ui import (
     render_account_dashboard,
     render_categories,
     render_checkin_result,
+    render_message_thread,
+    render_notifications_overview,
     render_post_detail,
     render_post_list,
 )
@@ -199,17 +203,20 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     if args.rss or args.rss_url:
         source = "rss"
+        current_user = None
         try:
             posts = client.fetch_rss(rss_url=args.rss_url)
         except NodeSeekError as exc:
             print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
             return 1
     else:
+        current_user = None
         try:
             page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
             posts = page_data.posts
             total_pages = page_data.total_pages
             sort_used = page_data.sort_by
+            current_user = page_data.current_user
         except CloudflareChallengeError as exc:
             # Graceful fallback to RSS if main site challenges
             try:
@@ -262,6 +269,15 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     if fallback_note:
         print(paint(f"提示: {fallback_note}", Style.YELLOW))
+    if current_user is not None and current_user.unread_count > 0:
+        unread_summary = current_user.unread_counts.summary_text()
+        print(
+            paint(
+                f"🔔 提醒: 你有 {current_user.unread_count} 条未读通知（{unread_summary}），运行 `nodeseek notify` 查看",
+                Style.YELLOW,
+                Style.BOLD,
+            )
+        )
 
     print(
         render_post_list(
@@ -803,6 +819,311 @@ def cmd_comment(args: argparse.Namespace) -> int:
     return 1
 
 
+def _send_desktop_alert(title: str, body: str) -> None:
+    """Best-effort OS desktop notification (Linux notify-send / macOS osascript)."""
+    try:
+        if shutil.which("notify-send"):
+            subprocess.run(
+                ["notify-send", "-a", "NodeSeek CLI", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        elif sys.platform == "darwin" and shutil.which("osascript"):
+            safe_t = title.replace('"', '\\"')
+            safe_b = body.replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{safe_b}" with title "{safe_t}"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+    except Exception:
+        pass
+
+
+def _resolve_my_uid(client: NodeSeekClient) -> int | None:
+    cache = load_list_cache()
+    sample_id = int(cache[0]["post_id"]) if cache and cache[0].get("post_id") else None
+    try:
+        st = client.fetch_login_status(sample_post_id=sample_id)
+        if st.logged_in and st.user and st.user.member_id:
+            return st.user.member_id
+    except NodeSeekError:
+        pass
+    return None
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    action = getattr(args, "notify_action", None) or "list"
+    cfg = load_config()
+    client = NodeSeekClient(cfg, timeout=args.timeout)
+
+    if action == "list":
+        kind = (getattr(args, "type", None) or "all").lower()
+        unread_only = bool(getattr(args, "unread", False))
+        limit = int(getattr(args, "limit", 15))
+        as_json = bool(getattr(args, "json", False))
+        try:
+            counts = client.fetch_unread_counts()
+            at_me = client.fetch_at_me_notifications() if kind in ("all", "at", "at_me") else None
+            replies = client.fetch_reply_notifications() if kind in ("all", "reply") else None
+            convs = None
+            if kind in ("all", "message", "msg"):
+                my_uid = _resolve_my_uid(client)
+                convs = client.fetch_message_conversations(my_uid=my_uid)
+        except AuthRequiredError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "status": "cloudflare", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "status": "error", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            payload: dict[str, object] = {"unread": counts.to_dict()}
+            if at_me is not None:
+                items = [x for x in at_me if not x.viewed] if unread_only else at_me
+                payload["at_me"] = [x.to_dict() for x in (items[:limit] if limit > 0 else items)]
+            if replies is not None:
+                items = [x for x in replies if not x.viewed] if unread_only else replies
+                payload["reply"] = [x.to_dict() for x in (items[:limit] if limit > 0 else items)]
+            if convs is not None:
+                items_c = [x for x in convs if not x.viewed] if unread_only else convs
+                payload["message"] = [x.to_dict() for x in (items_c[:limit] if limit > 0 else items_c)]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        print(
+            render_notifications_overview(
+                counts,
+                at_me=at_me,
+                replies=replies,
+                conversations=convs,
+                unread_only=unread_only,
+                limit=limit,
+                base_url=cfg.base_url,
+            )
+        )
+        return 0
+
+    if action == "talk":
+        peer_uid = int(args.uid)
+        limit = int(getattr(args, "limit", 30))
+        no_mark = bool(getattr(args, "no_mark_read", False))
+        as_json = bool(getattr(args, "json", False))
+        try:
+            my_uid = _resolve_my_uid(client)
+            thread = client.fetch_message_thread(peer_uid)
+            if not no_mark and my_uid:
+                unread_ids = [m.id for m in thread.messages if (not m.viewed and m.receiver_id == my_uid)]
+                if unread_ids:
+                    try:
+                        client.mark_notifications_read("message", ids=unread_ids)
+                    except NodeSeekError:
+                        pass
+        except AuthRequiredError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(json.dumps(thread.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        print(render_message_thread(thread, my_uid=my_uid, limit=limit))
+        return 0
+
+    if action == "send":
+        peer_uid = int(args.uid)
+        content = " ".join(args.content).strip()
+        markdown = not bool(getattr(args, "plain", False))
+        as_json = bool(getattr(args, "json", False))
+        try:
+            ok, msg = client.send_private_message(peer_uid, content, markdown=markdown)
+        except AuthRequiredError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(json.dumps({"ok": ok, "receiver_uid": peer_uid, "message": msg}, ensure_ascii=False, indent=2))
+            return 0
+        print(paint(f"✓ 私信已发送给 UID:{peer_uid}（{msg}）", Style.GREEN, Style.BOLD))
+        return 0
+
+    if action == "read":
+        target = (getattr(args, "target", None) or "all").lower()
+        specific_id = getattr(args, "id", None)
+        as_json = bool(getattr(args, "json", False))
+        kind_map = {
+            "all": "all",
+            "at": "at_me",
+            "at_me": "at_me",
+            "reply": "reply",
+            "message": "message",
+            "msg": "message",
+        }
+        kind = kind_map.get(target)
+        if not kind:
+            print(paint(f"错误: 不支持的通知类型 '{target}'，可选: all / at / reply / message。", Style.RED), file=sys.stderr)
+            return 1
+        try:
+            if specific_id is not None:
+                if kind == "all":
+                    print(paint("错误: 指定 --id 时请同时指定具体类型（at / reply / message）。", Style.RED), file=sys.stderr)
+                    return 1
+                client.mark_notifications_read(kind, ids=[int(specific_id)])
+                label = f"已将 {kind} 通知 #{specific_id} 标记为已读"
+            else:
+                client.mark_notifications_read(kind, mark_all=True)
+                label_map = {"all": "全部通知", "at_me": "@我 通知", "reply": "主题回复通知", "message": "私信通知"}
+                label = f"已将{label_map[kind]}全部标记为已读"
+        except AuthRequiredError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(json.dumps({"ok": True, "target": kind, "id": specific_id, "message": label}, ensure_ascii=False))
+            return 0
+        print(paint(f"✓ {label}", Style.GREEN, Style.BOLD))
+        return 0
+
+    if action == "watch":
+        interval = max(15, int(getattr(args, "interval", 60)))
+        bell_flag = getattr(args, "bell", None)
+        use_bell = cfg.effective_notify_bell() if bell_flag is None else bool(bell_flag)
+        use_desktop = bool(getattr(args, "desktop", False))
+
+        print(
+            paint(
+                f"🔔 开始监听 NodeSeek 通知提醒（每 {interval} 秒检测一次，响铃={'开' if use_bell else '关'}，按 Ctrl+C 退出）",
+                Style.CYAN,
+                Style.BOLD,
+            )
+        )
+        seen_at: set[int] = set()
+        seen_reply: set[int] = set()
+        seen_msg: dict[int, int] = {}
+        my_uid = _resolve_my_uid(client)
+        first_round = True
+
+        try:
+            while True:
+                try:
+                    counts = client.fetch_unread_counts()
+                    if first_round:
+                        at_items = client.fetch_at_me_notifications()
+                        rp_items = client.fetch_reply_notifications()
+                        cv_items = client.fetch_message_conversations(my_uid=my_uid)
+                        seen_at.update(i.id for i in at_items)
+                        seen_reply.update(i.id for i in rp_items)
+                        for c in cv_items:
+                            seen_msg[c.peer_id] = c.latest_id
+                        if counts.total > 0:
+                            print(
+                                render_notifications_overview(
+                                    counts,
+                                    at_me=[i for i in at_items if not i.viewed],
+                                    replies=[i for i in rp_items if not i.viewed],
+                                    conversations=[c for c in cv_items if not c.viewed],
+                                    unread_only=True,
+                                    limit=10,
+                                    base_url=cfg.base_url,
+                                )
+                            )
+                            if use_bell:
+                                sys.stdout.write("\a")
+                                sys.stdout.flush()
+                        else:
+                            print(paint("  当前暂无未读通知，正在后台等待新通知...", Style.DIM))
+                        first_round = False
+                    else:
+                        new_lines: list[str] = []
+                        if counts.at_me > 0:
+                            for item in reversed(client.fetch_at_me_notifications()):
+                                if not item.viewed and item.id not in seen_at:
+                                    seen_at.add(item.id)
+                                    ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
+                                    print(
+                                        f"{paint(ts_s, Style.DIM)} {paint('[@我]', Style.MAGENTA, Style.BOLD)} "
+                                        f"{paint(item.commenter_name, Style.GREEN)} 在《{paint(item.title, Style.BOLD)}》#{item.floor_id} @了你 "
+                                        f"{paint(item.link(cfg.base_url), Style.BLUE)}"
+                                    )
+                                    new_lines.append(f"{item.commenter_name} 在《{item.title}》@了你")
+                        if counts.reply > 0:
+                            for item in reversed(client.fetch_reply_notifications()):
+                                if not item.viewed and item.id not in seen_reply:
+                                    seen_reply.add(item.id)
+                                    ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
+                                    print(
+                                        f"{paint(ts_s, Style.DIM)} {paint('[回复]', Style.CYAN, Style.BOLD)} "
+                                        f"{paint(item.commenter_name, Style.GREEN)} 回复了《{paint(item.title, Style.BOLD)}》#{item.floor_id} "
+                                        f"{paint(item.link(cfg.base_url), Style.BLUE)}"
+                                    )
+                                    new_lines.append(f"{item.commenter_name} 回复了《{item.title}》")
+                        if counts.message > 0:
+                            for conv in reversed(client.fetch_message_conversations(my_uid=my_uid)):
+                                if not conv.viewed and seen_msg.get(conv.peer_id, 0) < conv.latest_id:
+                                    seen_msg[conv.peer_id] = conv.latest_id
+                                    ts_s = conv.time_local[11:] if len(conv.time_local) >= 19 else "刚刚"
+                                    print(
+                                        f"{paint(ts_s, Style.DIM)} {paint('[私信]', Style.YELLOW, Style.BOLD)} "
+                                        f"{paint(conv.peer_name, Style.GREEN)}(UID:{conv.peer_id}): {conv.latest_preview}"
+                                    )
+                                    new_lines.append(f"私信 {conv.peer_name}: {conv.latest_preview[:60]}")
+                        if new_lines:
+                            if use_bell:
+                                sys.stdout.write("\a")
+                                sys.stdout.flush()
+                            if use_desktop:
+                                _send_desktop_alert(
+                                    f"NodeSeek 新通知（未读 {counts.total}）",
+                                    "\n".join(new_lines[:3]),
+                                )
+                except AuthRequiredError as exc:
+                    print(paint(f"[错误] {exc}", Style.RED), file=sys.stderr)
+                    return 2
+                except NodeSeekError as exc:
+                    print(paint(f"[警告] 检测通知失败: {exc}", Style.YELLOW), file=sys.stderr)
+
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print("\n已停止通知监听。")
+            return 0
+
+    print(paint(f"未知子命令: {action}", Style.RED), file=sys.stderr)
+    return 1
+
+
 def cmd_whoami(args: argparse.Namespace) -> int:
     cfg = load_config()
     client = NodeSeekClient(cfg, timeout=args.timeout)
@@ -858,6 +1179,9 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             args.fixed,
             args.rss_url is not None,
             args.base_url is not None,
+            getattr(args, "bell", False),
+            getattr(args, "no_bell", False),
+            getattr(args, "notify_interval", None) is not None,
         ]
     )
 
@@ -896,6 +1220,16 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             changed = True
         if args.base_url is not None:
             cfg.base_url = (args.base_url.strip() or DEFAULT_BASE_URL).rstrip("/")
+            changed = True
+        if getattr(args, "bell", False):
+            cfg.notify_bell = True
+            changed = True
+        if getattr(args, "no_bell", False):
+            cfg.notify_bell = False
+            changed = True
+        if getattr(args, "notify_interval", None) is not None:
+            val = int(args.notify_interval)
+            cfg.notify_interval = 0 if val <= 0 else max(15, min(3600, val))
             changed = True
 
     if not changed:
@@ -976,6 +1310,8 @@ def cmd_config_show(args: argparse.Namespace) -> int:
         "random_checkin": cfg.random_checkin,
         "sort_by": cfg.effective_sort_by(),
         "theme": cfg.effective_theme(),
+        "notify_bell": cfg.effective_notify_bell(),
+        "notify_interval": cfg.effective_notify_interval(),
         "rss_url": cfg.rss_url,
         "base_url": cfg.base_url,
     }
@@ -992,6 +1328,9 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     print(f"  默认签到  : {'随机鸡腿 (?random=true)' if cfg.random_checkin else '固定 5 鸡腿 (?random=false)'}")
     print(f"  默认排序  : {sort_label(data['sort_by'])} ({data['sort_by']})")
     print(f"  界面主题  : {data['theme']}")
+    ni = data["notify_interval"]
+    ni_txt = f"每 {ni} 秒" if ni > 0 else "已关闭"
+    print(f"  通知提醒  : 响铃={'开' if data['notify_bell'] else '关'} · 自动检测={ni_txt}")
     print(f"  RSS 地址  : {data['rss_url']}")
     print(f"  主站地址  : {data['base_url']}")
     return 0
@@ -1022,6 +1361,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  nodeseek list -c tech -k vps    # 筛选技术版包含 vps 的帖子\n"
             "  nodeseek post 1                 # 查看列表中第 1 篇帖子详情与评论\n"
             "  nodeseek comment 1147531 前排支持 # 对指定帖子发表评论\n"
+            "  nodeseek notify                 # 查看未读通知（@我 / 主题回复 / 私信）\n"
+            "  nodeseek notify watch           # 后台实时监听新通知并响铃提醒\n"
             "  nodeseek whoami                 # 查看当前账号登录状态与鸡腿\n"
             "  nodeseek config import-curl     # 从浏览器 Copy as cURL 导入 Cookie\n"
             "  nodeseek checkin                # 执行每日签到（默认随机鸡腿）\n"
@@ -1141,6 +1482,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_whoami.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_whoami.set_defaults(func=cmd_whoami)
 
+    # notify / notifications
+    p_notify = sub.add_parser(
+        "notify",
+        aliases=["notifications", "notif", "inbox", "msg"],
+        help="查看通知（@我 / 主题回复 / 私信与系统通知）、标记已读或实时监听提醒",
+    )
+    p_notify.add_argument(
+        "-t",
+        "--type",
+        choices=("all", "at", "reply", "message"),
+        default="all",
+        help="筛选通知分类（默认 all）",
+    )
+    p_notify.add_argument("-u", "--unread", action="store_true", help="仅显示未读通知")
+    p_notify.add_argument("-n", "--limit", type=int, default=15, help="每个分类最多显示条数（默认 15，0 为全部）")
+    p_notify.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_notify.set_defaults(func=cmd_notify, notify_action="list")
+    notify_sub = p_notify.add_subparsers(dest="notify_action")
+
+    p_n_list = notify_sub.add_parser("list", aliases=["ls"], help="列出 @我 / 主题回复 / 私信通知")
+    p_n_list.add_argument("-t", "--type", choices=("all", "at", "reply", "message"), default="all", help="筛选通知分类")
+    p_n_list.add_argument("-u", "--unread", action="store_true", help="仅显示未读通知")
+    p_n_list.add_argument("-n", "--limit", type=int, default=15, help="每个分类最多显示条数（0 为全部）")
+    p_n_list.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_n_list.set_defaults(func=cmd_notify, notify_action="list")
+
+    p_n_talk = notify_sub.add_parser("talk", aliases=["chat", "dm"], help="查看与指定用户的私信/系统通知对话")
+    p_n_talk.add_argument("uid", type=int, help="对方 UID（如系统通知为 5230）")
+    p_n_talk.add_argument("-n", "--limit", type=int, default=30, help="显示最近条数（默认 30，0 为全部）")
+    p_n_talk.add_argument("--no-mark-read", action="store_true", help="查看时不自动标记已读")
+    p_n_talk.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_n_talk.set_defaults(func=cmd_notify, notify_action="talk")
+
+    p_n_send = notify_sub.add_parser("send", help="向指定 UID 发送私信")
+    p_n_send.add_argument("uid", type=int, help="对方 UID")
+    p_n_send.add_argument("content", nargs="+", help="私信正文内容")
+    p_n_send.add_argument("--plain", action="store_true", help="按纯文本发送（关闭 Markdown）")
+    p_n_send.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_n_send.set_defaults(func=cmd_notify, notify_action="send")
+
+    p_n_read = notify_sub.add_parser("read", aliases=["mark"], help="将通知标记为已读")
+    p_n_read.add_argument(
+        "target",
+        nargs="?",
+        default="all",
+        choices=("all", "at", "reply", "message"),
+        help="要标记已读的通知分类（默认 all）",
+    )
+    p_n_read.add_argument("--id", type=int, help="仅标记单条指定通知 ID（需指定具体分类）")
+    p_n_read.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_n_read.set_defaults(func=cmd_notify, notify_action="read")
+
+    p_n_watch = notify_sub.add_parser("watch", help="实时监听新通知并在到达时提醒（支持终端响铃与桌面通知）")
+    p_n_watch.add_argument("-i", "--interval", type=int, default=60, help="轮询间隔秒数（默认 60，最小 15）")
+    bell_group = p_n_watch.add_mutually_exclusive_group()
+    bell_group.add_argument("--bell", dest="bell", action="store_true", default=None, help="新通知到达时响铃提醒")
+    bell_group.add_argument("--no-bell", dest="bell", action="store_false", help="关闭终端响铃")
+    p_n_watch.add_argument("--desktop", action="store_true", help="同时发送系统桌面通知（notify-send / osascript）")
+    p_n_watch.set_defaults(func=cmd_notify, notify_action="watch")
+
     # watch
     p_watch = sub.add_parser("watch", help="持续监控新帖（按分类/关键词）")
     p_watch.add_argument("-c", "--category", help="按分类过滤")
@@ -1168,6 +1569,10 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_mode.add_argument("--fixed", action="store_true", help="默认使用固定 5 鸡腿签到")
     p_cfg_set.add_argument("--rss-url", help="自定义 RSS 地址")
     p_cfg_set.add_argument("--base-url", help="自定义主站地址")
+    bell_cfg = p_cfg_set.add_mutually_exclusive_group()
+    bell_cfg.add_argument("--bell", action="store_true", help="开启新通知终端响铃提醒")
+    bell_cfg.add_argument("--no-bell", action="store_true", help="关闭新通知终端响铃提醒")
+    p_cfg_set.add_argument("--notify-interval", type=int, help="TUI 后台检测未读通知间隔秒数（0 关闭，最小 15）")
     p_cfg_set.set_defaults(func=cmd_config_set)
 
     p_cfg_curl = cfg_sub.add_parser("import-curl", help="从浏览器「复制为 cURL」一键导入 Cookie 和 UA")

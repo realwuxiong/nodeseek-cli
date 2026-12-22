@@ -63,6 +63,8 @@ class Config:
     auto_checkin_time: str = "00:00"  # Daily start time in Asia/Shanghai (HH:MM)
     auto_checkin_delay: int = 30  # Random delay window in minutes (0..1440)
     auto_checkin_mode: str = ""  # "" (follow random_checkin) | "random" | "fixed"
+    notify_bell: bool = True  # Ring terminal bell (\a) when new notifications arrive
+    notify_interval: int = 60  # Background unread poll interval in seconds (0 disables)
 
     def effective_cookie(self) -> str:
         return os.environ.get("NODESEEK_COOKIE", "").strip() or self.cookie.strip()
@@ -89,6 +91,26 @@ class Config:
                 return candidate
         return "replyTime"
 
+    def effective_notify_bell(self) -> bool:
+        env_val = os.environ.get("NODESEEK_NOTIFY_BELL", "").strip().lower()
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        return bool(self.notify_bell)
+
+    def effective_notify_interval(self) -> int:
+        env_val = os.environ.get("NODESEEK_NOTIFY_INTERVAL", "").strip()
+        val = self.notify_interval
+        if env_val:
+            try:
+                val = int(env_val)
+            except ValueError:
+                pass
+        if val <= 0:
+            return 0
+        return max(15, min(3600, int(val)))
+
 
 def load_config(path: Path | None = None) -> Config:
     cfg_path = path or get_config_path()
@@ -109,6 +131,15 @@ def load_config(path: Path | None = None) -> Config:
         raw_auto_delay = 30
     raw_auto_delay = max(0, min(1440, raw_auto_delay))
     raw_auto_mode = str(data.get("auto_checkin_mode", "") or "").lower().strip()
+    raw_notify_bell = bool(data.get("notify_bell", True))
+    try:
+        raw_notify_interval = int(data.get("notify_interval", 60))
+    except (TypeError, ValueError):
+        raw_notify_interval = 60
+    if raw_notify_interval > 0:
+        raw_notify_interval = max(15, min(3600, raw_notify_interval))
+    else:
+        raw_notify_interval = 0
     return Config(
         cookie=str(data.get("cookie", "") or ""),
         user_agent=str(data.get("user_agent", DEFAULT_USER_AGENT) or DEFAULT_USER_AGENT),
@@ -121,6 +152,8 @@ def load_config(path: Path | None = None) -> Config:
         auto_checkin_time=raw_auto_time or "00:00",
         auto_checkin_delay=raw_auto_delay,
         auto_checkin_mode=raw_auto_mode if raw_auto_mode in ("", "random", "fixed") else "",
+        notify_bell=raw_notify_bell,
+        notify_interval=raw_notify_interval,
     )
 
 
