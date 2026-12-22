@@ -595,7 +595,7 @@ def render_user_space(
     base_url: str = "https://www.nodeseek.com",
 ) -> str:
     """Render a user's profile and past posts or comments for CLI mode."""
-    width = terminal_width()
+    width = term_width()
     bar = paint("═" * width, Style.DIM)
     thin = paint("─" * width, Style.DIM)
     lines: list[str] = [bar]

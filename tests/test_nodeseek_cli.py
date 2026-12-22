@@ -1727,6 +1727,14 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         self.assertIn("#12", body_cmts)
         self.assertIn("前排支持", body_cmts)
 
+        # CLI render_user_space
+        from nodeseek_cli.ui import render_user_space
+        cli_p = render_user_space(app.user_space_profile, uid=56346, tab="posts", discussions=app.user_space_posts)
+        self.assertIn("spiritnet", cli_p)
+        self.assertIn("测试贴", cli_p)
+        cli_c = render_user_space(app.user_space_profile, uid=56346, tab="comments", comments=app.user_space_comments)
+        self.assertIn("前排支持", cli_c)
+
 
 if __name__ == "__main__":
     unittest.main()
