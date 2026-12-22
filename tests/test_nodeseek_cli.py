@@ -1324,6 +1324,22 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         self.assertEqual(app._frame_graphics, [])
         self.assertIn("继续上下滚动完整显示", clipped_lines[0])
 
+        # Regression: _render_frame with uncached images must never deadlock on self._lock
+        import io
+        from unittest.mock import patch
+
+        tiny_png = encode_png_rgba(2, 2, bytes([255, 0, 0, 255] * 4))
+        fake_fetched = FetchedImage(url=img.url, data=tiny_png, content_type="image/png", fmt="png")
+        app._inline_images.clear()
+        app._inline_image_loading.clear()
+        app._inline_image_errors.clear()
+        app.post_render_width = 0
+        app.post_scroll = 0
+        fake_out = io.StringIO()
+        with patch("sys.stdout", fake_out), patch("nodeseek_cli.tui.fetch_image", return_value=fake_fetched):
+            app._render_frame()
+        self.assertIn("正在加载内联图片", fake_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

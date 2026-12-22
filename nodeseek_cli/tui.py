@@ -791,7 +791,9 @@ class NodeSeekTUI:
         self.busy_count: int = 0
         self.busy_label: str = ""
         self._spinner_tick: int = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._pending_inline_prefetch: PostDetail | None = None
+        self._pending_viewer_reload: bool = False
         self._dirty = True
         self._running = True
         self._last_ctrl_c: float = 0.0
@@ -3403,7 +3405,7 @@ class NodeSeekTUI:
                     break
             self._pending_target_floor = None
         if needs_prefetch:
-            self._prefetch_post_inline_images(detail)
+            self._pending_inline_prefetch = detail
 
     def _notify_badge(self) -> tuple[str, int]:
         t = self.theme
@@ -3883,7 +3885,7 @@ class NodeSeekTUI:
             and self.image_viewer_payload_key != expected_key
             and self.busy_count == 0
         ):
-            self._load_viewer_image_async()
+            self._pending_viewer_reload = True
 
         # When native graphic payload is ready, leave clean canvas lines for the protocol overlay
         if self.image_viewer_payload and not self.image_viewer_error:
@@ -4760,6 +4762,15 @@ class NodeSeekTUI:
             self._last_body_signature = body_sig
             self._had_graphics_last_frame = bool(self._frame_graphics)
             self._dirty = False
+            pending_prefetch = self._pending_inline_prefetch
+            self._pending_inline_prefetch = None
+            pending_viewer_reload = self._pending_viewer_reload
+            self._pending_viewer_reload = False
+
+        if pending_prefetch is not None:
+            self._prefetch_post_inline_images(pending_prefetch)
+        if pending_viewer_reload:
+            self._load_viewer_image_async()
 
     # ── Lifecycle ────────────────────────────────────────────────
 
