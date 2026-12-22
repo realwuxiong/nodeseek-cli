@@ -2129,7 +2129,7 @@ def build_parser() -> argparse.ArgumentParser:
     # update / upgrade
     p_upd = sub.add_parser("update", aliases=["upgrade"], help="检查并一键更新 nodeseek-cli 到最新版本")
     p_upd.add_argument("-c", "--check", action="store_true", help="仅检查是否有新版本，不执行更新")
-    p_upd.add_argument("-f", "--force", action="store_true", help="强制覆盖更新（即使版本相同或有本地改动）")
+    p_upd.add_argument("-f", "--force", action="store_true", help="版本相同且安装文件未改动时也重新安装")
     p_upd.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_upd.set_defaults(func=cmd_update)
 

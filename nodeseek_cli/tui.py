@@ -2740,7 +2740,7 @@ class NodeSeekTUI:
             if low in ("force", "--force", "强制"):
                 self.apply_update_async(force=True)
                 return
-            self._set_status("用法: /update（检查更新） | /update now（一键更新） | /update force（强制覆盖）", "warn")
+            self._set_status("用法: /update（检查更新） | /update now（同步远端代码） | /update force（同版本也重新安装）", "warn")
             return
 
         if cmd in ("/status", "/me", "/whoami", "/credit"):

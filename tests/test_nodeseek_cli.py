@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from nodeseek_cli.autocheckin import (
     DEFAULT_AUTO_TIME,
@@ -116,6 +119,7 @@ from nodeseek_cli.updater import (
     extract_version_from_init,
     is_newer_version,
     parse_version_tuple,
+    perform_update,
 )
 
 
@@ -700,6 +704,58 @@ class TestAutoCheckinAndLogs(unittest.TestCase):
 
 
 class TestUpdater(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "Git is required for self-update")
+    def test_git_update_replaces_installed_code_with_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            upstream = Path(tempdir) / "upstream"
+            checkout = Path(tempdir) / "checkout"
+
+            def git(path: Path, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+                    text=True,
+                    stderr=subprocess.PIPE,
+                ).strip()
+
+            upstream.mkdir()
+            git(upstream, "init", "--initial-branch=master")
+            package = upstream / "nodeseek_cli"
+            package.mkdir()
+            (package / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+            git(upstream, "add", ".")
+            git(upstream, "commit", "-m", "Initial version")
+            git(upstream, "clone", "--depth=1", upstream.as_uri(), str(checkout))
+            (package / "__init__.py").write_text('__version__ = "0.2.0"\n', encoding="utf-8")
+            git(upstream, "commit", "-am", "New version")
+            git(checkout, "fetch", "--depth=1", "origin", "master")
+
+            with (
+                patch("nodeseek_cli.updater.check_for_updates", side_effect=AssertionError("Unexpected API check")),
+                patch("nodeseek_cli.updater._save_update_cache"),
+                patch("nodeseek_cli.updater.append_cli_log"),
+            ):
+                updated, _, info = perform_update(cfg=Config(), install_dir=checkout)
+                self.assertTrue(updated)
+                self.assertEqual(info.current_version, "0.2.0")
+                self.assertEqual(git(checkout, "rev-parse", "HEAD"), git(upstream, "rev-parse", "HEAD"))
+
+                installed = checkout / "nodeseek_cli" / "__init__.py"
+                installed.write_text("local commit\n", encoding="utf-8")
+                git(checkout, "commit", "-am", "Local change")
+                installed.write_text("uncommitted change\n", encoding="utf-8")
+                (package / "__init__.py").write_text('__version__ = "0.3.0"\n', encoding="utf-8")
+                git(upstream, "commit", "-am", "New upstream change")
+                updated, _, info = perform_update(cfg=Config(), install_dir=checkout)
+                self.assertTrue(updated)
+                self.assertEqual(info.current_version, "0.3.0")
+                self.assertEqual(git(checkout, "rev-parse", "HEAD"), git(upstream, "rev-parse", "HEAD"))
+                self.assertEqual(installed.read_text(encoding="utf-8"), '__version__ = "0.3.0"\n')
+
+                self.assertFalse(perform_update(cfg=Config(), install_dir=checkout)[0])
+                installed.write_text("another uncommitted change\n", encoding="utf-8")
+                self.assertTrue(perform_update(cfg=Config(), install_dir=checkout)[0])
+                self.assertEqual(installed.read_text(encoding="utf-8"), '__version__ = "0.3.0"\n')
+
     def test_version_parsing_and_comparison(self) -> None:
         self.assertEqual(parse_version_tuple("0.1.0"), (0, 1, 0))
         self.assertEqual(parse_version_tuple("v1.2.10"), (1, 2, 10))

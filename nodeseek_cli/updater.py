@@ -165,13 +165,6 @@ def _detect_local_install(install_dir: Path) -> tuple[str, str, str, str]:
     return "tarball", "", repo, branch
 
 
-def _is_commit_ancestor(install_dir: Path, commit_sha: str) -> bool:
-    if not commit_sha or not (install_dir / ".git").exists() or not shutil.which("git"):
-        return False
-    res = _run_git(install_dir, ["merge-base", "--is-ancestor", commit_sha, "HEAD"])
-    return res.returncode == 0
-
-
 def _load_update_cache(cache_path: Path | None = None) -> dict[str, Any] | None:
     p = cache_path or get_update_cache_path()
     if not p.exists():
@@ -268,9 +261,7 @@ def check_for_updates(
     if latest_ver and is_newer_version(latest_ver, __version__):
         has_update = True
     elif latest_commit and local_commit and latest_commit != local_commit:
-        # Avoid false positives when local git repo is ahead of remote
-        if not _is_commit_ancestor(inst_dir, latest_commit):
-            has_update = True
+        has_update = True
 
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     if has_update:
@@ -309,38 +300,47 @@ def perform_update(
     timeout: int = 30,
     install_dir: Path | None = None,
 ) -> tuple[bool, str, UpdateInfo]:
-    """Update nodeseek-cli in place (git fast-forward or tarball replacement)."""
-    if cfg is None:
-        cfg = load_config()
+    """Replace the installed code with the remote branch or tarball."""
     inst_dir = install_dir or get_install_dir()
 
-    info = check_for_updates(cfg=cfg, use_cache=False, timeout=min(15, timeout), install_dir=inst_dir)
-    if not info.has_update and not force:
-        return False, f"当前已是最新版本 {info.current_label()}，无需更新。", info
-
-    before_label = info.current_label()
-
-    if info.install_method == "git" and (inst_dir / ".git").exists() and shutil.which("git"):
-        st = _run_git(inst_dir, ["status", "--porcelain"])
-        if st.stdout.strip() and not force:
-            raise UpdateError(
-                f"安装目录 {inst_dir} 存在未提交的本地修改，已中止更新以免覆盖（如确认覆盖可加 --force）。"
-            )
+    method, local_commit, repo, branch = _detect_local_install(inst_dir)
+    if method == "git":
+        info = UpdateInfo(
+            current_version=__version__, current_commit=local_commit, install_dir=str(inst_dir),
+            install_method=method, repo=repo, branch=branch,
+        )
+        before_label = info.current_label()
         # Try configured remote first, then fall back to public HTTPS
-        fetch_res = _run_git(inst_dir, ["fetch", "origin", info.branch], timeout=timeout)
+        fetch_res = _run_git(inst_dir, ["fetch", "origin", branch], timeout=timeout)
         if fetch_res.returncode != 0:
-            https_url = f"https://github.com/{info.repo}.git"
-            fetch_res = _run_git(inst_dir, ["fetch", https_url, info.branch], timeout=timeout)
+            https_url = f"https://github.com/{repo}.git"
+            fetch_res = _run_git(inst_dir, ["fetch", https_url, branch], timeout=timeout)
             if fetch_res.returncode != 0:
                 raise UpdateError(f"拉取远端代码失败: {fetch_res.stderr.strip() or fetch_res.stdout.strip()}")
 
-        if force:
-            upd_res = _run_git(inst_dir, ["reset", "--hard", "FETCH_HEAD"], timeout=timeout)
-        else:
-            upd_res = _run_git(inst_dir, ["merge", "--ff-only", "FETCH_HEAD"], timeout=timeout)
+        target = _run_git(inst_dir, ["log", "-1", "--format=%H%n%cI%n%s", "FETCH_HEAD"])
+        if target.returncode != 0:
+            raise UpdateError(f"读取远端提交失败: {target.stderr.strip()}")
+        info.latest_commit, info.latest_commit_date, subject = target.stdout.split("\n", 2)
+        info.latest_commit_message = subject.strip()
+        info.checked_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        if info.latest_commit == local_commit and not force:
+            status = _run_git(inst_dir, ["status", "--porcelain", "--untracked-files=no"])
+            if status.returncode == 0 and not status.stdout.strip():
+                info.latest_version = info.current_version
+                info.message = "当前已是最新版本"
+                return False, f"当前已是最新版本 {info.current_label()}，无需更新。", info
+
+        upd_res = _run_git(inst_dir, ["reset", "--hard", info.latest_commit], timeout=timeout)
         if upd_res.returncode != 0:
-            raise UpdateError(f"合并更新失败: {upd_res.stderr.strip() or upd_res.stdout.strip()}")
+            raise UpdateError(f"覆盖更新失败: {upd_res.stderr.strip() or upd_res.stdout.strip()}")
     else:
+        if cfg is None:
+            cfg = load_config()
+        info = check_for_updates(cfg=cfg, use_cache=False, timeout=min(15, timeout), install_dir=inst_dir)
+        if not info.has_update and not force:
+            return False, f"当前已是最新版本 {info.current_label()}，无需更新。", info
+        before_label = info.current_label()
         # Tarball update (no git required)
         tar_url = f"https://github.com/{info.repo}/archive/refs/heads/{info.branch}.tar.gz"
         raw_tar = _http_get_bytes(tar_url, cfg=cfg, timeout=timeout)
@@ -391,6 +391,8 @@ def perform_update(
     _, new_commit, _, _ = _detect_local_install(inst_dir)
     info.current_version = new_ver or info.latest_version or __version__
     info.current_commit = new_commit or info.latest_commit
+    if method == "git":
+        info.latest_version = info.current_version
     info.has_update = False
     info.message = f"已更新至 {info.current_label()}"
     _save_update_cache(info)

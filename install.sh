@@ -523,15 +523,12 @@ do_uninstall() {
 
 install_from_git() {
     local repo_url="https://github.com/${REPO}.git"
-    if [[ -d "$INSTALL_DIR/.git" ]]; then
+    if [[ -e "$INSTALL_DIR/.git" ]]; then
         info "检测到已有 Git 安装目录，正在拉取最新代码: ${INSTALL_DIR}"
-        git -C "$INSTALL_DIR" fetch "$repo_url" "$BRANCH" --depth=1 2>/dev/null || git -C "$INSTALL_DIR" fetch origin "$BRANCH"
-        git -C "$INSTALL_DIR" checkout "$BRANCH" 2>/dev/null || true
-        if git -C "$INSTALL_DIR" diff --quiet && git -C "$INSTALL_DIR" diff --cached --quiet; then
-            git -C "$INSTALL_DIR" merge --ff-only FETCH_HEAD
-        else
-            warn "目录 ${INSTALL_DIR} 存在本地未提交修改，跳过自动覆盖。"
+        if ! git -C "$INSTALL_DIR" fetch "$repo_url" "$BRANCH" 2>/dev/null; then
+            git -C "$INSTALL_DIR" fetch origin "$BRANCH" || return 1
         fi
+        git -C "$INSTALL_DIR" checkout --quiet --force -B "$BRANCH" FETCH_HEAD || return 1
     else
         info "正在从 GitHub 克隆 ${REPO} (${BRANCH}) 到 ${INSTALL_DIR} ..."
         local saved_runtime=""
@@ -654,10 +651,14 @@ main() {
     fi
 
     if command -v git >/dev/null 2>&1; then
-        install_from_git || {
-            warn "git 克隆失败，自动回退为源码压缩包安装..."
-            install_from_tarball
-        }
+        if [[ -e "$INSTALL_DIR/.git" ]]; then
+            install_from_git
+        else
+            install_from_git || {
+                warn "git 克隆失败，自动回退为源码压缩包安装..."
+                install_from_tarball
+            }
+        fi
     else
         install_from_tarball
     fi
