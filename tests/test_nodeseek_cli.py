@@ -1243,6 +1243,61 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         self.assertLessEqual(enc_k.rows, 20)
         enc_i = encode_image_with_metrics(fetched, "iterm2", max_cols=40, max_rows=20, env={})
         self.assertIn("1337;File=", enc_i.payload)
+
+        # Format sniffing for AVIF / BMP / JPEG
+        self.assertEqual(detect_image_format(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", url="https://x/a.jpg"), "avif")
+        self.assertEqual(detect_image_format(b"BM\x00\x00\x00\x00", url="https://x/a.bmp"), "bmp")
+
+        # fetch_image retries without Referer on HTTP 403 and omits image/avif in Accept
+        import io as _io
+        import urllib.error as _uerr
+        from unittest.mock import patch
+        from nodeseek_cli.images import fetch_image, has_pillow, prepare_png_bytes
+
+        seen_headers: list[dict[str, str]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = _io.BytesIO(payload)
+                self.headers = {"Content-Type": "image/jpeg"}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakeOpener:
+            def open(self, req: object, timeout: int = 10) -> _FakeResp:
+                hdrs = {k.lower(): v for k, v in req.header_items()}  # type: ignore[attr-defined]
+                seen_headers.append(hdrs)
+                if "referer" in hdrs:
+                    raise _uerr.HTTPError(req.full_url, 403, "Forbidden", {}, None)  # type: ignore[attr-defined]
+                return _FakeResp(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16)
+
+        with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            got = fetch_image("https://img.example.com/photo.jpg", Config(), use_cache=False)
+        self.assertEqual(got.fmt, "jpeg")
+        self.assertEqual(len(seen_headers), 2)
+        self.assertNotIn("avif", seen_headers[0].get("accept", "").lower())
+        self.assertNotIn("referer", seen_headers[1])
+
+        # Pillow JPEG decoding handles RGB, CMYK, and truncated JPEGs cleanly
+        if has_pillow():
+            from PIL import Image as _PilImage
+
+            for mode in ("RGB", "CMYK"):
+                buf = _io.BytesIO()
+                _PilImage.new(mode, (16, 12), (200, 100, 50) if mode == "RGB" else (0, 50, 100, 0)).save(buf, format="JPEG")
+                jpg_bytes = buf.getvalue()
+                out_png = prepare_png_bytes(jpg_bytes, fmt="jpeg", max_width=100, max_height=100)
+                self.assertEqual(detect_image_format(out_png), "png")
+            # Truncated JPEG (missing trailing EOI marker)
+            trunc_png = prepare_png_bytes(jpg_bytes[:-2], fmt="jpeg", max_width=100, max_height=100)
+            self.assertEqual(detect_image_format(trunc_png), "png")
         self.assertIn(f"width={enc_i.cols};height={enc_i.rows}", enc_i.payload)
         out_k = encode_image_for_protocol(fetched, "kitty", max_cols=40, max_rows=20, env={})
         self.assertEqual(out_k, enc_k.payload)

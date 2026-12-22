@@ -10,7 +10,9 @@ import io
 import os
 import re
 import select
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -61,6 +63,10 @@ def detect_image_format(data: bytes, content_type: str = "", url: str = "") -> s
         return "gif"
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "webp"
+    if len(head) >= 12 and head[4:8] == b"ftyp" and any(b in head[8:24] for b in (b"avif", b"avis", b"mif1")):
+        return "avif"
+    if head.startswith(b"BM"):
+        return "bmp"
     low_head = head.lstrip().lower()
     if low_head.startswith((b"<svg", b"<?xml")) and b"<svg" in data[:1024].lower():
         return "svg"
@@ -275,9 +281,10 @@ def fetch_image(
         try:
             data = cache_path.read_bytes()
             if data:
-                os.utime(cache_path, None)
                 fmt = detect_image_format(data, url=clean_url)
-                return FetchedImage(url=clean_url, data=data, content_type="", fmt=fmt, cached=True)
+                if not (fmt == "unknown" and data.lstrip().lower().startswith((b"<!doctype", b"<html"))):
+                    os.utime(cache_path, None)
+                    return FetchedImage(url=clean_url, data=data, content_type="", fmt=fmt, cached=True)
         except OSError:
             pass
 
@@ -287,32 +294,52 @@ def fetch_image(
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     opener = urllib.request.build_opener(*handlers)
 
-    headers = {
+    base_headers = {
         "User-Agent": config.effective_user_agent(),
-        "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
-        "Referer": f"{config.base_url}/",
+        # Omit image/avif so CDNs serve widely-supported PNG/JPEG/WebP instead of AVIF
+        "Accept": "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8",
     }
-    req = urllib.request.Request(clean_url, headers=headers, method="GET")
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            ct = resp.headers.get("Content-Type") or ""
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                buf = resp.read(65536)
-                if not buf:
-                    break
-                total += len(buf)
-                if total > MAX_IMAGE_BYTES:
-                    raise ImageRenderError(f"图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 大小限制")
-                chunks.append(buf)
-            data = b"".join(chunks)
-    except urllib.error.HTTPError as exc:
-        raise ImageRenderError(f"下载图片失败（HTTP {exc.code}）") from exc
-    except urllib.error.URLError as exc:
-        raise ImageRenderError(f"下载图片失败: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise ImageRenderError("下载图片超时") from exc
+    parsed_img = urllib.parse.urlparse(clean_url)
+    img_origin = f"{parsed_img.scheme}://{parsed_img.netloc}/" if parsed_img.scheme and parsed_img.netloc else ""
+    header_attempts = [
+        {**base_headers, "Referer": f"{config.base_url}/"},
+        dict(base_headers),  # Retry without Referer for anti-hotlink hosts (e.g. Sina/Weibo/OSS)
+    ]
+    if img_origin and img_origin.rstrip("/") != config.base_url.rstrip("/"):
+        header_attempts.append({**base_headers, "Referer": img_origin})
+
+    data = b""
+    ct = ""
+    last_http_err: urllib.error.HTTPError | None = None
+    for idx_attempt, headers in enumerate(header_attempts):
+        req = urllib.request.Request(clean_url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                ct = resp.headers.get("Content-Type") or ""
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    buf = resp.read(65536)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > MAX_IMAGE_BYTES:
+                        raise ImageRenderError(f"图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 大小限制")
+                    chunks.append(buf)
+                data = b"".join(chunks)
+                last_http_err = None
+                break
+        except urllib.error.HTTPError as exc:
+            last_http_err = exc
+            if exc.code in (401, 403) and idx_attempt + 1 < len(header_attempts):
+                continue
+            raise ImageRenderError(f"下载图片失败（HTTP {exc.code}）") from exc
+        except urllib.error.URLError as exc:
+            raise ImageRenderError(f"下载图片失败: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise ImageRenderError("下载图片超时") from exc
+    if last_http_err is not None:
+        raise ImageRenderError(f"下载图片失败（HTTP {last_http_err.code}）") from last_http_err
 
     if not data:
         raise ImageRenderError("图片响应为空")
@@ -546,6 +573,63 @@ def _decode_gdk_pixbuf_ctypes(data: bytes) -> tuple[int, int, bytes] | None:
                 pass
 
 
+def _convert_to_png_subprocess(
+    data: bytes,
+    *,
+    max_width: int = 1200,
+    max_height: int = 900,
+) -> bytes | None:
+    """Zero-dependency fallback to convert JPEG/WebP/GIF/BMP -> PNG via OS tools (macOS sips / ffmpeg / magick)."""
+    sips = shutil.which("sips")
+    magick = shutil.which("magick") or shutil.which("convert")
+    ffmpeg = shutil.which("ffmpeg")
+    if not (sips or magick or ffmpeg):
+        return None
+    tmp_in = ""
+    tmp_out = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="nsimg-in-", delete=False) as fin:
+            fin.write(data)
+            tmp_in = fin.name
+        with tempfile.NamedTemporaryFile(prefix="nsimg-out-", suffix=".png", delete=False) as fout:
+            tmp_out = fout.name
+
+        max_dim = max(160, min(max_width, max_height))
+        if sips:
+            cmd = [sips, "-s", "format", "png", "-Z", str(max(max_width, max_height)), tmp_in, "--out", tmp_out]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            if res.returncode == 0:
+                out_bytes = Path(tmp_out).read_bytes()
+                if out_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return out_bytes
+        if magick:
+            cmd = [magick, f"{tmp_in}[0]", "-auto-orient", "-resize", f"{max_width}x{max_height}>", f"png:{tmp_out}"]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            if res.returncode == 0:
+                out_bytes = Path(tmp_out).read_bytes()
+                if out_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return out_bytes
+        if ffmpeg:
+            vf = f"scale='min({max_width},iw)':'min({max_height},ih)':force_original_aspect_ratio=decrease"
+            cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", tmp_in, "-frames:v", "1", "-vf", vf, tmp_out]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            if res.returncode == 0:
+                out_bytes = Path(tmp_out).read_bytes()
+                if out_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return out_bytes
+        _ = max_dim
+        return None
+    except Exception:
+        return None
+    finally:
+        for p in (tmp_in, tmp_out):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
 def decode_image_rgba(
     data: bytes,
     *,
@@ -561,12 +645,16 @@ def decode_image_rgba(
     if detected == "svg":
         raise ImageRenderError("SVG 矢量图暂不支持终端像素渲染，请点击上方链接查看")
 
-    # 1. Pillow (best quality, EXIF orientation, all formats)
+    # 1. Pillow (best quality, EXIF orientation, all formats including CMYK/progressive/truncated JPEGs)
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image, ImageFile, ImageOps
 
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
         with Image.open(io.BytesIO(data)) as img:
-            img = ImageOps.exif_transpose(img)
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception:
+                pass
             if img.mode != "RGBA":
                 img = img.convert("RGBA")
             if img.width > max_width or img.height > max_height:
@@ -613,14 +701,20 @@ def prepare_png_bytes(
 
     # If Pillow is installed, resize oversized PNGs/JPEGs/WebPs smoothly to PNG
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image, ImageFile, ImageOps
 
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
         with Image.open(io.BytesIO(data)) as img:
-            img = ImageOps.exif_transpose(img)
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception:
+                pass
             if detected == "png" and img.width <= max_width and img.height <= max_height:
                 return data
-            if img.mode not in ("RGB", "RGBA"):
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
                 img = img.convert("RGBA")
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
             if img.width > max_width or img.height > max_height:
                 img.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
             out = io.BytesIO()
@@ -633,7 +727,11 @@ def prepare_png_bytes(
             return data
         raise ImageRenderError(f"转换 PNG 失败: {exc}") from exc
 
-    # No Pillow: decode via ctypes and encode PNG in pure Python
+    # No Pillow: try OS converter (macOS sips / magick / ffmpeg) first, then ctypes fallback
+    converted = _convert_to_png_subprocess(data, max_width=max_width, max_height=max_height)
+    if converted is not None:
+        return converted
+
     w, h, rgba = decode_image_rgba(data, fmt=detected, max_width=max_width, max_height=max_height)
     return encode_png_rgba(w, h, rgba)
 
@@ -877,10 +975,14 @@ def get_image_dimensions(data: bytes, fmt: str = "") -> tuple[int, int] | None:
 
     # Fallback via Pillow if available
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image, ImageFile, ImageOps
 
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
         with Image.open(io.BytesIO(data)) as im:
-            im = ImageOps.exif_transpose(im)
+            try:
+                im = ImageOps.exif_transpose(im)
+            except Exception:
+                pass
             return im.width, im.height
     except Exception:
         return None
@@ -953,14 +1055,22 @@ def encode_image_with_metrics(
             out_name = filename
             dims = get_image_dimensions(img_bytes, fmt=fetched.fmt)
         else:
-            img_bytes = prepare_png_bytes(
-                fetched.data,
-                fmt=fetched.fmt,
-                max_width=max_px_w,
-                max_height=max_px_h,
-            )
-            out_name = filename if filename.lower().endswith(".png") else f"{filename}.png"
-            dims = get_image_dimensions(img_bytes, fmt="png")
+            try:
+                img_bytes = prepare_png_bytes(
+                    fetched.data,
+                    fmt=fetched.fmt,
+                    max_width=max_px_w,
+                    max_height=max_px_h,
+                )
+                out_name = filename if filename.lower().endswith(".png") else f"{filename}.png"
+                dims = get_image_dimensions(img_bytes, fmt="png")
+            except ImageRenderError:
+                if fetched.fmt in ("png", "jpeg", "gif"):
+                    img_bytes = fetched.data
+                    out_name = filename
+                    dims = get_image_dimensions(img_bytes, fmt=fetched.fmt)
+                else:
+                    raise
         if dims:
             fit_cols, fit_rows = _fit_cell_box(dims[0], dims[1], max_cols, max_rows)
         else:
