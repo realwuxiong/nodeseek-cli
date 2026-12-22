@@ -63,6 +63,73 @@ CATEGORY_ALIASES.update({k.lower(): k for k in CATEGORY_LABELS})
 CATEGORY_ALIASES.update({"photo": "photo-share", "图": "photo-share", "水": "meaningless", "内板": "inside"})
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_ANY_ESC_RE = re.compile(
+    r"\x1b(?:\[[0-9;]*m|\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_ANSI_SGR_RE = re.compile(r"(\x1b\[[0-9;]*m)")
+
+
+def sanitize_ansi_sgr_line(line: str) -> str:
+    """Keep only safe SGR color/style escapes and resolve backspace/CR in an ANSI report line."""
+    def _keep_sgr(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return tok if tok.startswith("\x1b[") and tok.endswith("m") and _ANSI_SGR_RE.fullmatch(tok) else ""
+
+    cleaned = _ANSI_ANY_ESC_RE.sub(_keep_sgr, line)
+    parts = _ANSI_SGR_RE.split(cleaned)
+    cur_sgr: list[str] = []
+    cells: list[tuple[str, str]] = []
+    pos = 0
+
+    for idx, tok in enumerate(parts):
+        if not tok:
+            continue
+        if idx % 2 == 1:
+            if tok in ("\x1b[0m", "\x1b[m"):
+                cur_sgr.clear()
+            else:
+                if tok.startswith("\x1b[0;"):
+                    cur_sgr.clear()
+                cur_sgr.append(tok)
+            continue
+        for ch in tok:
+            if ch == "\x08":
+                pos = max(0, pos - 1)
+            elif ch == "\r":
+                pos = 0
+            elif ch == "\x1b":
+                continue
+            elif ch == "\t":
+                style = "".join(cur_sgr)
+                for _ in range(4):
+                    if pos < len(cells):
+                        cells[pos] = (style, " ")
+                    else:
+                        cells.append((style, " "))
+                    pos += 1
+            elif ord(ch) < 32:
+                continue
+            else:
+                style = "".join(cur_sgr)
+                if pos < len(cells):
+                    cells[pos] = (style, ch)
+                else:
+                    cells.append((style, ch))
+                pos += 1
+
+    out: list[str] = []
+    active = ""
+    for style, ch in cells:
+        if style != active:
+            if active:
+                out.append("\x1b[0m")
+            if style:
+                out.append(style)
+            active = style
+        out.append(ch)
+    if active:
+        out.append("\x1b[0m")
+    return "".join(out)
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _POST_ID_RE = re.compile(r"/post-(\d+)(?:-(\d+))?")
 _SPACE_RE = re.compile(r"/space/(\d+)")
@@ -671,6 +738,12 @@ class _HtmlToTextParser(HTMLParser):
             if href and not href.startswith("javascript:"):
                 self._link_href = href
                 self._link_buf = []
+        elif tag == "span" and self._in_pre > 0:
+            ansicode = (attr_map.get("data-ansicode") or "").strip()
+            if ansicode == "27":
+                self._emit("\x1b")
+            elif ansicode == "8":
+                self._emit("\x08")
         elif tag == "img":
             src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
             alt = (attr_map.get("alt") or "").strip()
@@ -773,6 +846,7 @@ class _HtmlToMarkdownParser(HTMLParser):
         self._in_thead = False
         self._in_details = False
         self._in_summary = False
+        self._div_stack: list[str] = []
 
     def _emit(self, text: str) -> None:
         if not text:
@@ -827,6 +901,27 @@ class _HtmlToMarkdownParser(HTMLParser):
         elif tag == "p":
             if not self._list_stack and not self._in_cell:
                 self._ensure_blank_line()
+        elif tag == "div":
+            cls_set = set(amap.get("class", "").split())
+            if "nsk-magic-tab-title" in cls_set:
+                self._ensure_blank_line()
+                self._emit("## ")
+                self._div_stack.append("tab_title")
+            elif "nsk-magic-tab-body" in cls_set:
+                self._ensure_blank_line()
+                self._div_stack.append("tab_body")
+            else:
+                self._div_stack.append("")
+        elif tag == "span" and self._in_pre > 0:
+            ansicode = amap.get("data-ansicode", "").strip()
+            if ansicode == "27":
+                self._emit("\x1b")
+            elif ansicode == "8":
+                self._emit("\x08")
+            elif ansicode == "13":
+                self._emit("\r")
+            elif ansicode == "9":
+                self._emit("\t")
         elif tag == "blockquote":
             self._ensure_blank_line()
             self._quote_depth += 1
@@ -880,6 +975,12 @@ class _HtmlToMarkdownParser(HTMLParser):
             href = amap.get("href", "").strip()
             if href and not href.startswith("javascript:"):
                 self._link_stack.append((href, []))
+        elif tag == "span" and self._in_pre > 0:
+            ansicode = (attr_map.get("data-ansicode") or "").strip()
+            if ansicode == "27":
+                self._emit("\x1b")
+            elif ansicode == "8":
+                self._emit("\x08")
         elif tag == "img":
             src = (amap.get("src") or amap.get("data-src") or "").strip()
             alt = amap.get("alt", "").strip()
@@ -925,6 +1026,12 @@ class _HtmlToMarkdownParser(HTMLParser):
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
             if not self._in_cell:
                 self._emit("\n\n" if not self._list_stack else "\n")
+        elif tag == "div" and self._div_stack:
+            kind = self._div_stack.pop()
+            if kind == "tab_title":
+                self._emit("\n\n")
+            elif kind == "tab_body":
+                self._ensure_blank_line()
         elif tag == "blockquote":
             self._quote_depth = max(0, self._quote_depth - 1)
             self._emit("\n\n")
@@ -1014,10 +1121,10 @@ class _HtmlToMarkdownParser(HTMLParser):
 
     def get_markdown(self) -> str:
         raw = "".join(self._buf_stack[0])
-        raw = _ANSI_RE.sub("", raw)
         out_lines: list[str] = []
         in_fence = False
         fence_char = ""
+        fence_lang = ""
         blank_count = 0
         for line in raw.splitlines():
             stripped = line.strip()
@@ -1025,25 +1132,32 @@ class _HtmlToMarkdownParser(HTMLParser):
                 if not in_fence:
                     in_fence = True
                     fence_char = stripped[:4] if stripped.startswith("````") else "```"
+                    fence_lang = stripped[len(fence_char):].strip().lower()
                 elif stripped.startswith(fence_char):
                     in_fence = False
+                    fence_lang = ""
                 blank_count = 0
-                out_lines.append(line.rstrip())
+                out_lines.append(_ANSI_RE.sub("", line).rstrip())
                 continue
             if in_fence:
-                out_lines.append(line.rstrip())
+                if fence_lang == "ansi":
+                    out_lines.append(sanitize_ansi_sgr_line(line))
+                else:
+                    out_lines.append(_ANSI_RE.sub("", line).rstrip())
                 continue
-            if not stripped:
+            clean_line = _ANSI_RE.sub("", line)
+            clean_stripped = clean_line.strip()
+            if not clean_stripped:
                 blank_count += 1
                 if blank_count <= 1 and out_lines:
                     out_lines.append("")
                 continue
             blank_count = 0
             # Keep list indentation (2+ leading spaces before list marker), trim accidental single leading space
-            if re.match(r"^\s{2,}(?:[-*+] |\d+\. )", line):
-                out_lines.append(line.rstrip())
+            if re.match(r"^\s{2,}(?:[-*+] |\d+\. )", clean_line):
+                out_lines.append(clean_line.rstrip())
             else:
-                out_lines.append(line.lstrip().rstrip())
+                out_lines.append(clean_line.lstrip().rstrip())
         return "\n".join(out_lines).strip()
 
 

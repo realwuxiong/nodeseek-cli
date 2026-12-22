@@ -1198,6 +1198,53 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         plain = render_markdown_lines(md, 80, palette=CLI_PALETTE_PLAIN, indent="  ", images=imgs)
         self.assertNotIn("\x1b", "\n".join(r.text for r in plain))
 
+    def test_nodeseek_review_magic_tabs_and_ansi_blocks(self) -> None:
+        # NodeQuality / Check.Place HTML with nsk-magic-tabs + language-ansi + data-ansicode=27/8
+        nq_html = (
+            '<div class="nsk-magic-tabs">'
+            '<div class="nsk-magic-tab-title">💻基本信息</div>'
+            '<div class="nsk-magic-tab-body"><pre><code class="language-ansi">'
+            '<span data-ansicode="27"></span>[36m架构：<span data-ansicode="27"></span>[32mx86_64<span data-ansicode="27"></span>[0m\n'
+            '<span data-ansicode="27"></span>[36mGB5单核： <span data-ansicode="27"></span>[0m'
+            '<span data-ansicode="27"></span>[41m   <span data-ansicode="27"></span>[0m'
+            '<span data-ansicode="8"></span>'
+            '<span data-ansicode="27"></span>[41m<span data-ansicode="27"></span>[37m<span data-ansicode="27"></span>[1m|<span data-ansicode="27"></span>[0m475\n'
+            '<span data-ansicode="27"></span>[2J安全测试'
+            '</code></pre></div>'
+            '<div class="nsk-magic-tab-title">IPv4回程</div>'
+            '<div class="nsk-magic-tab-body"><p><img src="https://tcpquality.ibsgss.uk/r/demo.png?section=ipv4" alt=""></p></div>'
+            '</div>'
+        )
+        md = html_to_markdown(nq_html)
+        self.assertIn("## 💻基本信息", md)
+        self.assertIn("## IPv4回程", md)
+        self.assertIn("```ansi", md)
+        self.assertIn("\x1b[36m架构：", md)
+        self.assertNotIn("[2J", md)  # Dangerous non-SGR clear-screen sequence must be stripped
+        self.assertNotIn("\x08", md)  # Backspace resolved into line buffer
+
+        imgs = extract_images_from_markdown(md, floor="#0")
+        self.assertEqual(len(imgs), 1)
+        colored = render_markdown_lines(md, 90, palette=CLI_PALETTE_COLOR, images=imgs)
+        joined_color = "\n".join(r.text for r in colored)
+        self.assertIn("▌ 💻基本信息", strip_ansi(joined_color))
+        self.assertIn("▌ IPv4回程", strip_ansi(joined_color))
+        self.assertIn("\x1b[36m架构：", joined_color)
+        self.assertIn("\x1b[32mx86_64", joined_color)
+        # Backspace overwrote 3rd space with '|' -> 2 spaces before '|'
+        self.assertIn("GB5单核：   |475", strip_ansi(joined_color))
+        self.assertNotIn("[36m", strip_ansi(joined_color))
+
+        # Plain mode and html_to_plain_text contain zero raw ANSI codes
+        plain = render_markdown_lines(md, 90, palette=CLI_PALETTE_PLAIN, images=imgs)
+        joined_plain = "\n".join(r.text for r in plain)
+        self.assertNotIn("\x1b", joined_plain)
+        self.assertNotIn("[36m", joined_plain)
+        self.assertIn("架构：x86_64", joined_plain)
+        plain_txt = html_to_plain_text(nq_html)
+        self.assertNotIn("[36m", plain_txt)
+        self.assertIn("架构：x86_64", plain_txt)
+
     def test_native_image_protocol_detection_and_encoding(self) -> None:
         self.assertEqual(detect_image_protocol("auto", env={"KITTY_WINDOW_ID": "1"}, is_tty=True), "kitty")
         self.assertEqual(detect_image_protocol("auto", env={"TERM_PROGRAM": "ghostty"}, is_tty=True), "kitty")

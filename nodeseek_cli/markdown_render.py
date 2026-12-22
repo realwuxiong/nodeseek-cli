@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from nodeseek_cli.parsers import PostImage, is_sticker_image, unwrap_nodeseek_url
+from nodeseek_cli.parsers import PostImage, is_sticker_image, sanitize_ansi_sgr_line, unwrap_nodeseek_url
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -168,6 +168,8 @@ def _wrap_ansi(
             elif tok in ("\x1b[0m", "\x1b[m"):
                 active_sgr.clear()
             else:
+                if tok.startswith("\x1b[0;"):
+                    active_sgr.clear()
                 active_sgr.append(tok)
             continue
 
@@ -595,12 +597,17 @@ def render_markdown_lines(
 
             code_prefix = f"{indent}{p.code_border}│ {RESET}" if en else f"{indent}│ "
             code_cont = f"{indent}{p.code_border}│ {RESET}" if en else f"{indent}│ "
+            is_ansi_block = lang.lower() == "ansi"
             for cl in code_lines:
                 expanded = cl.replace("\t", "    ")
                 if not expanded:
                     out.append(RenderedLine(text=code_prefix.rstrip()))
                     continue
-                styled_cl = f"{p.code_block}{expanded}{RESET}" if en else expanded
+                if is_ansi_block:
+                    safe_ansi = sanitize_ansi_sgr_line(expanded)
+                    styled_cl = f"{safe_ansi}{RESET}" if en else strip_ansi(safe_ansi)
+                else:
+                    styled_cl = f"{p.code_block}{expanded}{RESET}" if en else expanded
                 for wl in _wrap_ansi(styled_cl, width, first_prefix=code_prefix, cont_prefix=code_cont, enabled=en):
                     out.append(RenderedLine(text=wl))
 
