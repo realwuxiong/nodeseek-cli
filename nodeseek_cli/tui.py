@@ -82,9 +82,12 @@ from nodeseek_cli.parsers import (
     PostImage,
     PostSummary,
     UnreadCounts,
+    UserComment,
+    UserDiscussion,
     UserProfile,
     category_short,
     extract_post_id,
+    floor_to_page,
     format_count,
     format_relative_time,
     normalize_category,
@@ -334,6 +337,7 @@ class SlashCommand:
 SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/new", "/new [板块]", "发布新帖子（支持 Markdown、多行输入、选板块/权限与 $EDITOR）", aliases=("/post", "/compose", "/publish")),
     SlashCommand("/edit", "/edit [#楼层] [新内容]", "编辑自己的帖子或修改指定楼层评论（在帖子页使用）", aliases=("/modify",)),
+    SlashCommand("/user", "/user [用户名或UID]", "查看用户主页、过往发帖与历史评论（也可直接点击用户名）", aliases=("/u", "/space", "/profile")),
     SlashCommand("/notify", "/notify [at|reply|msg|read|bell]", "查看通知中心（@我/回复/私信），支持未读实时提醒与标记已读", aliases=("/notif", "/inbox", "/msg", "/bell")),
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
     SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
@@ -716,6 +720,7 @@ class NodeSeekTUI:
         self.post_floor_line_starts: list[tuple[int, PostFloor]] = []
         self.post_line_floor_map: list[int] = []
         self.post_line_image_map: list[PostImage | None] = []
+        self.post_line_author_map: list[tuple[int, int, int | None, str] | None] = []
         self.post_render_width: int = 0
         self.selected_floor_idx: int = -1  # -1 means no specific floor selected
 
@@ -744,6 +749,20 @@ class NodeSeekTUI:
         self._hit_regions: list[tuple[int, int, int, str, Any]] = []  # (row, col_start, col_end, action, data)
         self._last_click_post: tuple[int, float] = (-1, 0.0)
         self._last_click_notify: tuple[int, float] = (-1, 0.0)
+        self._last_click_user_item: tuple[int, float] = (-1, 0.0)
+
+        # User space (profile + past posts/comments) state
+        self.user_space_uid: int | None = None
+        self.user_space_name: str = ""
+        self.user_space_profile: UserProfile | None = None
+        self.user_space_tab: str = "posts"  # "posts" | "comments"
+        self.user_space_page: int = 1
+        self.user_space_total_pages: int = 1
+        self.user_space_posts: list[UserDiscussion] = []
+        self.user_space_comments: list[UserComment] = []
+        self.user_space_selected: int = 0
+        self.user_space_scroll: int = 0
+        self.user_space_return_view: str = "list"
 
         # Auth / Login status & account dashboard
         self.login_status: LoginStatus = LoginStatus(
@@ -1306,6 +1325,121 @@ class NodeSeekTUI:
                 self._set_status(f"打开私信对话失败: {exc}", "err")
 
         self._run_async(f"正在加载与 UID:{peer_uid} 的对话...", task)
+
+    def _user_space_active_items(self) -> list[Any]:
+        return self.user_space_posts if self.user_space_tab == "posts" else self.user_space_comments
+
+    def open_user_space_async(
+        self,
+        *,
+        uid: int | None = None,
+        username: str = "",
+        tab: str | None = None,
+        page: int = 1,
+        open_view: bool = True,
+    ) -> None:
+        if open_view:
+            if self.view not in ("user_space", "help", "history", "login", "status", "autocheckin", "compose"):
+                self.user_space_return_view = self.view
+            self.view = "user_space"
+            self._clear_graphics_next_frame = True
+
+        switching_user = (
+            (uid is not None and uid != self.user_space_uid)
+            or (uid is None and bool(username) and username != self.user_space_name)
+        )
+        target_tab = tab if tab in ("posts", "comments") else ("posts" if switching_user else self.user_space_tab)
+        target_page = max(1, int(page))
+
+        with self._lock:
+            if switching_user:
+                self.user_space_uid = uid
+                self.user_space_name = username
+                self.user_space_profile = None
+                self.user_space_posts = []
+                self.user_space_comments = []
+            self.user_space_tab = target_tab
+            self.user_space_page = target_page
+            self.user_space_selected = 0
+            self.user_space_scroll = 0
+            self._dirty = True
+
+        def task() -> None:
+            try:
+                resolved_uid = uid if uid is not None else self.user_space_uid
+                if resolved_uid is None and username:
+                    resolved_uid = self.client.resolve_user_uid(username)
+                if resolved_uid is None:
+                    self._set_status(f"未找到用户「{username}」（请检查用户名或直接传 UID）。", "warn")
+                    return
+
+                prof = self.user_space_profile if (not switching_user and self.user_space_profile and self.user_space_profile.member_id == resolved_uid) else None
+                if prof is None:
+                    prof = self.client.fetch_user_info(resolved_uid, include_readme=True)
+
+                if target_tab == "posts":
+                    items_p = self.client.fetch_user_discussions(resolved_uid, page=target_page)
+                    items_c = None
+                    total_count = prof.n_post if prof is not None and prof.n_post is not None else None
+                    cur_len = len(items_p)
+                else:
+                    items_p = None
+                    items_c = self.client.fetch_user_comments(resolved_uid, page=target_page)
+                    total_count = prof.n_comment if prof is not None and prof.n_comment is not None else None
+                    cur_len = len(items_c)
+
+                if total_count is not None and total_count > 0:
+                    total_pages = max(target_page, (total_count + 14) // 15)
+                else:
+                    total_pages = target_page + (1 if cur_len >= 15 else 0)
+                total_pages = max(1, total_pages)
+
+                with self._lock:
+                    self.user_space_uid = resolved_uid
+                    if prof is not None:
+                        self.user_space_profile = prof
+                        self.user_space_name = prof.username or username or f"UID:{resolved_uid}"
+                    elif username:
+                        self.user_space_name = username
+                    if items_p is not None:
+                        self.user_space_posts = items_p
+                    if items_c is not None:
+                        self.user_space_comments = items_c
+                    self.user_space_tab = target_tab
+                    self.user_space_page = target_page
+                    self.user_space_total_pages = total_pages
+                    self.user_space_selected = 0
+                    self.user_space_scroll = 0
+                    tab_cn = "发帖" if target_tab == "posts" else "评论"
+                    uname = self.user_space_name or f"UID:{resolved_uid}"
+                    self.status_msg = (
+                        f"已加载用户 {uname} (UID:{resolved_uid}) 的{tab_cn}列表"
+                        f"（第 {target_page}/{total_pages} 页，本页 {cur_len} 条）"
+                    )
+                    self.status_level = "ok"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"加载用户主页失败: {exc}", "err")
+
+        who = username or (f"UID:{uid}" if uid else "用户")
+        self._run_async(f"正在加载 {who} 的主页与动态...", task)
+
+    def open_user_space_item(self, idx: int) -> None:
+        items = self._user_space_active_items()
+        if not (0 <= idx < len(items)):
+            return
+        if self.user_space_tab == "posts":
+            disc: UserDiscussion = items[idx]
+            self._post_return_view = "user_space"
+            self._pending_target_floor = None
+            self.open_post_async(disc.post_id, page=1)
+        else:
+            cmt: UserComment = items[idx]
+            self._post_return_view = "user_space"
+            self._pending_target_floor = cmt.floor_id if cmt.floor_id > 0 else None
+            self.open_post_async(cmt.post_id, page=cmt.page)
 
     def send_dm_async(self, peer_uid: int, content: str) -> None:
         def task() -> None:
@@ -2318,6 +2452,8 @@ class NodeSeekTUI:
                 self.open_post_async(post.post_id, page=1, summary_fallback=post)
             elif self.view == "notifications":
                 self.open_notification_item(self.notify_selected_idx)
+            elif self.view == "user_space":
+                self.open_user_space_item(self.user_space_selected)
             elif self.view == "image_viewer":
                 self._navigate_back()
             elif self.view in ("help", "history", "autocheckin"):
@@ -2407,6 +2543,50 @@ class NodeSeekTUI:
 
         if cmd in ("/edit", "/modify"):
             self.open_edit_view(arg)
+            return
+
+        if cmd in ("/user", "/u", "/space", "/profile"):
+            target_u = arg.strip().lstrip("@")
+            if target_u:
+                if target_u.isdigit():
+                    self.open_user_space_async(uid=int(target_u), open_view=True)
+                else:
+                    # Try local cache lookup from current post/list first
+                    found_uid: int | None = None
+                    if self.current_post is not None:
+                        for fl in self.current_post.floors:
+                            if fl.author.lower() == target_u.lower() and fl.author_id:
+                                found_uid = fl.author_id
+                                break
+                    if found_uid is None:
+                        for p in self.all_posts:
+                            if p.author.lower() == target_u.lower() and p.author_id:
+                                found_uid = p.author_id
+                                break
+                    self.open_user_space_async(uid=found_uid, username=target_u, open_view=True)
+                return
+            # No arg: infer from current context (selected floor -> OP -> selected list post -> self)
+            if self.view == "post" and self.current_post is not None:
+                fl: PostFloor | None = None
+                if 0 <= self.selected_floor_idx < len(self.current_post.floors):
+                    fl = self.current_post.floors[self.selected_floor_idx]
+                elif self.current_post.floors:
+                    fl = self.current_post.floors[0]
+                if fl is not None:
+                    self.open_user_space_async(uid=fl.author_id, username=fl.author, open_view=True)
+                    return
+            if self.view == "list" and self.posts and 0 <= self.selected_idx < len(self.posts):
+                p = self.posts[self.selected_idx]
+                self.open_user_space_async(uid=p.author_id, username=p.author, open_view=True)
+                return
+            if self.login_status.logged_in and self.login_status.user and self.login_status.user.member_id:
+                self.open_user_space_async(
+                    uid=self.login_status.user.member_id,
+                    username=self.login_status.user.username,
+                    open_view=True,
+                )
+                return
+            self._set_status("用法: /user <用户名或UID>（如 /user 56346），或在列表中直接点击用户名", "warn")
             return
 
         if cmd in ("/notify", "/notif", "/inbox", "/msg", "/bell"):
@@ -2616,6 +2796,14 @@ class NodeSeekTUI:
                 self.open_post_async(self.current_post.post_id, page=self.current_post.page)
             elif self.view == "notifications":
                 self.open_notifications_async(open_view=False, auto_pick_unread=False)
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                self.open_user_space_async(
+                    uid=self.user_space_uid,
+                    username=self.user_space_name,
+                    tab=self.user_space_tab,
+                    page=self.user_space_page,
+                    open_view=False,
+                )
             elif self.view == "message_thread" and self.current_thread is not None:
                 self.open_message_thread_async(self.current_thread.peer_id)
             elif self.view == "status":
@@ -2705,6 +2893,15 @@ class NodeSeekTUI:
             if self.view == "post" and self.current_post is not None:
                 pnum = min(int(arg), max(1, self.current_post.total_pages))
                 self.open_post_async(self.current_post.post_id, page=pnum)
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                pnum = min(int(arg), max(1, self.user_space_total_pages))
+                self.open_user_space_async(
+                    uid=self.user_space_uid,
+                    username=self.user_space_name,
+                    tab=self.user_space_tab,
+                    page=pnum,
+                    open_view=False,
+                )
             else:
                 pnum = min(int(arg), max(1, self.list_total_pages))
                 self.view = "list"
@@ -2719,6 +2916,17 @@ class NodeSeekTUI:
                     self._load_viewer_image_async()
                 else:
                     self._set_status("已经是最后一张图片", "info")
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                if self.user_space_page < self.user_space_total_pages:
+                    self.open_user_space_async(
+                        uid=self.user_space_uid,
+                        username=self.user_space_name,
+                        tab=self.user_space_tab,
+                        page=self.user_space_page + 1,
+                        open_view=False,
+                    )
+                else:
+                    self._set_status(f"已经是最后一页（共 {self.user_space_total_pages} 页）", "info")
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page < self.current_post.total_pages:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
@@ -2740,6 +2948,17 @@ class NodeSeekTUI:
                     self._load_viewer_image_async()
                 else:
                     self._set_status("已经是第 1 张图片", "info")
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                if self.user_space_page > 1:
+                    self.open_user_space_async(
+                        uid=self.user_space_uid,
+                        username=self.user_space_name,
+                        tab=self.user_space_tab,
+                        page=self.user_space_page - 1,
+                        open_view=False,
+                    )
+                else:
+                    self._set_status("已经是第 1 页", "info")
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page > 1:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
@@ -3014,8 +3233,12 @@ class NodeSeekTUI:
         if self.view == "message_thread":
             self.view = "notifications"
             self.selected_floor_idx = -1
+        elif self.view == "user_space":
+            dest = self.user_space_return_view if self.user_space_return_view in ("list", "post", "notifications") else "list"
+            self.view = dest
+            self.selected_floor_idx = -1
         elif self.view == "post":
-            dest = self._post_return_view if self._post_return_view in ("list", "notifications") else "list"
+            dest = self._post_return_view if self._post_return_view in ("list", "notifications", "user_space") else "list"
             self._post_return_view = "list"
             self.view = dest
             self.selected_floor_idx = -1
@@ -3146,6 +3369,39 @@ class NodeSeekTUI:
                         self._load_viewer_image_async()
                 elif action == "post_floor":
                     self._select_post_floor(int(data), scroll_to_floor=False)
+                elif action == "open_user":
+                    u_uid, u_name = data
+                    self.open_user_space_async(uid=u_uid, username=u_name or "", open_view=True)
+                elif action == "user_space_tab":
+                    new_tab = str(data)
+                    if new_tab in ("posts", "comments") and self.user_space_uid is not None:
+                        self.open_user_space_async(
+                            uid=self.user_space_uid,
+                            username=self.user_space_name,
+                            tab=new_tab,
+                            page=1,
+                            open_view=False,
+                        )
+                elif action == "user_space_dm":
+                    if self.user_space_uid is not None:
+                        if not self.cfg.effective_cookie():
+                            self._set_status("请先使用 /login 登录 Cookie 后再发送私信。", "warn")
+                        else:
+                            self.open_message_thread_async(self.user_space_uid)
+                elif action == "user_space_item":
+                    idx = int(data)
+                    items = self._user_space_active_items()
+                    if 0 <= idx < len(items):
+                        now = time.monotonic()
+                        prev_idx, prev_t = self._last_click_user_item
+                        was_selected = idx == self.user_space_selected
+                        is_double = (idx == prev_idx) and (now - prev_t <= 0.6)
+                        self.user_space_selected = idx
+                        self._last_click_user_item = (idx, now)
+                        if was_selected or is_double:
+                            self.open_user_space_item(idx)
+                        else:
+                            self._set_status("已选中条目，再次点击或按 Enter 打开对应帖子", "info")
                 elif action == "autocheckin_toggle":
                     self.toggle_auto_checkin_async()
                 elif action == "autocheckin_mode":
@@ -3465,6 +3721,9 @@ class NodeSeekTUI:
                 self.notify_selected_idx = 0
                 self.notify_scroll = 0
                 self._clamp_notify_selection()
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                next_tab = "comments" if self.user_space_tab == "posts" else "posts"
+                self.open_user_space_async(uid=self.user_space_uid, username=self.user_space_name, tab=next_tab, page=1, open_view=False)
             elif self.view == "image_viewer":
                 if self.image_viewer_list and self.image_viewer_idx > 0:
                     self.image_viewer_idx -= 1
@@ -3495,6 +3754,9 @@ class NodeSeekTUI:
                 self.notify_selected_idx = 0
                 self.notify_scroll = 0
                 self._clamp_notify_selection()
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                next_tab = "comments" if self.user_space_tab == "posts" else "posts"
+                self.open_user_space_async(uid=self.user_space_uid, username=self.user_space_name, tab=next_tab, page=1, open_view=False)
             elif self.view == "image_viewer":
                 if self.image_viewer_list and self.image_viewer_idx + 1 < len(self.image_viewer_list):
                     self.image_viewer_idx += 1
@@ -3517,6 +3779,8 @@ class NodeSeekTUI:
                 self.selected_idx = max(0, self.selected_idx - step)
             elif self.view == "notifications" and self._active_notify_items():
                 self.notify_selected_idx = max(0, self.notify_selected_idx - step)
+            elif self.view == "user_space" and self._user_space_active_items():
+                self.user_space_selected = max(0, self.user_space_selected - step)
             elif self.view == "message_thread":
                 self.thread_scroll = max(0, self.thread_scroll - step)
             elif self.view == "compose":
@@ -3539,6 +3803,8 @@ class NodeSeekTUI:
                 self.selected_idx = min(len(self.posts) - 1, self.selected_idx + step)
             elif self.view == "notifications" and self._active_notify_items():
                 self.notify_selected_idx = min(len(self._active_notify_items()) - 1, self.notify_selected_idx + step)
+            elif self.view == "user_space" and self._user_space_active_items():
+                self.user_space_selected = min(len(self._user_space_active_items()) - 1, self.user_space_selected + step)
             elif self.view == "message_thread":
                 self.thread_scroll += step
             elif self.view == "compose":
@@ -3564,6 +3830,17 @@ class NodeSeekTUI:
                     self.selected_idx = max(0, self.selected_idx - jump)
             elif self.view == "notifications" and self._active_notify_items():
                 self.notify_selected_idx = max(0, self.notify_selected_idx - jump)
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                if self.user_space_selected == 0 and self.user_space_page > 1:
+                    self.open_user_space_async(
+                        uid=self.user_space_uid,
+                        username=self.user_space_name,
+                        tab=self.user_space_tab,
+                        page=self.user_space_page - 1,
+                        open_view=False,
+                    )
+                else:
+                    self.user_space_selected = max(0, self.user_space_selected - jump)
             elif self.view == "message_thread":
                 self.thread_scroll = max(0, self.thread_scroll - jump)
             elif self.view == "post":
@@ -3582,6 +3859,18 @@ class NodeSeekTUI:
                     self.selected_idx = min(len(self.posts) - 1, self.selected_idx + jump)
             elif self.view == "notifications" and self._active_notify_items():
                 self.notify_selected_idx = min(len(self._active_notify_items()) - 1, self.notify_selected_idx + jump)
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                items = self._user_space_active_items()
+                if self.user_space_selected >= max(0, len(items) - 1) and self.user_space_page < self.user_space_total_pages:
+                    self.open_user_space_async(
+                        uid=self.user_space_uid,
+                        username=self.user_space_name,
+                        tab=self.user_space_tab,
+                        page=self.user_space_page + 1,
+                        open_view=False,
+                    )
+                elif items:
+                    self.user_space_selected = min(len(items) - 1, self.user_space_selected + jump)
             elif self.view == "message_thread":
                 self.thread_scroll += jump
             elif self.view == "post":
@@ -3612,6 +3901,7 @@ class NodeSeekTUI:
             self.post_floor_line_starts = []
             self.post_line_floor_map = []
             self.post_line_image_map = []
+            self.post_line_author_map = []
             self._post_inline_placements = []
             self.post_render_width = width
             return
@@ -3625,15 +3915,22 @@ class NodeSeekTUI:
         floor_starts: list[tuple[int, PostFloor]] = []
         line_map: list[int] = []
         img_map: list[PostImage | None] = []
+        author_map: list[tuple[int, int, int | None, str] | None] = []
         placements: list[tuple[int, int, PostImage, EncodedImage]] = []
         placed_img_ids: set[int] = set()
         needs_prefetch = False
         thin = f"  {t.divider}{'─' * max(10, width - 4)}{RESET}"
 
-        def add_line(text: str, fidx: int, img: PostImage | None = None) -> None:
+        def add_line(
+            text: str,
+            fidx: int,
+            img: PostImage | None = None,
+            author_hit: tuple[int, int, int | None, str] | None = None,
+        ) -> None:
             lines.append(text)
             line_map.append(fidx)
             img_map.append(img)
+            author_map.append(author_hit)
 
         if not detail.floors:
             add_line(f"  {t.yellow}（未能解析到正文内容）{RESET}", -1)
@@ -3649,10 +3946,14 @@ class NodeSeekTUI:
                 me_badge = f" {t.accent}[我]{RESET}" if floor.is_me else ""
                 reply_hint = f" {t.accent}[正在回复此楼]{RESET}" if is_sel else ""
                 time_part = f"  {t.muted}{floor.time_str}{RESET}" if floor.time_str else ""
+                a_c1 = 4 + display_width(floor.floor)
+                a_c2 = a_c1 + max(1, display_width(floor.author)) - 1
+                a_hit = (a_c1, a_c2, floor.author_id, floor.author) if floor.author and floor.author != "未知用户" else None
                 add_line(
                     f"{pointer} {t.magenta}{BOLD}{floor.floor}{RESET} "
                     f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{me_badge}{time_part}{reply_hint}",
                     idx,
+                    author_hit=a_hit,
                 )
                 add_line("", idx)
                 if floor.content:
@@ -3702,6 +4003,7 @@ class NodeSeekTUI:
         self.post_floor_line_starts = floor_starts
         self.post_line_floor_map = line_map
         self.post_line_image_map = img_map
+        self.post_line_author_map = author_map
         self._post_inline_placements = placements
         self._post_inline_box = (max_cols, max_rows)
         self.post_render_width = width
@@ -3765,6 +4067,10 @@ class NodeSeekTUI:
                 left_plain = " ‹ 返回 │ 正在加载帖子... "
         elif self.view == "notifications":
             left_plain = " ‹ 返回 │ 通知中心 "
+        elif self.view == "user_space":
+            uname = self.user_space_name or (f"UID:{self.user_space_uid}" if self.user_space_uid else "加载中")
+            uid_s = f" (UID:{self.user_space_uid})" if self.user_space_uid and uname != f"UID:{self.user_space_uid}" else ""
+            left_plain = f" ‹ 返回 │ 用户主页：{truncate_display(uname, 18)}{uid_s} "
         elif self.view == "message_thread" and self.current_thread is not None:
             left_plain = f" ‹ 通知 │ 对话：{truncate_display(self.current_thread.peer_name, 16)} "
         elif self.view == "compose":
@@ -3927,6 +4233,53 @@ class NodeSeekTUI:
                 f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
                 f"{t.accent}{right_btn1}{RESET} {t.yellow}{right_btn2}{RESET} {t.accent}│{RESET}"
             )
+        elif self.view == "user_space":
+            prof = self.user_space_profile
+            n_post_s = f" ({prof.n_post})" if (prof and prof.n_post is not None) else ""
+            n_cmt_s = f" ({prof.n_comment})" if (prof and prof.n_comment is not None) else ""
+            tab_defs = [("posts", f" 发帖{n_post_s} "), ("comments", f" 评论{n_cmt_s} ")]
+            is_self = (
+                self.login_status.logged_in
+                and self.login_status.user is not None
+                and self.user_space_uid is not None
+                and self.login_status.user.member_id == self.user_space_uid
+            )
+            dm_btn = "" if is_self else "[私信TA]"
+            page_mid = f"{self.user_space_page}/{self.user_space_total_pages}页"
+            pager_plain = f"‹ {page_mid} ›"
+            right_plain = f"{dm_btn} {pager_plain}".strip()
+            right_w = display_width(right_plain)
+            tab_chunks_u: list[str] = []
+            used_w = 0
+            cur_col = 3
+            for tk, tlbl in tab_defs:
+                cw = display_width(tlbl)
+                if tk == self.user_space_tab:
+                    tab_chunks_u.append(f"{t.tab_active}{tlbl}{RESET}")
+                else:
+                    tab_chunks_u.append(f"{t.muted}{tlbl}{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + cw - 1, "user_space_tab", tk))
+                cur_col += cw + 1
+                used_w += cw + 1
+            tabs_str = " ".join(tab_chunks_u)
+            tabs_plain_w = max(0, used_w - 1) if tab_chunks_u else 0
+            pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
+            right_col = 3 + tabs_plain_w + pad
+            if dm_btn:
+                dm_w = display_width(dm_btn)
+                self._hit_regions.append((2, right_col, right_col + dm_w - 1, "user_space_dm", None))
+                prev_col = right_col + dm_w + 1
+                dm_ansi = f"{t.accent}{dm_btn}{RESET} "
+            else:
+                prev_col = right_col
+                dm_ansi = ""
+            self._hit_regions.append((2, prev_col, prev_col + 1, "page_prev", None))
+            next_col = prev_col + 2 + display_width(page_mid) + 1
+            self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+            mid = (
+                f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
+                f"{dm_ansi}{t.accent}{BOLD}‹{RESET} {t.muted}{page_mid}{RESET} {t.accent}{BOLD}›{RESET} {t.accent}│{RESET}"
+            )
         elif self.view == "message_thread" and self.current_thread is not None:
             th = self.current_thread
             rank_s = f" · Lv.{th.peer_rank}" if th.peer_rank else ""
@@ -3984,6 +4337,10 @@ class NodeSeekTUI:
                 f"{t.accent}│{RESET} {BOLD}{t.text}{title_txt}{RESET}"
                 f"{' ' * pad}{t.muted}{meta}{RESET}{pager_ansi} {t.accent}│{RESET}"
             )
+            if d.author and d.author != "未知用户":
+                op_c1 = 3 + display_width(title_txt) + pad
+                op_c2 = op_c1 + display_width(f"楼主: {d.author}") - 1
+                self._hit_regions.append((2, op_c1, op_c2, "open_user", (d.author_id, d.author)))
             if d.total_pages > 1:
                 pager_col = 3 + display_width(title_txt) + pad + display_width(meta) + 1
                 self._hit_regions.append((2, pager_col, pager_col + 1, "page_prev", None))
@@ -4111,10 +4468,14 @@ class NodeSeekTUI:
             self.list_scroll = self.selected_idx - rows_for_items + 1
 
         visible = self.posts[self.list_scroll : self.list_scroll + rows_for_items]
+        author_c1 = 1 + 2 + idx_w + 2 + cat_w + 2 + title_w + 2 + (stats_w + 2 if has_stats else 0)
+        author_c2 = author_c1 + author_w - 1
         for offset, post in enumerate(visible):
             real_idx = self.list_scroll + offset
             screen_row = 6 + offset  # header(3) + list_hdr(1) + divider(1) + 1-indexed
             self._hit_regions.append((screen_row, 1, w, "list_item", real_idx))
+            if post.author and post.author != "未知用户":
+                self._hit_regions.append((screen_row, author_c1, author_c2, "open_user", (post.author_id, post.author)))
             is_sel = real_idx == self.selected_idx
             cat_label = category_short(post.category)
             cat_color = t.cat_color(post.category)
@@ -4199,6 +4560,10 @@ class NodeSeekTUI:
                 fidx = self.post_line_floor_map[line_idx]
                 if fidx >= 0:
                     self._hit_regions.append((4 + offset, 1, w, "post_floor", fidx))
+            if line_idx < len(self.post_line_author_map):
+                ahit = self.post_line_author_map[line_idx]
+                if ahit is not None:
+                    self._hit_regions.append((4 + offset, ahit[0], ahit[1], "open_user", (ahit[2], ahit[3])))
             if line_idx < len(self.post_line_image_map):
                 img_obj = self.post_line_image_map[line_idx]
                 if img_obj is not None:
@@ -4535,6 +4900,122 @@ class NodeSeekTUI:
         while len(chunk) < h:
             chunk.append("")
         return chunk[:h]
+
+    def _render_user_space_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
+        lines: list[str] = []
+
+        # Profile summary card at top
+        prof = self.user_space_profile
+        if prof is not None:
+            meta_parts: list[str] = [f"{t.green}{BOLD}{prof.username}{RESET} {t.muted}(UID:{prof.member_id}){RESET}"]
+            meta_parts.append(f"{t.yellow}{BOLD}Lv.{prof.rank}{RESET}")
+            if prof.coin is not None:
+                meta_parts.append(f"鸡腿 {t.yellow}{prof.coin}{RESET}")
+            if prof.stardust is not None:
+                meta_parts.append(f"星尘 {prof.stardust}")
+            if prof.n_post is not None:
+                meta_parts.append(f"发帖 {BOLD}{prof.n_post}{RESET}")
+            if prof.n_comment is not None:
+                meta_parts.append(f"评论 {BOLD}{prof.n_comment}{RESET}")
+            if prof.follows is not None and prof.fans is not None:
+                meta_parts.append(f"关注/粉丝 {prof.follows}/{prof.fans}")
+            if prof.created_at_str:
+                meta_parts.append(f"{t.muted}注册 {prof.created_at_str}{RESET}")
+            elif prof.created_at:
+                meta_parts.append(f"{t.muted}注册 {prof.created_at[:10]}{RESET}")
+            lines.append("  " + " · ".join(meta_parts))
+            if prof.bio:
+                lines.append(f"  {t.muted}简介: {truncate_display(prof.bio, max(16, w - 10))}{RESET}")
+        else:
+            who = self.user_space_name or (f"UID:{self.user_space_uid}" if self.user_space_uid else "用户")
+            lines.append(f"  {t.muted}正在加载 {who} 的资料与历史记录...{RESET}")
+        lines.append(thin)
+
+        items = self._user_space_active_items()
+        if not items:
+            if self.busy_count > 0:
+                empty_msg = "正在拉取数据..."
+            elif self.user_space_tab == "posts":
+                empty_msg = "（该用户暂无公开帖子，或已被隐藏）"
+            else:
+                empty_msg = "（该用户暂无公开评论，或已被隐藏）"
+            lines.append(f"  {t.muted}{empty_msg}{RESET}")
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        self.user_space_selected = max(0, min(self.user_space_selected, len(items) - 1))
+        header_rows = len(lines)
+        rows_per_item = 1 if self.user_space_tab == "posts" else 2
+        avail_rows = max(1, h - header_rows - 1)
+        max_vis_items = max(1, avail_rows // rows_per_item)
+
+        if self.user_space_selected < self.user_space_scroll:
+            self.user_space_scroll = self.user_space_selected
+        elif self.user_space_selected >= self.user_space_scroll + max_vis_items:
+            self.user_space_scroll = self.user_space_selected - max_vis_items + 1
+
+        vis_items = items[self.user_space_scroll : self.user_space_scroll + max_vis_items]
+        base_num = (self.user_space_page - 1) * 15
+
+        if self.user_space_tab == "posts":
+            for off, disc in enumerate(vis_items):
+                real_idx = self.user_space_scroll + off
+                screen_row = 4 + len(lines)
+                self._hit_regions.append((screen_row, 1, w, "user_space_item", real_idx))
+                is_sel = real_idx == self.user_space_selected
+                num_s = f"{base_num + real_idx + 1:>3}."
+                rank_badge = f" [Lv.{disc.rank}]" if 1 <= disc.rank <= 6 else (" [私有]" if disc.rank == 255 else "")
+                pid_s = f"#{disc.post_id}"
+                title_w = max(16, w - 20 - display_width(rank_badge))
+                title_disp = truncate_display(disc.title, title_w)
+                if is_sel and t.sel_uses_reverse:
+                    row_plain = f"▸ {num_s} {pad_display(title_disp, title_w)}{rank_badge}  {pid_s}"
+                    lines.append(f"{REVERSE}{BOLD}{pad_display(row_plain, w)}{RESET}")
+                else:
+                    bg = t.sel_bg if is_sel else ""
+                    ptr = f"{t.accent}{BOLD}▸{RESET}{bg}" if is_sel else f" {bg}"
+                    rk_ansi = f"{t.yellow}{rank_badge}{RESET}{bg}" if rank_badge else ""
+                    lines.append(
+                        f"{bg}{ptr} {t.muted}{num_s}{RESET}{bg} "
+                        f"{BOLD if is_sel else ''}{t.text}{pad_display(title_disp, title_w)}{RESET}{bg}"
+                        f"{rk_ansi}  {t.muted}{pid_s}{RESET}"
+                    )
+        else:
+            for off, cmt in enumerate(vis_items):
+                real_idx = self.user_space_scroll + off
+                screen_row1 = 4 + len(lines)
+                self._hit_regions.append((screen_row1, 1, w, "user_space_item", real_idx))
+                self._hit_regions.append((screen_row1 + 1, 1, w, "user_space_item", real_idx))
+                is_sel = real_idx == self.user_space_selected
+                num_s = f"{base_num + real_idx + 1:>3}."
+                fl_s = f"#{cmt.floor_id}" if cmt.floor_id > 0 else "#0"
+                title_disp = truncate_display(cmt.title, max(16, w - 24))
+                snip = truncate_display(cmt.text or "（无文字预览）", max(16, w - 10))
+                if is_sel and t.sel_uses_reverse:
+                    r1 = f"▸ {num_s} [{fl_s}] {title_disp} (#{cmt.post_id})"
+                    r2 = f"       ↳ {snip}"
+                    lines.append(f"{REVERSE}{BOLD}{pad_display(r1, w)}{RESET}")
+                    lines.append(f"{REVERSE}{pad_display(r2, w)}{RESET}")
+                else:
+                    bg = t.sel_bg if is_sel else ""
+                    ptr = f"{t.accent}{BOLD}▸{RESET}{bg}" if is_sel else f" {bg}"
+                    lines.append(
+                        f"{bg}{ptr} {t.muted}{num_s}{RESET}{bg} "
+                        f"{t.magenta}{BOLD}{fl_s}{RESET}{bg} "
+                        f"{BOLD if is_sel else ''}{t.text}{title_disp}{RESET}{bg} "
+                        f"{t.muted}(#{cmt.post_id}){RESET}"
+                    )
+                    lines.append(f"{bg}       {t.muted}↳ {snip}{RESET}")
+
+        while len(lines) < h - 1:
+            lines.append("")
+        lines.append(
+            f"  {t.muted}↑↓ 选中 · Enter/双击 打开帖子 · ←→ 切发帖/评论 · PgUp/PgDn 翻页 · Esc 返回{RESET}"
+        )
+        return lines[:h]
 
     def _render_notifications_view(self, w: int, h: int) -> list[str]:
         t = self.theme
@@ -5013,6 +5494,8 @@ class NodeSeekTUI:
             hint = " ←→/点击 选板块  Tab 切标题↔正文  Enter 确认/追加行  /editor 外部编辑器  /send 或点击 [立即发布]  Esc 返回"
         elif self.view == "notifications":
             hint = " 单击选中·双击/Enter 打开  ←→ 切分类(@我/回复/私信)  r 标当前已读  a 本页已读  Ctrl+R 刷新  Esc 返回"
+        elif self.view == "user_space":
+            hint = " ↑↓/滚轮 选条目  Enter/双击 打开帖子  ←→ 切换发帖↔评论  PgUp/PgDn 翻页  点击 [私信TA] 发私信  Esc 返回"
         elif self.view == "message_thread":
             hint = " ↑↓/滚轮 滚动对话  输入文字回车发送私信  Ctrl+R 刷新  右键/Esc 返回通知中心"
         elif self.view == "status":
@@ -5048,6 +5531,8 @@ class NodeSeekTUI:
                 body_lines = self._render_post_view(w, vh)
             elif self.view == "notifications":
                 body_lines = self._render_notifications_view(w, vh)
+            elif self.view == "user_space":
+                body_lines = self._render_user_space_view(w, vh)
             elif self.view == "message_thread":
                 body_lines = self._render_message_thread_view(w, vh)
             elif self.view == "compose":

@@ -262,6 +262,7 @@ class PostSummary:
     comments_count: int | None = None
     pinned: bool = False
     last_commenter: str = ""
+    author_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -468,11 +469,96 @@ class UserProfile:
     collection_count: int | None = None
     created_at: str = ""
     created_at_str: str = ""
+    bio: str = ""
+    readme: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["unread_counts"] = self.unread_counts.to_dict()
         return d
+
+
+@dataclass
+class UserDiscussion:
+    post_id: int
+    title: str
+    rank: int = 0
+
+    def link(self, base_url: str = "https://www.nodeseek.com") -> str:
+        return f"{base_url.rstrip('/')}/post-{self.post_id}-1"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["link"] = self.link()
+        return d
+
+
+@dataclass
+class UserComment:
+    post_id: int
+    title: str
+    floor_id: int = 0
+    text: str = ""
+    rank: int = 0
+
+    @property
+    def page(self) -> int:
+        return floor_to_page(self.floor_id)
+
+    def link(self, base_url: str = "https://www.nodeseek.com") -> str:
+        base = base_url.rstrip("/")
+        if self.floor_id > 0:
+            return f"{base}/post-{self.post_id}-{self.page}#{self.floor_id}"
+        return f"{base}/post-{self.post_id}-1"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["page"] = self.page
+        d["link"] = self.link()
+        return d
+
+
+def parse_user_discussions(rows: list[Any]) -> list[UserDiscussion]:
+    """Parse /api/content/list-discussions?uid=N&page=P JSON array."""
+    out: list[UserDiscussion] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_pid = row.get("post_id") or row.get("postId") or row.get("id")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        title = clean_text(str(row.get("title") or f"帖子 #{pid}"))
+        raw_rank = row.get("rank")
+        rank = int(raw_rank) if isinstance(raw_rank, (int, float)) else 0
+        out.append(UserDiscussion(post_id=pid, title=title, rank=rank))
+    return out
+
+
+def parse_user_comments(rows: list[Any]) -> list[UserComment]:
+    """Parse /api/content/list-comments?uid=N&page=P JSON array."""
+    out: list[UserComment] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_pid = row.get("post_id") or row.get("postId")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        title = clean_text(str(row.get("title") or f"帖子 #{pid}"))
+        raw_fl = row.get("floor_id") if "floor_id" in row else row.get("floorIndex")
+        floor_id = int(raw_fl) if isinstance(raw_fl, (int, float)) else 0
+        raw_rank = row.get("rank")
+        rank = int(raw_rank) if isinstance(raw_rank, (int, float)) else 0
+        text = clean_text(str(row.get("text") or row.get("content") or ""))
+        out.append(UserComment(post_id=pid, title=title, floor_id=floor_id, text=text, rank=rank))
+    return out
 
 
 @dataclass
@@ -594,6 +680,7 @@ class PostFloor:
     images: list[PostImage] = field(default_factory=list)
     raw_markdown: str = ""
     is_me: bool = False
+    author_id: int | None = None
 
     def editable_markdown(self) -> str:
         return self.raw_markdown if self.raw_markdown else self.content
@@ -607,6 +694,7 @@ class PostFloor:
             "is_op": self.is_op,
             "comment_id": self.comment_id,
             "is_me": self.is_me,
+            "author_id": self.author_id,
         }
         if self.raw_markdown:
             data["raw_markdown"] = self.raw_markdown
@@ -631,6 +719,7 @@ class PostDetail:
     floors: list[PostFloor] = field(default_factory=list)
     source: str = "web"
     current_user: UserProfile | None = None
+    author_id: int | None = None
 
     def all_images(self) -> list[PostImage]:
         out: list[PostImage] = []
@@ -1343,6 +1432,7 @@ class _NodeSeekPostParser(HTMLParser):
             self._cur_item = {
                 "floor": "",
                 "author": "",
+                "author_id": None,
                 "time": "",
                 "html": "",
                 "is_op": _has_class(attr_map, "op-item") or False,
@@ -1357,12 +1447,18 @@ class _NodeSeekPostParser(HTMLParser):
 
         # Metadata inside content-item
         if self._cur_item is not None:
+            href_val = attr_map.get("href", "")
+            sp_m = _SPACE_RE.search(href_val) if tag_l == "a" else None
+            if sp_m and self._cur_item.get("author_id") is None:
+                try:
+                    self._cur_item["author_id"] = int(sp_m.group(1))
+                except ValueError:
+                    pass
             if _has_class(attr_map, "author-name") and not self._cur_item["author"]:
                 self._capture_author_depth = self._depth
                 self._author_buf = []
             elif (
-                tag_l == "a"
-                and _SPACE_RE.search(attr_map.get("href", ""))
+                sp_m is not None
                 and not self._cur_item["author"]
                 and self._capture_author_depth is None
                 and not attr_map.get("title")
@@ -1541,6 +1637,8 @@ def parse_user_from_embedded(embedded: dict[str, Any]) -> UserProfile | None:
         collection_count=int(col_val) if isinstance(col_val, (int, float)) else None,
         created_at=str(user.get("created_at") or ""),
         created_at_str=str(user.get("created_at_str") or ""),
+        bio=clean_text(str(user.get("bio") or "")),
+        readme=str(user.get("readme") or "").strip(),
     )
 
 
@@ -1668,6 +1766,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
             cid = None
             raw_md = ""
             is_me = False
+            author_id: int | None = item.get("author_id")
             ec_obj: dict[str, Any] | None = None
             fm = re.search(r"(\d+)", floor_label)
             if fm:
@@ -1685,6 +1784,11 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                 poster_obj = ec_obj.get("poster")
                 if isinstance(poster_obj, dict):
                     is_me = bool(poster_obj.get("isMe", False))
+                    p_uid = poster_obj.get("uid") or poster_obj.get("member_id")
+                    if isinstance(p_uid, int) and p_uid > 0:
+                        author_id = p_uid
+                    elif isinstance(p_uid, str) and p_uid.isdigit():
+                        author_id = int(p_uid)
             if not is_me and current_user is not None and current_user.username and item["author"] == current_user.username:
                 is_me = True
             imgs = extract_images_from_markdown(
@@ -1705,6 +1809,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                     images=imgs,
                     raw_markdown=raw_md,
                     is_me=is_me,
+                    author_id=author_id,
                 )
             )
     elif parser.standalone_articles:
@@ -1744,6 +1849,12 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     rank_val = normalize_post_rank(raw_rank) if raw_rank is not None else 0
     rank = rank_val if rank_val is not None else 0
 
+    op_author_id: int | None = floors[0].author_id if floors and page == 1 else None
+    if op_author_id is None and isinstance(post_data.get("op"), dict):
+        op_uid_raw = post_data["op"].get("uid") or post_data["op"].get("member_id")
+        if isinstance(op_uid_raw, int) and op_uid_raw > 0:
+            op_author_id = op_uid_raw
+
     return PostDetail(
         post_id=post_id,
         page=page,
@@ -1759,6 +1870,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
         floors=floors,
         source="web",
         current_user=current_user,
+        author_id=op_author_id,
     )
 
 
@@ -1861,6 +1973,7 @@ class _NodeSeekListParser(HTMLParser):
                 "title": "",
                 "link": "",
                 "author": "",
+                "author_id": None,
                 "category": "",
                 "views": None,
                 "comments": None,
@@ -1894,6 +2007,12 @@ class _NodeSeekListParser(HTMLParser):
         elif self._in_author_depth is not None and tag_l == "a" and not self._cur["author"]:
             self._cap_author_depth = self._depth
             self._author_buf = []
+            sp_m = _SPACE_RE.search(attr_map.get("href", ""))
+            if sp_m:
+                try:
+                    self._cur["author_id"] = int(sp_m.group(1))
+                except ValueError:
+                    pass
 
         if _has_class(attr_map, "info-views"):
             self._in_views_depth = self._depth
@@ -2049,6 +2168,7 @@ def parse_post_list_html(
                 comments_count=item["comments"],
                 pinned=bool(item["pinned"]),
                 last_commenter=item["last_commenter"],
+                author_id=item.get("author_id"),
             )
         )
 

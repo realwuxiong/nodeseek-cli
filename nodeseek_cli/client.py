@@ -25,6 +25,8 @@ from nodeseek_cli.parsers import (
     PostListPage,
     PostSummary,
     UnreadCounts,
+    UserComment,
+    UserDiscussion,
     UserProfile,
     build_account_dashboard,
     extract_post_id,
@@ -39,6 +41,8 @@ from nodeseek_cli.parsers import (
     parse_post_list_html,
     parse_rss_feed,
     parse_unread_counts,
+    parse_user_comments,
+    parse_user_discussions,
     parse_user_from_embedded,
 )
 
@@ -742,8 +746,9 @@ class NodeSeekClient:
             message=last_err or "无法检测登录状态",
         )
 
-    def fetch_user_info(self, uid: int) -> UserProfile | None:
-        url = f"{self.config.base_url}/api/account/getInfo/{int(uid)}"
+    def fetch_user_info(self, uid: int, *, include_readme: bool = False) -> UserProfile | None:
+        suffix = "?readme=1" if include_readme else ""
+        url = f"{self.config.base_url}/api/account/getInfo/{int(uid)}{suffix}"
         status, resp_headers, body = self._request(
             url,
             method="GET",
@@ -769,6 +774,92 @@ class NodeSeekClient:
         if not isinstance(detail, dict):
             return None
         return parse_user_from_embedded({"user": detail})
+
+    def resolve_user_uid(self, target: str) -> int | None:
+        """Resolve a numeric UID, /space/N link, or username (via /member?t=NAME redirect) into an integer UID."""
+        raw = (target or "").strip().lstrip("@")
+        if not raw:
+            return None
+        if raw.isdigit():
+            val = int(raw)
+            return val if val > 0 else None
+        import re as _re
+        m_space = _re.search(r"/space/(\d+)", raw)
+        if m_space:
+            return int(m_space.group(1))
+
+        url = f"{self.config.base_url}/member?t={urllib.parse.quote(raw)}"
+        status, resp_headers, body = self._request(
+            url,
+            method="GET",
+            headers=self._base_headers(include_cookie=True),
+            follow_redirects=False,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError("查询用户触发了 Cloudflare 验证。")
+        loc = resp_headers.get("Location") or "" if resp_headers else ""
+        m_loc = _re.search(r"/space/(\d+)", loc)
+        if m_loc:
+            return int(m_loc.group(1))
+        return None
+
+    def fetch_user_discussions(self, uid: int, page: int = 1) -> list[UserDiscussion]:
+        """Fetch a user's past posts from /api/content/list-discussions?uid=N&page=P."""
+        page_num = max(1, int(page))
+        url = f"{self.config.base_url}/api/content/list-discussions?uid={int(uid)}&page={page_num}"
+        status, resp_headers, body = self._request(
+            url,
+            method="GET",
+            headers=self._base_headers(
+                include_cookie=True,
+                extra={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{self.config.base_url}/space/{int(uid)}",
+                },
+            ),
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError("获取用户发帖列表触发了 Cloudflare 验证。")
+        if status != 200:
+            raise NodeSeekError(f"获取用户发帖列表失败（HTTP {status}）")
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise NodeSeekError(f"解析用户发帖列表失败: {exc}") from exc
+        if not isinstance(payload, dict) or payload.get("success") is False:
+            msg = str(payload.get("message") or "获取失败") if isinstance(payload, dict) else "返回格式异常"
+            raise NodeSeekError(f"获取用户发帖列表失败：{msg}")
+        rows = payload.get("discussions")
+        return parse_user_discussions(rows if isinstance(rows, list) else [])
+
+    def fetch_user_comments(self, uid: int, page: int = 1) -> list[UserComment]:
+        """Fetch a user's past comments from /api/content/list-comments?uid=N&page=P."""
+        page_num = max(1, int(page))
+        url = f"{self.config.base_url}/api/content/list-comments?uid={int(uid)}&page={page_num}"
+        status, resp_headers, body = self._request(
+            url,
+            method="GET",
+            headers=self._base_headers(
+                include_cookie=True,
+                extra={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{self.config.base_url}/space/{int(uid)}",
+                },
+            ),
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError("获取用户评论列表触发了 Cloudflare 验证。")
+        if status != 200:
+            raise NodeSeekError(f"获取用户评论列表失败（HTTP {status}）")
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise NodeSeekError(f"解析用户评论列表失败: {exc}") from exc
+        if not isinstance(payload, dict) or payload.get("success") is False:
+            msg = str(payload.get("message") or "获取失败") if isinstance(payload, dict) else "返回格式异常"
+            raise NodeSeekError(f"获取用户评论列表失败：{msg}")
+        rows = payload.get("comments")
+        return parse_user_comments(rows if isinstance(rows, list) else [])
 
     def fetch_credit_entries(self, *, max_pages: int = 5) -> list[CreditEntry]:
         """Fetch recent credit/drumstick entries from /api/account/credit/page-N covering all of today (UTC+8)."""
@@ -845,11 +936,10 @@ class NodeSeekClient:
         data: bytes | None = None
         if method.upper() == "POST":
             extra["Origin"] = self.config.base_url
-            if payload is not None:
-                extra["Content-Type"] = "application/json"
-                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            else:
-                data = b""
+            extra["Content-Type"] = "application/json"
+            # Always send a non-empty JSON body ({}) on POST so Cloudflare never issues 303 -> GET -> 404
+            body_obj = payload if payload is not None else {}
+            data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
 
         status, resp_headers, body = self._request(
             url,
@@ -962,7 +1052,7 @@ class NodeSeekClient:
             raise NodeSeekError(f"不支持的通知类型: {kind}")
         endpoint, field_name, label = entry
         if mark_all:
-            self._notification_api_json(f"{endpoint}?all=true", method="POST", payload=None, action_label=label)
+            self._notification_api_json(f"{endpoint}?all=true", method="POST", payload={}, action_label=label)
             return True
         clean_ids = [int(i) for i in (ids or []) if int(i) > 0]
         if not clean_ids:

@@ -89,6 +89,7 @@ from nodeseek_cli.ui import (
     render_notifications_overview,
     render_post_detail,
     render_post_list,
+    render_user_space,
 )
 from nodeseek_cli.updater import (
     UpdateError,
@@ -1378,6 +1379,85 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0 if res.status == "success" else (2 if res.status == "unauthorized" else 1)
 
 
+def cmd_user(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    client = NodeSeekClient(cfg, timeout=args.timeout)
+    as_json = bool(getattr(args, "json", False))
+    target = str(getattr(args, "target", "") or "").strip()
+    tab = str(getattr(args, "tab", "posts") or "posts").strip().lower()
+    if tab in ("comment", "comments", "reply", "c"):
+        tab = "comments"
+    else:
+        tab = "posts"
+    page = max(1, int(getattr(args, "page", 1) or 1))
+
+    try:
+        uid = client.resolve_user_uid(target)
+        if uid is None:
+            print(paint(f"错误: 未找到用户 '{target}'（可传入 UID 或准确用户名）。", Style.RED), file=sys.stderr)
+            return 1
+        profile = client.fetch_user_info(uid, include_readme=True)
+        if tab == "comments":
+            discussions = None
+            comments = client.fetch_user_comments(uid, page=page)
+            total_cnt = profile.n_comment if (profile and profile.n_comment is not None) else None
+            cur_len = len(comments)
+        else:
+            discussions = client.fetch_user_discussions(uid, page=page)
+            comments = None
+            total_cnt = profile.n_post if (profile and profile.n_post is not None) else None
+            cur_len = len(discussions)
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError as exc:
+        if as_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if total_cnt is not None and total_cnt > 0:
+        total_pages = max(page, (total_cnt + 14) // 15)
+    else:
+        total_pages = max(1, page + (1 if cur_len >= 15 else 0))
+
+    if as_json:
+        payload = {
+            "uid": uid,
+            "tab": tab,
+            "page": page,
+            "total_pages": total_pages,
+            "profile": profile.to_dict() if profile else None,
+            "discussions": [d.to_dict() for d in (discussions or [])],
+            "comments": [c.to_dict() for c in (comments or [])],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            render_user_space(
+                profile,
+                uid=uid,
+                tab=tab,
+                page=page,
+                total_pages=total_pages,
+                discussions=discussions,
+                comments=comments,
+                base_url=cfg.base_url,
+            )
+        )
+    return 0
+
+
 def _send_desktop_alert(title: str, body: str) -> None:
     """Best-effort OS desktop notification (Linux notify-send / macOS osascript)."""
     try:
@@ -2092,6 +2172,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_whoami = sub.add_parser("whoami", aliases=["me", "status"], help="查看当前登录账号状态、等级与鸡腿")
     p_whoami.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_whoami.set_defaults(func=cmd_whoami)
+
+    # user / space / profile
+    p_user = sub.add_parser("user", aliases=["space", "profile", "u"], help="查看指定用户资料、过往发帖与历史评论")
+    p_user.add_argument("target", help="用户 UID（如 56346）、用户名或 /space/UID 链接")
+    p_user.add_argument("-t", "--tab", choices=("posts", "comments"), default="posts", help="查看过往发帖(posts)或历史评论(comments)")
+    p_user.add_argument("-p", "--page", type=int, default=1, help="页码（默认 1，每页 15 条）")
+    p_user.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_user.set_defaults(func=cmd_user)
 
     # notify / notifications
     p_notify = sub.add_parser(

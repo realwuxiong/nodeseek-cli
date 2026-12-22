@@ -64,6 +64,7 @@ nodeseek
 | --- | --- |
 | `/new [板块]` | 打开发帖编辑器（选择板块与可见权限、多行 Markdown 或调用 `$EDITOR`、`/send` 发布） |
 | `/edit [#楼层] [新内容]` | 编辑自己的帖子（改标题/正文/权限）或修改指定楼层评论（自动预填原 Markdown，支持 `$EDITOR`） |
+| `/user [用户名或UID]` | 查看用户主页、资料、过往发帖与历史评论（也可直接单击列表/帖子中的用户名查看） |
 | `/notify [at\|reply\|msg\|read\|bell]` | 打开通知中心（查看 `@我` / 主题回复 / 私信与系统通知、标记已读、开关响铃提醒） |
 | `/checkin [fixed]` | 每日签到领鸡腿（加 `fixed` 为固定 5 鸡腿） |
 | `/autocheckin [on\|off\|HH:MM]` | 后台定时自动签到快捷查看与开关（默认每天 00:00 + 0~30 分随机） |
@@ -110,6 +111,7 @@ nodeseek notify send 12345 你好    # 给指定 UID 发送私信
 nodeseek notify read all           # 将全部通知标记为已读（也支持 at / reply / message）
 nodeseek notify watch --desktop    # 后台实时监听新通知（终端响铃 + 桌面通知提醒）
 nodeseek whoami                    # 查看当前登录状态与鸡腿
+nodeseek user spiritnet            # 查看指定用户的资料与过往发帖（加 -t comments 查看历史评论）
 nodeseek checkin                   # 每日随机鸡腿签到
 nodeseek checkin --fixed           # 每日固定 5 鸡腿签到
 nodeseek auto-checkin enable       # 开启后台定时自动签到（默认每天 00:00 + 0~30分随机）

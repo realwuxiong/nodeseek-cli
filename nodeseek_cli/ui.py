@@ -24,6 +24,9 @@ from nodeseek_cli.parsers import (
     PostImage,
     PostSummary,
     UnreadCounts,
+    UserComment,
+    UserDiscussion,
+    UserProfile,
     category_short,
     format_count,
     format_relative_time,
@@ -577,4 +580,86 @@ def render_message_thread(
     lines.append("")
     if thread.peer_id and thread.peer_id != 5230:
         lines.append(paint(f"回复私信: nodeseek notify send {thread.peer_id} <消息内容>", Style.DIM))
+    return "\n".join(lines)
+
+
+def render_user_space(
+    profile: UserProfile | None,
+    *,
+    uid: int,
+    tab: str = "posts",
+    page: int = 1,
+    total_pages: int = 1,
+    discussions: list[UserDiscussion] | None = None,
+    comments: list[UserComment] | None = None,
+    base_url: str = "https://www.nodeseek.com",
+) -> str:
+    """Render a user's profile and past posts or comments for CLI mode."""
+    width = terminal_width()
+    bar = paint("═" * width, Style.DIM)
+    thin = paint("─" * width, Style.DIM)
+    lines: list[str] = [bar]
+
+    uname = profile.username if profile and profile.username else f"UID:{uid}"
+    rank_s = f"Lv.{profile.rank}" if profile else ""
+    lines.append(paint(f"👤 {uname} (UID:{uid}) {rank_s}".strip(), Style.BOLD, Style.CYAN))
+    if profile is not None:
+        meta: list[str] = []
+        if profile.coin is not None:
+            meta.append(f"鸡腿: {profile.coin}")
+        if profile.stardust is not None:
+            meta.append(f"星尘: {profile.stardust}")
+        if profile.n_post is not None:
+            meta.append(f"发帖: {profile.n_post}")
+        if profile.n_comment is not None:
+            meta.append(f"评论: {profile.n_comment}")
+        if profile.follows is not None and profile.fans is not None:
+            meta.append(f"关注/粉丝: {profile.follows}/{profile.fans}")
+        if profile.created_at_str or profile.created_at:
+            meta.append(f"注册: {profile.created_at_str or profile.created_at[:10]}")
+        if meta:
+            lines.append("  " + "  ·  ".join(meta))
+        if profile.bio:
+            lines.append(paint(f"  简介: {profile.bio}", Style.DIM))
+    lines.append(paint(f"  主页: {base_url.rstrip('/')}/space/{uid}", Style.BLUE))
+    lines.append(bar)
+
+    base_idx = (max(1, page) - 1) * 15
+    if tab == "comments":
+        cmts = comments or []
+        lines.append(paint(f"历史评论（第 {page}/{total_pages} 页 · 本页 {len(cmts)} 条）", Style.BOLD, Style.CYAN))
+        lines.append(thin)
+        if not cmts:
+            lines.append(paint("  （暂无公开评论）", Style.DIM))
+        else:
+            for i, c in enumerate(cmts, start=1):
+                fl_s = f"#{c.floor_id}" if c.floor_id > 0 else "#0"
+                lines.append(
+                    f"  {paint(f'{base_idx + i:>3}.', Style.DIM)} "
+                    f"{paint(fl_s, Style.MAGENTA, Style.BOLD)} "
+                    f"{paint(c.title, Style.BOLD)} {paint(f'(#{c.post_id})', Style.DIM)}"
+                )
+                if c.text:
+                    lines.append(f"       {paint('↳ ' + truncate_display(c.text, max(20, width - 10)), Style.DIM)}")
+    else:
+        discs = discussions or []
+        lines.append(paint(f"过往发帖（第 {page}/{total_pages} 页 · 本页 {len(discs)} 篇）", Style.BOLD, Style.CYAN))
+        lines.append(thin)
+        if not discs:
+            lines.append(paint("  （暂无公开帖子）", Style.DIM))
+        else:
+            for i, d in enumerate(discs, start=1):
+                rk = f" [Lv.{d.rank}]" if 1 <= d.rank <= 6 else (" [私有]" if d.rank == 255 else "")
+                lines.append(
+                    f"  {paint(f'{base_idx + i:>3}.', Style.DIM)} "
+                    f"{paint(d.title, Style.BOLD)}"
+                    f"{paint(rk, Style.YELLOW) if rk else ''}  "
+                    f"{paint(d.link(base_url), Style.BLUE)}"
+                )
+
+    lines.append("")
+    other_tab = "posts" if tab == "comments" else "comments"
+    lines.append(
+        paint(f"提示: nodeseek user {uid} --tab {other_tab} -p 1  ·  nodeseek post <帖子ID>", Style.DIM)
+    )
     return "\n".join(lines)

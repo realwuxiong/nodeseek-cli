@@ -1618,5 +1618,115 @@ class TestEditPostAndComment(unittest.TestCase):
         self.assertIn("我的评论 *原MD*", body_c)
 
 
+class TestMarkAllReadAndUserSpace(unittest.TestCase):
+    def test_mark_all_notifications_sends_json_body(self) -> None:
+        from unittest.mock import patch
+        from nodeseek_cli.client import NodeSeekClient
+
+        client = NodeSeekClient(Config(cookie="session=abc"))
+        calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+
+        def fake_request(url: str, *, method: str = "GET", data: bytes | None = None, headers: dict[str, str] | None = None, follow_redirects: bool = True):
+            calls.append((url, method, data, dict(headers or {})))
+            return 200, {}, '{"success": true}'
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            self.assertTrue(client.mark_notifications_read("all", mark_all=True))
+
+        self.assertEqual(len(calls), 3)
+        for url, method, data, hdrs in calls:
+            self.assertEqual(method, "POST")
+            self.assertIn("?all=true", url)
+            self.assertEqual(data, b"{}")
+            self.assertEqual(hdrs.get("Content-Type"), "application/json")
+
+    def test_user_space_parsing_cli_and_tui_click_hitboxes(self) -> None:
+        from nodeseek_cli.cli import build_parser
+        from nodeseek_cli.parsers import (
+            UserComment,
+            UserDiscussion,
+            parse_post_list_html,
+            parse_user_comments,
+            parse_user_discussions,
+        )
+
+        # Author UID extracted from list HTML
+        list_html = (
+            '<html><body><ul>'
+            '<li class="post-list-item">'
+            '<div class="post-title"><a href="/post-1148293-1">测试贴</a></div>'
+            '<span class="info-item info-author"><a href="/space/56346">spiritnet</a></span>'
+            '<a class="post-category" href="/categories/trade">交易</a>'
+            '</li></ul></body></html>'
+        )
+        lp = parse_post_list_html(list_html)
+        self.assertEqual(len(lp.posts), 1)
+        self.assertEqual(lp.posts[0].author_id, 56346)
+
+        discs = parse_user_discussions([{"post_id": 1148293, "title": "测试贴", "rank": 1}])
+        self.assertEqual(len(discs), 1)
+        self.assertEqual(discs[0].post_id, 1148293)
+        self.assertEqual(discs[0].rank, 1)
+
+        cmts = parse_user_comments([{"post_id": 1148293, "title": "测试贴", "floor_id": 12, "text": "前排支持"}])
+        self.assertEqual(len(cmts), 1)
+        self.assertEqual(cmts[0].page, 2)
+        self.assertEqual(cmts[0].text, "前排支持")
+
+        # CLI parser
+        parser = build_parser()
+        ns = parser.parse_args(["user", "spiritnet", "-t", "comments", "-p", "2"])
+        self.assertEqual(ns.target, "spiritnet")
+        self.assertEqual(ns.tab, "comments")
+        self.assertEqual(ns.page, 2)
+
+        # TUI /user slash command & clickable author hitboxes in list view & post view
+        self.assertTrue(any(c.name == "/user" for c in match_slash_commands("/us")))
+
+        app = NodeSeekTUI(theme_override="light")
+        app.all_posts = lp.posts
+        app._apply_filters()
+        app._hit_regions = []
+        app._render_list_view(100, 16)
+        list_user_hits = [r for r in app._hit_regions if r[3] == "open_user"]
+        self.assertTrue(list_user_hits)
+        self.assertEqual(list_user_hits[0][4], (56346, "spiritnet"))
+
+        app.current_post = PostDetail(
+            post_id=1148293,
+            page=1,
+            title="测试贴",
+            author="spiritnet",
+            author_id=56346,
+            category="trade",
+            link="https://www.nodeseek.com/post-1148293-1",
+            floors=[PostFloor(floor="#0", author="spiritnet", author_id=56346, time_str="", content="内容", is_op=True)],
+        )
+        app.view = "post"
+        app._hit_regions = []
+        app._render_header(100)
+        app._render_post_view(100, 16)
+        post_user_hits = [r for r in app._hit_regions if r[3] == "open_user"]
+        self.assertGreaterEqual(len(post_user_hits), 2)  # header OP + floor #0 author
+
+        # TUI user_space view renders both posts & comments tabs cleanly
+        app.view = "user_space"
+        app.user_space_uid = 56346
+        app.user_space_name = "spiritnet"
+        app.user_space_profile = UserProfile(member_id=56346, username="spiritnet", rank=6, coin=4746, n_post=297, n_comment=2438, bio="mjj")
+        app.user_space_posts = [UserDiscussion(post_id=1148293, title="测试贴", rank=1)]
+        app.user_space_comments = [UserComment(post_id=1148293, title="测试贴", floor_id=12, text="前排支持")]
+        app.user_space_tab = "posts"
+        hdr_u = app._render_header(100)
+        self.assertIn("spiritnet", hdr_u[0])
+        body_posts = "\n".join(app._render_user_space_view(100, 16))
+        self.assertIn("测试贴", body_posts)
+        self.assertIn("Lv.6", body_posts)
+        app.user_space_tab = "comments"
+        body_cmts = "\n".join(app._render_user_space_view(100, 16))
+        self.assertIn("#12", body_cmts)
+        self.assertIn("前排支持", body_cmts)
+
+
 if __name__ == "__main__":
     unittest.main()
