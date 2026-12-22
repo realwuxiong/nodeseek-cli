@@ -774,6 +774,8 @@ class NodeSeekTUI:
         )
         self.dashboard: AccountDashboard | None = None
         self.status_scroll: int = 0
+        self.help_scroll: int = 0
+        self._help_total_lines: int = 0
         self.auto_checkin_status: AutoCheckinStatus | None = None
         self.auto_checkin_logs: list[str] = []
         self.update_info: UpdateInfo | None = None
@@ -2652,6 +2654,7 @@ class NodeSeekTUI:
         if cmd in ("/help", "/h"):
             if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread"):
                 self.prev_view = self.view
+            self.help_scroll = 0
             self.view = "help"
             return
 
@@ -3576,6 +3579,11 @@ class NodeSeekTUI:
                 self.toggle_auto_checkin_async()
                 self._dirty = True
                 return
+            if ch == " " and not self.input_text and self.view == "help":
+                jump = max(5, self._viewport_height() - 3)
+                self.help_scroll += jump
+                self._dirty = True
+                return
             if not self.input_text and self.view == "notifications":
                 if ch.lower() == "r":
                     items = self._active_notify_items()
@@ -3680,12 +3688,34 @@ class NodeSeekTUI:
             return
 
         if key == "HOME":
-            self.cursor_pos = 0
+            if self.input_text:
+                self.cursor_pos = 0
+            elif self.view == "help":
+                self.help_scroll = 0
+            elif self.view == "post":
+                self.post_scroll = 0
+            elif self.view == "status":
+                self.status_scroll = 0
+            elif self.view == "message_thread":
+                self.thread_scroll = 0
+            else:
+                self.cursor_pos = 0
             self._dirty = True
             return
 
         if key == "END":
-            self.cursor_pos = len(self.input_text)
+            if self.input_text:
+                self.cursor_pos = len(self.input_text)
+            elif self.view == "help":
+                self.help_scroll = 999999
+            elif self.view == "post":
+                self.post_scroll = 999999
+            elif self.view == "status":
+                self.status_scroll = 999999
+            elif self.view == "message_thread":
+                self.thread_scroll = 999999
+            else:
+                self.cursor_pos = len(self.input_text)
             self._dirty = True
             return
 
@@ -3844,6 +3874,8 @@ class NodeSeekTUI:
                 self.post_scroll = max(0, self.post_scroll - step)
             elif self.view == "status":
                 self.status_scroll = max(0, self.status_scroll - step)
+            elif self.view == "help":
+                self.help_scroll = max(0, self.help_scroll - step)
             self._dirty = True
             return
 
@@ -3868,6 +3900,8 @@ class NodeSeekTUI:
                 self.post_scroll += step
             elif self.view == "status":
                 self.status_scroll += step
+            elif self.view == "help":
+                self.help_scroll += step
             self._dirty = True
             return
 
@@ -3897,6 +3931,8 @@ class NodeSeekTUI:
                 self.post_scroll = max(0, self.post_scroll - jump)
             elif self.view == "status":
                 self.status_scroll = max(0, self.status_scroll - jump)
+            elif self.view == "help":
+                self.help_scroll = max(0, self.help_scroll - jump)
             self._dirty = True
             return
 
@@ -3927,6 +3963,8 @@ class NodeSeekTUI:
                 self.post_scroll += jump
             elif self.view == "status":
                 self.status_scroll += jump
+            elif self.view == "help":
+                self.help_scroll += jump
             self._dirty = True
             return
 
@@ -4691,28 +4729,91 @@ class NodeSeekTUI:
             lines.append("")
         return lines[:h]
 
-    def _render_help_view(self, w: int, h: int) -> list[str]:
+    def _build_help_lines(self, w: int) -> list[str]:
         t = self.theme
-        lines = [
-            f"  {t.accent}{BOLD}快捷键说明{RESET}",
-            f"  {BOLD}↑ / ↓ / 滚轮{RESET}     首页选择帖子 / 帖子页滚动评论 / 命令菜单选择",
-            f"  {BOLD}← / →{RESET}            首页切换板块标签 / 帖子页翻上·下一页评论 / 编辑光标",
-            f"  {BOLD}Enter{RESET}            首页打开帖子(空输入)或搜索 / 帖子页直接发送评论 / 执行命令",
-            f"  {BOLD}Tab{RESET}              命令补全 / 首页切换排序(最新发布↔最新更新) / 帖子页选楼层 @回复",
-            f"  {BOLD}Esc{RESET}              清空输入框 / 返回帖子列表",
-            f"  {BOLD}Ctrl+R / Ctrl+U{RESET}  快速刷新 / 清空当前输入",
-            "",
-            f"  {t.accent}{BOLD}斜杠命令列表（输入框键入 / 即可实时弹出补全菜单）{RESET}",
+        thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
+        lines: list[str] = []
+
+        def _append_heading(text: str) -> None:
+            for ln in _wrap_text_cjk(text, max(12, w - 4)):
+                lines.append(f"  {t.accent}{BOLD}{ln}{RESET}")
+            lines.append(thin)
+
+        def _append_commands(commands: list[SlashCommand]) -> None:
+            max_usage_w = max((display_width(c.usage) for c in commands), default=24)
+            if w >= 112:
+                usage_col_w = min(max_usage_w + 2, 44)
+            elif w >= 96:
+                usage_col_w = 34
+            elif w >= 72:
+                usage_col_w = 28
+            else:
+                usage_col_w = 0
+
+            for cmd in commands:
+                u_w = display_width(cmd.usage)
+                if usage_col_w > 0 and u_w <= usage_col_w - 2:
+                    desc_w = max(16, w - 2 - usage_col_w - 2)
+                    wrapped_desc = _wrap_text_cjk(cmd.desc, desc_w)
+                    usage_padded = cmd.usage + " " * (usage_col_w - u_w)
+                    lines.append(f"  {t.yellow}{usage_padded}{RESET}{wrapped_desc[0]}")
+                    indent = "  " + " " * usage_col_w
+                    for cont in wrapped_desc[1:]:
+                        lines.append(f"{indent}{cont}")
+                else:
+                    for u_ln in _wrap_text_cjk(cmd.usage, max(12, w - 4)):
+                        lines.append(f"  {t.yellow}{u_ln}{RESET}")
+                    indent = "      " if w >= 72 else "    "
+                    desc_w = max(12, w - len(indent) - 2)
+                    for d_ln in _wrap_text_cjk(cmd.desc, desc_w):
+                        lines.append(f"{indent}{d_ln}")
+
+        _append_heading("快捷键说明（↑↓ / 滚轮 / PgUp / PgDn / Space 可上下滚动查看全部）")
+        shortcuts = [
+            ("↑ / ↓ / 滚轮", "首页选择帖子 / 帖子·帮助·状态页滚动 / 命令菜单选择"),
+            ("PgUp / PgDn", "大段滚动或翻页（帮助页也支持 Space 向下翻页、Home/End 顶/底部）"),
+            ("← / →", "首页切换板块标签 / 帖子页翻上·下一页评论 / 编辑光标"),
+            ("Enter", "首页打开帖子(空输入)或搜索 / 帖子页直接发送评论 / 执行命令"),
+            ("Tab", "命令补全 / 首页切换排序(最新发布↔最新更新) / 帖子页选楼层 @回复"),
+            ("Esc", "清空输入框 / 返回上一页面"),
+            ("Ctrl+R / Ctrl+U", "快速刷新 / 清空当前输入"),
         ]
-        for cmd in SLASH_COMMANDS:
-            usage = pad_display(cmd.usage, 26)
-            desc = truncate_display(cmd.desc, max(12, w - 30))
-            lines.append(f"  {t.yellow}{usage}{RESET} {desc}")
+        key_col_w = 17
+        for key_label, desc in shortcuts:
+            if w >= 50:
+                desc_w = max(12, w - 2 - key_col_w - 2)
+                wrapped = _wrap_text_cjk(desc, desc_w)
+                lines.append(f"  {BOLD}{pad_display(key_label, key_col_w)}{RESET}{wrapped[0]}")
+                for cont in wrapped[1:]:
+                    lines.append(f"  {' ' * key_col_w}{cont}")
+            else:
+                lines.append(f"  {BOLD}{truncate_display(key_label, max(8, w - 4))}{RESET}")
+                for cont in _wrap_text_cjk(desc, max(12, w - 6)):
+                    lines.append(f"    {cont}")
+
         lines.append("")
-        lines.append(f"  {t.muted}当前主题: {self.theme_mode} ({t.name}) · 按 Esc 或 Enter 返回上一页面{RESET}")
-        while len(lines) < h:
-            lines.append("")
-        return lines[:h]
+        _append_heading(f"斜杠命令列表（共 {len(SLASH_COMMANDS)} 条 · 输入框键入 / 即可实时弹出补全菜单）")
+        _append_commands(SLASH_COMMANDS)
+
+        lines.append("")
+        _append_heading(f"发帖 / 编辑页专用命令（共 {len(COMPOSE_SLASH_COMMANDS)} 条 · 在 /new 或 /edit 中使用）")
+        _append_commands(COMPOSE_SLASH_COMMANDS)
+
+        lines.append("")
+        tip = f"当前主题: {self.theme_mode} ({t.name}) · 按 Esc 或 Enter 返回上一页面"
+        for tip_ln in _wrap_text_cjk(tip, max(12, w - 4)):
+            lines.append(f"  {t.muted}{tip_ln}{RESET}")
+        return lines
+
+    def _render_help_view(self, w: int, h: int) -> list[str]:
+        lines = self._build_help_lines(w)
+        self._help_total_lines = len(lines)
+        max_sc = max(0, len(lines) - h)
+        self.help_scroll = max(0, min(self.help_scroll, max_sc))
+        chunk = lines[self.help_scroll : self.help_scroll + h]
+        while len(chunk) < h:
+            chunk.append("")
+        return chunk[:h]
 
     def _render_history_view(self, w: int, h: int) -> list[str]:
         t = self.theme
@@ -5444,6 +5545,18 @@ class NodeSeekTUI:
             max_sc = max(1, len(self.post_rendered_lines) - vh)
             pct = 100 if len(self.post_rendered_lines) <= vh else int(min(100, (self.post_scroll / max_sc) * 100))
             extra_right = f"滚动 {pct}%  第 {self.current_post.page}/{self.current_post.total_pages} 页"
+        elif self.view == "help" and self._help_total_lines > 0:
+            vh = self._viewport_height()
+            total = self._help_total_lines
+            if total <= vh:
+                extra_right = f"共 {total} 行 (全部)"
+            else:
+                max_sc = max(1, total - vh)
+                pct = int(min(100, (self.help_scroll / max_sc) * 100))
+                start_ln = self.help_scroll + 1
+                end_ln = min(total, self.help_scroll + vh)
+                arrow = "↓" if self.help_scroll == 0 else ("↑" if self.help_scroll >= max_sc else "↑↓")
+                extra_right = f"滚动 {pct}%  第 {start_ln}-{end_ln}/{total} 行 {arrow}"
 
         right_w = display_width(extra_right)
         left_avail = max(12, w - right_w - 4)
@@ -5489,6 +5602,10 @@ class NodeSeekTUI:
             title = " 原生高清图片预览 "
             right_tag = " [←→ 切图 · Esc/Enter 返回] "
             placeholder = "按 ←/→ 切换图片，输入 /img kitty|iterm2|sixel 切换协议，按 Esc 返回帖子..."
+        elif self.view == "help":
+            title = " 帮助说明（↑↓/滚轮/PgUp/PgDn/Space 滚动） "
+            right_tag = " [↑↓ 滚动 · Esc/Enter 返回] "
+            placeholder = "按 ↑↓ / 滚轮 / PgUp / PgDn 滑动查看全部命令，或直接输入 / 命令..."
         elif self.view == "post":
             has_imgs = self.current_post is not None and bool(self.current_post.all_images())
             title = " 输入评论直接回车发送，或输入 / 命令 "
@@ -5568,6 +5685,8 @@ class NodeSeekTUI:
             hint = " Space/点击 开关自动签到  Tab/点击 切换随机↔固定  Ctrl+R 刷新  右键/Esc 返回上一页"
         elif self.view == "login":
             hint = " 直接粘贴 Cookie 或 Copy as cURL  Enter 保存并验证  右键/Esc 取消"
+        elif self.view == "help":
+            hint = " ↑↓/滚轮 滚动  PgUp/PgDn/Space 翻页  Home/End 顶/底部  / 命令菜单  Enter/右键/Esc 返回"
         else:
             hint = " 单击选帖·双击打开  点击板块/排序/‹›翻页  / 命令菜单  /mouse 开关鼠标  Ctrl+C 退出"
         return f"{t.muted}{truncate_display(hint, w)}{RESET}"

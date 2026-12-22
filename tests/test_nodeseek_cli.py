@@ -1751,6 +1751,80 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         cli_c = render_user_space(app.user_space_profile, uid=56346, tab="comments", comments=app.user_space_comments)
         self.assertIn("前排支持", cli_c)
 
+    def test_tui_help_view_full_content_and_scroll(self) -> None:
+        import re
+        from nodeseek_cli.tui import COMPOSE_SLASH_COMMANDS, SLASH_COMMANDS
+        from nodeseek_cli.ui import display_width
+
+        ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+        app = NodeSeekTUI()
+        app.rows = 24
+        app.cols = 80
+        app._handle_slash_command("/help")
+        self.assertEqual(app.view, "help")
+        self.assertEqual(app.help_scroll, 0)
+
+        # Verify every command usage & description appears completely without truncation at multiple widths
+        for width in (64, 80, 100, 120):
+            full_lines = app._build_help_lines(width)
+            plain_lines = [ansi_re.sub("", ln) for ln in full_lines]
+            for pl in plain_lines:
+                self.assertLessEqual(display_width(pl), width, f"Line overflow at width={width}: {pl!r}")
+            joined_nospace = re.sub(r"\s+", "", "".join(plain_lines))
+            for cmd in SLASH_COMMANDS + COMPOSE_SLASH_COMMANDS:
+                self.assertIn(re.sub(r"\s+", "", cmd.usage), joined_nospace, f"Missing full usage {cmd.usage} at width={width}")
+                self.assertIn(re.sub(r"\s+", "", cmd.desc), joined_nospace, f"Missing full desc {cmd.desc} at width={width}")
+
+        # Verify scrolling works cleanly across DOWN/UP/WHEEL/PGDN/PGUP/Space/END/HOME
+        vh = 14
+        top_chunk = app._render_help_view(80, vh)
+        self.assertEqual(len(top_chunk), vh)
+        total = app._help_total_lines
+        self.assertGreater(total, vh)
+
+        status_top = ansi_re.sub("", app._render_status_line(80))
+        self.assertIn("滚动 0%", status_top)
+        self.assertIn(f"/{total} 行", status_top)
+
+        app._handle_event("key", "DOWN")
+        self.assertEqual(app.help_scroll, 1)
+        app._handle_event("key", "WHEEL_DOWN")
+        self.assertEqual(app.help_scroll, 4)
+        app._handle_event("key", "UP")
+        self.assertEqual(app.help_scroll, 3)
+        app._handle_event("key", "WHEEL_UP")
+        self.assertEqual(app.help_scroll, 0)
+
+        app._handle_event("key", "PGDN")
+        self.assertGreater(app.help_scroll, 0)
+        mid_scroll = app.help_scroll
+        app._handle_event("char", " ")
+        self.assertGreater(app.help_scroll, mid_scroll)
+        app._handle_event("key", "PGUP")
+        self.assertLessEqual(app.help_scroll, mid_scroll)
+
+        app._handle_event("key", "END")
+        bot_chunk = app._render_help_view(80, vh)
+        self.assertEqual(app.help_scroll, total - vh)
+        self.assertTrue(any("返回上一页面" in ansi_re.sub("", ln) for ln in bot_chunk))
+        status_bot = ansi_re.sub("", app._render_status_line(80))
+        self.assertIn("滚动 100%", status_bot)
+
+        app._handle_event("key", "HOME")
+        app._render_help_view(80, vh)
+        self.assertEqual(app.help_scroll, 0)
+
+        # Re-entering /help resets scroll to 0
+        app.help_scroll = 10
+        app._handle_slash_command("/help")
+        self.assertEqual(app.help_scroll, 0)
+
+        # Help-specific input box & footer hints
+        inp_lines, _ = app._render_input_box(80)
+        self.assertIn("滚动", ansi_re.sub("", inp_lines[0]))
+        footer = ansi_re.sub("", app._render_footer(80))
+        self.assertIn("滚轮", footer)
+
 
 if __name__ == "__main__":
     unittest.main()
