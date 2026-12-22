@@ -1,0 +1,2683 @@
+"""Full-screen Codex/Antigravity-style interactive TUI for NodeSeek."""
+
+from __future__ import annotations
+
+import codecs
+import os
+import re
+import select
+import shutil
+import signal
+import sys
+import termios
+import threading
+import time
+import tty
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from nodeseek_cli.autocheckin import (
+    AutoCheckinError,
+    AutoCheckinStatus,
+    disable_auto_checkin,
+    enable_auto_checkin,
+    get_auto_checkin_logs,
+    get_auto_checkin_status,
+    normalize_delay_minutes,
+    normalize_time_str,
+    toggle_auto_checkin,
+)
+from nodeseek_cli.client import (
+    AuthRequiredError,
+    CloudflareChallengeError,
+    LoginStatus,
+    NodeSeekClient,
+    NodeSeekError,
+)
+from nodeseek_cli.config import (
+    MAX_TOTAL_LOG_BYTES,
+    append_checkin_history,
+    append_cli_log,
+    clear_config,
+    extract_headers_from_curl,
+    format_byte_size,
+    load_checkin_history,
+    load_config,
+    mask_cookie,
+    save_config,
+    save_list_cache,
+)
+from nodeseek_cli.parsers import (
+    CATEGORY_LABELS,
+    AccountDashboard,
+    PostDetail,
+    PostFloor,
+    PostSummary,
+    UserProfile,
+    category_short,
+    extract_post_id,
+    format_count,
+    format_relative_time,
+    normalize_category,
+    normalize_sort_by,
+    sort_label,
+)
+from nodeseek_cli.ui import char_width, display_width, pad_display, truncate_display
+
+
+# ANSI Styling & Adaptive Light/Dark Theme Palettes
+ESC = "\x1b"
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+REVERSE = "\x1b[7m"
+
+
+@dataclass(frozen=True)
+class ThemePalette:
+    name: str
+    text: str          # Primary text (always "" = terminal default foreground!)
+    muted: str         # Secondary / metadata text
+    divider: str       # Subtle horizontal separator
+    accent: str        # Borders / primary highlight
+    blue: str          # Links / tech / popup border
+    green: str         # Author / success / logged-in
+    yellow: str        # Commands / warnings / trade
+    magenta: str       # Floor numbers / info
+    red: str           # Error / expose
+    sel_bg: str        # Selected list row highlight
+    tab_active: str    # Active category tab pill
+    popup_bg: str      # Slash command popup row background
+    popup_sel: str     # Slash command popup selected row
+    sel_uses_reverse: bool = False
+
+    def cat_color(self, slug: str) -> str:
+        mapping = {
+            "daily": self.accent,
+            "tech": self.blue,
+            "info": self.magenta,
+            "review": self.green,
+            "trade": self.yellow,
+            "carpool": self.yellow,
+            "dev": self.blue,
+            "photo-share": self.magenta,
+            "expose": self.red,
+        }
+        return mapping.get(slug.lower(), self.accent)
+
+
+# Tailored for white / light terminal backgrounds (deep, crisp contrast)
+LIGHT_THEME = ThemePalette(
+    name="light",
+    text="",                       # Terminal default foreground (black/dark ink)
+    muted="\x1b[38;5;241m",        # Dark neutral gray
+    divider="\x1b[38;5;249m",      # Soft gray line
+    accent="\x1b[38;5;24m",        # Deep teal-blue
+    blue="\x1b[38;5;25m",          # Deep blue
+    green="\x1b[38;5;28m",         # Forest green
+    yellow="\x1b[38;5;130m",       # Rich ochre / amber (legible on white!)
+    magenta="\x1b[38;5;90m",       # Deep plum
+    red="\x1b[38;5;160m",          # Deep crimson
+    sel_bg="\x1b[48;5;254m",       # Soft light gray highlight
+    tab_active="\x1b[48;5;25m\x1b[97m\x1b[1m",
+    popup_bg="\x1b[48;5;255m",     # Very light gray card
+    popup_sel="\x1b[48;5;25m\x1b[97m",
+    sel_uses_reverse=False,
+)
+
+# Tailored for black / dark terminal backgrounds
+DARK_THEME = ThemePalette(
+    name="dark",
+    text="",                       # Terminal default foreground (white/light ink)
+    muted="\x1b[38;5;245m",
+    divider="\x1b[38;5;239m",
+    accent="\x1b[38;5;81m",
+    blue="\x1b[38;5;75m",
+    green="\x1b[38;5;114m",
+    yellow="\x1b[38;5;221m",
+    magenta="\x1b[38;5;176m",
+    red="\x1b[38;5;203m",
+    sel_bg="\x1b[48;5;237m",
+    tab_active="\x1b[48;5;31m\x1b[97m\x1b[1m",
+    popup_bg="\x1b[48;5;235m",
+    popup_sel="\x1b[48;5;24m\x1b[97m",
+    sel_uses_reverse=False,
+)
+
+# Terminal-native fallback when background color cannot be probed (works on BOTH light & dark!)
+ADAPTIVE_THEME = ThemePalette(
+    name="adaptive",
+    text="",                       # Terminal default foreground
+    muted="\x1b[2m",               # Terminal dim
+    divider="\x1b[2m",
+    accent="\x1b[36m",             # Standard ANSI cyan (tuned by user's terminal theme)
+    blue="\x1b[34m",               # Standard ANSI blue
+    green="\x1b[32m",              # Standard ANSI green
+    yellow="\x1b[33m",             # Standard ANSI yellow
+    magenta="\x1b[35m",            # Standard ANSI magenta
+    red="\x1b[31m",                # Standard ANSI red
+    sel_bg=REVERSE,                # Reverse video guarantees contrast on any background!
+    tab_active=f"{REVERSE}{BOLD}",
+    popup_bg="",
+    popup_sel=f"{REVERSE}{BOLD}",
+    sel_uses_reverse=True,
+)
+
+
+def parse_osc11_theme(response: str) -> str | None:
+    """Parse terminal OSC 11 background color reply (`rgb:RRRR/GGGG/BBBB`) into 'light' or 'dark'."""
+    m = re.search(r"rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})", response)
+    if not m:
+        return None
+    vals: list[float] = []
+    for comp in m.groups():
+        max_v = float((1 << (4 * len(comp))) - 1)
+        vals.append(int(comp, 16) / max_v)
+    # Perceived relative luminance (ITU-R BT.709)
+    lum = 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+    return "light" if lum >= 0.5 else "dark"
+
+
+def detect_env_theme(env: dict[str, str] | None = None) -> str | None:
+    """Detect light/dark theme from COLORFGBG environment variable if present."""
+    environ = env if env is not None else os.environ
+    colorfgbg = environ.get("COLORFGBG", "").strip()
+    if not colorfgbg or ";" not in colorfgbg:
+        return None
+    try:
+        bg_idx = int(colorfgbg.split(";")[-1])
+    except ValueError:
+        return None
+    # ANSI 0-6, 8 are dark; 7 (white/light gray), 15 (bright white) are light
+    if bg_idx in (7, 15) or (9 <= bg_idx <= 14):
+        return "light"
+    if 0 <= bg_idx <= 8:
+        return "dark"
+    return None
+
+
+def query_osc11_theme(fd: int, timeout: float = 0.08) -> str | None:
+    """Query terminal background color via OSC 11 while stdin is in raw mode."""
+    try:
+        os.write(sys.stdout.fileno(), b"\x1b]11;?\x07")
+    except OSError:
+        return None
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rem = max(0.005, deadline - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], rem)
+        if not ready:
+            break
+        try:
+            chunk = os.read(fd, 256)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\x07" in buf or b"\x1b\\" in buf:
+            break
+    if not buf:
+        return None
+    return parse_osc11_theme(buf.decode("ascii", errors="ignore"))
+
+
+def resolve_theme(mode: str, detected: str | None = None) -> ThemePalette:
+    m = (mode or "auto").lower()
+    if m == "light":
+        return LIGHT_THEME
+    if m == "dark":
+        return DARK_THEME
+    if detected == "light":
+        return LIGHT_THEME
+    if detected == "dark":
+        return DARK_THEME
+    return ADAPTIVE_THEME
+
+
+CATEGORY_TABS: list[tuple[str, str]] = [
+    ("", "全部"),
+    ("daily", "日常"),
+    ("tech", "技术"),
+    ("trade", "交易"),
+    ("review", "测评"),
+    ("info", "情报"),
+    ("carpool", "拼车"),
+    ("dev", "开发"),
+    ("photo-share", "贴图"),
+    ("expose", "曝光"),
+]
+
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+@dataclass(frozen=True)
+class SlashCommand:
+    name: str
+    usage: str
+    desc: str
+    needs_arg: bool = False
+    aliases: tuple[str, ...] = ()
+
+
+SLASH_COMMANDS: list[SlashCommand] = [
+    SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
+    SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
+    SlashCommand("/reply", "/reply [#楼层] <内容>", "在当前帖子发表评论（帖子页也可直接输入发送）", needs_arg=True, aliases=("/r", "/comment")),
+    SlashCommand("/login", "/login [Cookie或cURL]", "登录配置：粘贴 Cookie 或浏览器 Copy as cURL", aliases=("/auth",)),
+    SlashCommand("/status", "/status", "账号状态、今日发帖/评论数与鸡腿收益明细（同 /credit）", aliases=("/me", "/whoami", "/credit")),
+    SlashCommand("/cat", "/cat <分类>", "按板块筛选（如 /cat tech、/cat 交易、/cat all）", needs_arg=True, aliases=("/c",)),
+    SlashCommand("/sort", "/sort [post|reply]", "切换排序：最新发布(post/新帖子) 或 最新更新(reply/新评论)", aliases=("/so",)),
+    SlashCommand("/search", "/search [关键词]", "搜索帖子标题与摘要（留空清除搜索）", needs_arg=True, aliases=("/s",)),
+    SlashCommand("/open", "/open <帖子ID> [页码]", "直接打开指定帖子 ID 或链接", needs_arg=True, aliases=("/o",)),
+    SlashCommand("/page", "/page <页码>", "跳转到指定页（首页列表翻页 / 帖子评论翻页）", needs_arg=True, aliases=("/p",)),
+    SlashCommand("/next", "/next", "下一页（首页列表下一页 / 帖子评论下一页）", aliases=("/n",)),
+    SlashCommand("/prev", "/prev", "上一页（首页列表上一页 / 帖子评论上一页）", aliases=("/pr",)),
+    SlashCommand("/refresh", "/refresh", "刷新当前帖子列表或评论内容", aliases=("/rf",)),
+    SlashCommand("/theme", "/theme [light|dark|auto]", "切换界面配色（白底用 light，黑底用 dark，自动检测用 auto）", aliases=("/t",)),
+    SlashCommand("/mouse", "/mouse", "开关鼠标点击与滚轮捕获（关闭后可直接拖选复制文字）", aliases=("/m",)),
+    SlashCommand("/history", "/history", "查看本地签到历史记录"),
+    SlashCommand("/back", "/back", "从帖子详情返回首页列表", aliases=("/b",)),
+    SlashCommand("/logout", "/logout", "退出并清除本地保存的 Cookie"),
+    SlashCommand("/help", "/help", "显示快捷键与全部命令帮助", aliases=("/h",)),
+    SlashCommand("/quit", "/quit", "退出 NodeSeek CLI", aliases=("/q", "/exit")),
+]
+
+
+def match_slash_commands(text: str) -> list[SlashCommand]:
+    """Return slash commands matching the current input buffer."""
+    if not text.startswith("/"):
+        return []
+    head = text.split(" ", 1)[0].lower()
+    if " " in text:
+        # Already typing arguments; only show exact matching command as hint
+        exact = [c for c in SLASH_COMMANDS if c.name == head or head in c.aliases]
+        return exact
+    if head == "/":
+        return list(SLASH_COMMANDS)
+    matches = []
+    for cmd in SLASH_COMMANDS:
+        if cmd.name.startswith(head) or any(a.startswith(head) for a in cmd.aliases):
+            matches.append(cmd)
+    return matches
+
+
+def _wrap_text_cjk(text: str, max_width: int) -> list[str]:
+    """Wrap text respecting CJK double-width characters and existing newlines."""
+    avail = max(12, max_width)
+    out: list[str] = []
+    for raw_line in text.splitlines() or [""]:
+        if not raw_line:
+            out.append("")
+            continue
+        cur = ""
+        cur_w = 0
+        for ch in raw_line:
+            cw = char_width(ch)
+            if cur_w + cw > avail and cur:
+                out.append(cur)
+                cur = ch
+                cur_w = cw
+            else:
+                cur += ch
+                cur_w += cw
+        if cur:
+            out.append(cur)
+    return out
+
+
+class KeyReader:
+    """Incremental non-blocking UTF-8 + ANSI escape sequence key decoder."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self._buf = bytearray()
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._in_paste = False
+        self._paste_buf: list[str] = []
+
+    def read_events(self, timeout: float = 0.06) -> list[tuple[str, Any]]:
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if ready:
+            try:
+                chunk = os.read(self.fd, 4096)
+                if chunk:
+                    self._buf.extend(chunk)
+            except OSError:
+                pass
+        return self._drain()
+
+    def _drain(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        while self._buf:
+            # Handle bracketed paste buffer
+            if self._in_paste:
+                end_idx = self._buf.find(b"\x1b[201~")
+                if end_idx != -1:
+                    data = bytes(self._buf[:end_idx])
+                    del self._buf[: end_idx + 6]
+                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
+                    pasted = "".join(self._paste_buf)
+                    self._paste_buf.clear()
+                    self._in_paste = False
+                    events.append(("paste", pasted))
+                    continue
+                # Wait briefly if escape tail could be split
+                if len(self._buf) > 6:
+                    keep = 6
+                    data = bytes(self._buf[:-keep])
+                    del self._buf[:-keep]
+                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
+                break
+
+            b0 = self._buf[0]
+            if b0 == 0x1B:  # ESC
+                if len(self._buf) == 1:
+                    # Wait briefly to distinguish standalone ESC from CSI sequence
+                    r, _, _ = select.select([self.fd], [], [], 0.02)
+                    if r:
+                        try:
+                            more = os.read(self.fd, 4096)
+                            if more:
+                                self._buf.extend(more)
+                                continue
+                        except OSError:
+                            pass
+                    del self._buf[0]
+                    events.append(("key", "ESC"))
+                    continue
+
+                if self._buf.startswith(b"\x1b[200~"):
+                    del self._buf[:6]
+                    self._in_paste = True
+                    self._paste_buf.clear()
+                    continue
+
+                if len(self._buf) >= 2 and self._buf[1] in (ord("["), ord("O")):
+                    seq = self._consume_escape_seq()
+                    if seq is None:
+                        break
+                    evt = self._map_escape_seq(seq)
+                    if evt is not None:
+                        events.append(evt)
+                    continue
+
+                # Alt+key or unknown escape
+                del self._buf[:2]
+                continue
+
+            if b0 == 0x03:  # Ctrl+C
+                del self._buf[0]
+                events.append(("key", "CTRL_C"))
+            elif b0 == 0x04:  # Ctrl+D
+                del self._buf[0]
+                events.append(("key", "CTRL_D"))
+            elif b0 == 0x15:  # Ctrl+U (clear line)
+                del self._buf[0]
+                events.append(("key", "CTRL_U"))
+            elif b0 == 0x12:  # Ctrl+R (refresh)
+                del self._buf[0]
+                events.append(("key", "CTRL_R"))
+            elif b0 == 0x01:  # Ctrl+A (home)
+                del self._buf[0]
+                events.append(("key", "HOME"))
+            elif b0 == 0x05:  # Ctrl+E (end)
+                del self._buf[0]
+                events.append(("key", "END"))
+            elif b0 in (0x0D, 0x0A):
+                del self._buf[0]
+                events.append(("key", "ENTER"))
+            elif b0 == 0x09:
+                del self._buf[0]
+                events.append(("key", "TAB"))
+            elif b0 in (0x7F, 0x08):
+                del self._buf[0]
+                events.append(("key", "BACKSPACE"))
+            elif b0 < 0x20:
+                del self._buf[0]
+            else:
+                # UTF-8 character
+                char_len = self._utf8_len(b0)
+                if len(self._buf) < char_len:
+                    break
+                raw = bytes(self._buf[:char_len])
+                del self._buf[:char_len]
+                ch = raw.decode("utf-8", errors="replace")
+                if ch:
+                    events.append(("char", ch))
+        return events
+
+    @staticmethod
+    def _utf8_len(first_byte: int) -> int:
+        if first_byte < 0x80:
+            return 1
+        if (first_byte & 0xE0) == 0xC0:
+            return 2
+        if (first_byte & 0xF0) == 0xE0:
+            return 3
+        if (first_byte & 0xF8) == 0xF0:
+            return 4
+        return 1
+
+    def _consume_escape_seq(self) -> bytes | None:
+        # CSI: ESC [ params final (0x40..0x7E), SS3: ESC O final
+        if len(self._buf) < 3:
+            return None
+        if self._buf[1] == ord("O"):
+            seq = bytes(self._buf[:3])
+            del self._buf[:3]
+            return seq
+        for i in range(2, min(len(self._buf), 32)):
+            if 0x40 <= self._buf[i] <= 0x7E:
+                seq = bytes(self._buf[: i + 1])
+                del self._buf[: i + 1]
+                return seq
+        if len(self._buf) >= 32:
+            seq = bytes(self._buf[:32])
+            del self._buf[:32]
+            return seq
+        return None
+
+    @staticmethod
+    def _map_escape_seq(seq: bytes) -> tuple[str, Any] | None:
+        # SGR mouse events: \x1b[<btn;col;rowM (press/wheel) / \x1b[<btn;col;rowm (release)
+        if seq.startswith(b"\x1b[<"):
+            try:
+                is_press = seq.endswith(b"M")
+                inner = seq[3:-1].decode("ascii")
+                parts = inner.split(";")
+                btn = int(parts[0])
+                col = int(parts[1]) if len(parts) > 1 else 1
+                row = int(parts[2]) if len(parts) > 2 else 1
+                if btn == 64:
+                    return ("key", "WHEEL_UP")
+                if btn == 65:
+                    return ("key", "WHEEL_DOWN")
+                if is_press and (btn & 0x63) == 0:  # Left mouse button click (ignore motion/drag bit 32)
+                    return ("mouse_click", (col, row))
+                if is_press and (btn & 0x63) == 2:  # Right mouse button click
+                    return ("mouse_right_click", (col, row))
+            except Exception:
+                return None
+            return None
+
+        mapping = {
+            b"\x1b[A": "UP",
+            b"\x1bOA": "UP",
+            b"\x1b[B": "DOWN",
+            b"\x1bOB": "DOWN",
+            b"\x1b[C": "RIGHT",
+            b"\x1bOC": "RIGHT",
+            b"\x1b[D": "LEFT",
+            b"\x1bOD": "LEFT",
+            b"\x1b[H": "HOME",
+            b"\x1bOH": "HOME",
+            b"\x1b[1~": "HOME",
+            b"\x1b[F": "END",
+            b"\x1bOF": "END",
+            b"\x1b[4~": "END",
+            b"\x1b[3~": "DELETE",
+            b"\x1b[5~": "PGUP",
+            b"\x1b[6~": "PGDN",
+            b"\x1b[Z": "SHIFT_TAB",
+        }
+        name = mapping.get(seq)
+        return ("key", name) if name else None
+
+
+class NodeSeekTUI:
+    """Interactive full-screen NodeSeek terminal client."""
+
+    def __init__(
+        self,
+        *,
+        initial_category: str = "",
+        initial_keyword: str = "",
+        theme_override: str = "",
+        sort_override: str = "",
+        timeout: int = 15,
+    ) -> None:
+        self.timeout = timeout
+        self.cfg = load_config()
+        self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+        self.theme_mode: str = (theme_override or self.cfg.effective_theme()).lower()
+        self._detected_bg: str | None = detect_env_theme()
+        self.theme: ThemePalette = resolve_theme(self.theme_mode, self._detected_bg)
+        norm_sort = normalize_sort_by(sort_override) if sort_override else None
+        self.sort_by: str = norm_sort or self.cfg.effective_sort_by()
+
+        # Navigation & data state
+        self.view: str = "list"  # "list" | "post" | "help" | "history" | "login"
+        self.prev_view: str = "list"
+        self.all_posts: list[PostSummary] = []
+        self.posts: list[PostSummary] = []
+        self.tab_index: int = 0
+        if initial_category:
+            norm = normalize_category(initial_category)
+            for idx, (slug, _) in enumerate(CATEGORY_TABS):
+                if slug == norm:
+                    self.tab_index = idx
+                    break
+        self.search_keyword: str = initial_keyword.strip()
+        self.selected_idx: int = 0
+        self.list_scroll: int = 0
+        self.list_page: int = 1
+        self.list_total_pages: int = 1
+        self.list_source: str = "web"  # "web" | "rss"
+        self._list_req_id: int = 0
+
+        # Post detail view state
+        self.current_post: PostDetail | None = None
+        self.post_scroll: int = 0
+        self.post_rendered_lines: list[str] = []
+        self.post_floor_line_starts: list[tuple[int, PostFloor]] = []
+        self.post_line_floor_map: list[int] = []
+        self.post_render_width: int = 0
+        self.selected_floor_idx: int = -1  # -1 means no specific floor selected
+
+        # Mouse click hit-regions (rebuilt on every frame render)
+        self.mouse_enabled: bool = True
+        self._hit_regions: list[tuple[int, int, int, str, Any]] = []  # (row, col_start, col_end, action, data)
+        self._last_click_post: tuple[int, float] = (-1, 0.0)
+
+        # Auth / Login status & account dashboard
+        self.login_status: LoginStatus = LoginStatus(
+            logged_in=False,
+            state="checking" if self.cfg.effective_cookie() else "unconfigured",
+            message="正在检测登录状态..." if self.cfg.effective_cookie() else "未登录",
+        )
+        self.dashboard: AccountDashboard | None = None
+        self.status_scroll: int = 0
+        self.auto_checkin_status: AutoCheckinStatus | None = None
+        self.auto_checkin_logs: list[str] = []
+
+        # Input box state
+        self.input_text: str = ""
+        self.cursor_pos: int = 0
+        self.cmd_popup_idx: int = 0
+        self.input_history: list[str] = []
+
+        # Status / toast / async spinner
+        self.status_msg: str = "正在加载最新帖子..."
+        self.status_level: str = "info"  # "info" | "ok" | "warn" | "err"
+        self.busy_count: int = 0
+        self.busy_label: str = ""
+        self._spinner_tick: int = 0
+        self._lock = threading.Lock()
+        self._dirty = True
+        self._running = True
+        self._last_ctrl_c: float = 0.0
+
+        # Terminal size
+        self.cols, self.rows = self._get_size()
+
+    @staticmethod
+    def _get_size() -> tuple[int, int]:
+        sz = shutil.get_terminal_size((100, 30))
+        return max(60, sz.columns), max(16, sz.lines)
+
+    def _set_status(self, msg: str, level: str = "info") -> None:
+        with self._lock:
+            self.status_msg = msg
+            self.status_level = level
+            self._dirty = True
+
+    def _run_async(self, label: str, fn: Callable[[], None]) -> None:
+        with self._lock:
+            self.busy_count += 1
+            self.busy_label = label
+            self._dirty = True
+
+        def worker() -> None:
+            try:
+                fn()
+            finally:
+                with self._lock:
+                    self.busy_count = max(0, self.busy_count - 1)
+                    if self.busy_count == 0:
+                        self.busy_label = ""
+                    self._dirty = True
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ── Data Operations ──────────────────────────────────────────
+
+    def _apply_filters(self) -> None:
+        cat_slug = CATEGORY_TABS[self.tab_index][0]
+        kw = self.search_keyword.lower()
+        filtered: list[PostSummary] = []
+        for p in self.all_posts:
+            if self.list_source == "rss" and cat_slug and p.category.lower() != cat_slug:
+                continue
+            if kw and kw not in f"{p.title}\n{p.description}\n{p.author}".lower():
+                continue
+            filtered.append(p)
+        self.posts = filtered
+        if self.posts:
+            self.selected_idx = max(0, min(self.selected_idx, len(self.posts) - 1))
+        else:
+            self.selected_idx = 0
+            self.list_scroll = 0
+        save_list_cache([p.to_dict() for p in self.posts])
+
+    def load_list_async(self, *, page: int | None = None, reset_cursor: bool = False) -> None:
+        target_page = max(1, page if page is not None else self.list_page)
+        cat_slug, cat_label = CATEGORY_TABS[self.tab_index]
+        with self._lock:
+            self._list_req_id += 1
+            req_id = self._list_req_id
+            self.list_page = target_page
+            if reset_cursor:
+                self.selected_idx = 0
+                self.list_scroll = 0
+
+        def task() -> None:
+            try:
+                page_data = self.client.fetch_post_list(
+                    category=cat_slug,
+                    page=target_page,
+                    sort_by=self.sort_by,
+                )
+                with self._lock:
+                    if req_id != self._list_req_id:
+                        return  # Newer request already issued
+                    self.all_posts = page_data.posts
+                    self.list_page = page_data.page
+                    self.list_total_pages = page_data.total_pages
+                    self.list_source = "web"
+                    self.sort_by = page_data.sort_by
+                    self._apply_filters()
+                    if page_data.current_user is not None:
+                        self.login_status = LoginStatus(
+                            logged_in=True,
+                            state="logged_in",
+                            user=page_data.current_user,
+                            message=f"已登录: {page_data.current_user.username}",
+                        )
+                    elif self.cfg.effective_cookie():
+                        self.login_status = LoginStatus(
+                            logged_in=False,
+                            state="expired",
+                            message="Cookie 已失效或未登录",
+                        )
+                    self.status_msg = (
+                        f"已加载「{cat_label}」· {sort_label(self.sort_by)} · "
+                        f"第 {page_data.page}/{page_data.total_pages} 页（共 {len(self.posts)} 篇）"
+                    )
+                    self.status_level = "ok"
+                    self._dirty = True
+            except CloudflareChallengeError:
+                # Graceful fallback to RSS if main site triggers Cloudflare verification
+                try:
+                    fetched = self.client.fetch_rss()
+                    with self._lock:
+                        if req_id != self._list_req_id:
+                            return
+                        self.all_posts = fetched
+                        self.list_page = 1
+                        self.list_total_pages = 1
+                        self.list_source = "rss"
+                        self._apply_filters()
+                        if self.cfg.effective_cookie():
+                            self.login_status = LoginStatus(
+                                logged_in=False,
+                                state="cloudflare",
+                                message="触发 Cloudflare 验证，请用 /login 更新 Cookie",
+                            )
+                        self.status_msg = (
+                            f"主站触发 Cloudflare 验证，已临时回退 RSS（{len(self.posts)} 篇）；输入 /login 更新 Cookie 恢复主站全量"
+                        )
+                        self.status_level = "warn"
+                        self._dirty = True
+                except NodeSeekError as exc2:
+                    self._set_status(f"拉取列表失败: {exc2}", "err")
+            except NodeSeekError as exc:
+                self._set_status(f"拉取主站列表失败: {exc}", "err")
+
+        self._run_async(f"正在加载主站「{cat_label}」第 {target_page} 页...", task)
+
+    def _check_login_sync(self, sample_post_id: int | None = None) -> None:
+        st = self.client.fetch_login_status(sample_post_id=sample_post_id)
+        with self._lock:
+            self.login_status = st
+            self._dirty = True
+
+    def check_login_async(self, *, announce: bool = False) -> None:
+        def task() -> None:
+            sample_id = self.all_posts[0].post_id if self.all_posts else None
+            st = self.client.fetch_login_status(sample_post_id=sample_id)
+            with self._lock:
+                self.login_status = st
+                if announce:
+                    if st.logged_in and st.user:
+                        u = st.user
+                        coin_txt = f" · 鸡腿 {u.coin}" if u.coin is not None else ""
+                        unread_txt = f" · 未读 {u.unread_count}" if u.unread_count else ""
+                        self.status_msg = f"已登录: {u.username} (UID {u.member_id} · Lv.{u.rank}{coin_txt}{unread_txt})"
+                        self.status_level = "ok"
+                    else:
+                        self.status_msg = f"登录状态: {st.message}"
+                        self.status_level = "warn"
+                self._dirty = True
+
+        self._run_async("正在检测账号登录状态...", task)
+
+    def load_dashboard_async(self, *, open_view: bool = True) -> None:
+        if open_view:
+            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+                self.prev_view = self.view
+            self.view = "status"
+            self.status_scroll = 0
+
+        def task() -> None:
+            sample_id = self.all_posts[0].post_id if self.all_posts else None
+            try:
+                st, dash = self.client.fetch_account_dashboard(
+                    known_user=self.login_status.user,
+                    sample_post_id=sample_id,
+                )
+                auto_st = get_auto_checkin_status(self.cfg)
+                with self._lock:
+                    self.login_status = st
+                    self.auto_checkin_status = auto_st
+                    if dash is not None:
+                        self.dashboard = dash
+                        self.status_msg = (
+                            f"今日获取 +{dash.today_gain} 鸡腿 · "
+                            f"发帖 {dash.today_posts} 篇 · 评论 {dash.today_comments} 条"
+                        )
+                        self.status_level = "ok"
+                    else:
+                        self.dashboard = None
+                        self.status_msg = f"登录状态: {st.message}"
+                        self.status_level = "warn"
+                    self._dirty = True
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"获取账号状态失败: {exc}", "err")
+
+        self._run_async("正在拉取账号信息与今日鸡腿收益...", task)
+
+    def open_post_async(self, post_id: int, page: int = 1, summary_fallback: PostSummary | None = None) -> None:
+        def task() -> None:
+            try:
+                detail = self.client.fetch_post(post_id, page=page)
+                with self._lock:
+                    self.current_post = detail
+                    self.view = "post"
+                    self.post_scroll = 0
+                    self.selected_floor_idx = -1
+                    self.post_render_width = 0  # trigger re-wrap
+                    if detail.current_user is not None:
+                        self.login_status = LoginStatus(
+                            logged_in=True,
+                            state="logged_in",
+                            user=detail.current_user,
+                            message=f"已登录: {detail.current_user.username}",
+                        )
+                    elif self.cfg.effective_cookie() and self.login_status.state == "checking":
+                        self.login_status = LoginStatus(
+                            logged_in=False,
+                            state="expired",
+                            message="Cookie 已失效或未登录",
+                        )
+                    self.status_msg = (
+                        f"已打开 #{post_id}（第 {detail.page}/{detail.total_pages} 页，共 {len(detail.floors)} 条楼层）"
+                    )
+                    self.status_level = "ok"
+                    self._dirty = True
+            except (CloudflareChallengeError, AuthRequiredError) as exc:
+                if summary_fallback is not None:
+                    detail = PostDetail(
+                        post_id=summary_fallback.post_id,
+                        page=1,
+                        title=summary_fallback.title,
+                        author=summary_fallback.author or "未知用户",
+                        category=summary_fallback.category,
+                        link=summary_fallback.link,
+                        pub_date=summary_fallback.pub_date,
+                        total_pages=1,
+                        floors=[
+                            PostFloor(
+                                floor="#0 (RSS 摘要)",
+                                author=summary_fallback.author or "未知用户",
+                                time_str=summary_fallback.pub_date,
+                                content=summary_fallback.description or "（RSS 中无正文预览）",
+                                is_op=True,
+                            )
+                        ],
+                        source="rss",
+                    )
+                    with self._lock:
+                        self.current_post = detail
+                        self.view = "post"
+                        self.post_scroll = 0
+                        self.selected_floor_idx = -1
+                        self.post_render_width = 0
+                        self.status_msg = f"主站触发验证，仅显示 RSS 摘要（输入 /login 更新 Cookie 查看完整评论）"
+                        self.status_level = "warn"
+                        self._dirty = True
+                else:
+                    self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"打开帖子失败: {exc}", "err")
+
+        self._run_async(f"正在加载帖子 #{post_id} 第 {page} 页...", task)
+
+    def load_auto_checkin_async(self, *, open_view: bool = False) -> None:
+        if open_view:
+            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+                self.prev_view = self.view
+            self.view = "autocheckin"
+
+        def task() -> None:
+            st = get_auto_checkin_status(self.cfg)
+            logs = get_auto_checkin_logs(lines=12)
+            with self._lock:
+                self.auto_checkin_status = st
+                self.auto_checkin_logs = logs
+                if open_view:
+                    if not st.supported:
+                        self.status_msg = f"后台自动签到不可用: {st.message}"
+                        self.status_level = "warn"
+                    elif st.is_on:
+                        nxt = f" · 下次 {st.next_run}" if st.next_run else ""
+                        self.status_msg = f"后台自动签到已开启（{st.schedule_summary()}{nxt}）"
+                        self.status_level = "ok"
+                    else:
+                        self.status_msg = "后台自动签到未开启（按 Space 或点击按钮即可一键开启）"
+                        self.status_level = "info"
+                self._dirty = True
+
+        self._run_async("正在检查后台自动签到状态...", task)
+
+    def toggle_auto_checkin_async(self) -> None:
+        def task() -> None:
+            try:
+                now_on, st = toggle_auto_checkin(self.cfg)
+                if now_on:
+                    append_cli_log(
+                        "auto-checkin",
+                        "enabled",
+                        f"TUI 开启后台定时签到：{st.schedule_summary()}，模式：{st.mode_label(self.cfg)}",
+                    )
+                else:
+                    append_cli_log("auto-checkin", "disabled", "TUI 关闭后台定时自动签到")
+                logs = get_auto_checkin_logs(lines=12)
+                with self._lock:
+                    self.auto_checkin_status = st
+                    self.auto_checkin_logs = logs
+                    if now_on:
+                        nxt = f" · 下次 {st.next_run}" if st.next_run else ""
+                        self.status_msg = f"已开启后台自动签到（{st.schedule_summary()}{nxt}）"
+                        self.status_level = "ok"
+                    else:
+                        self.status_msg = "已关闭并移除后台定时自动签到任务"
+                        self.status_level = "info"
+                    self._dirty = True
+            except (AutoCheckinError, ValueError) as exc:
+                self._set_status(f"切换自动签到失败: {exc}", "err")
+
+        self._run_async("正在切换后台自动签到状态...", task)
+
+    def set_auto_checkin_async(
+        self,
+        *,
+        enabled: bool | None = None,
+        time_str: str | None = None,
+        delay: int | None = None,
+        mode: str | None = None,
+    ) -> None:
+        def task() -> None:
+            try:
+                cur = get_auto_checkin_status(self.cfg)
+                if enabled is False:
+                    st = disable_auto_checkin(cfg=self.cfg)
+                    append_cli_log("auto-checkin", "disabled", "TUI 关闭后台定时自动签到")
+                    msg = "已关闭并移除后台定时自动签到任务"
+                    lvl = "info"
+                elif enabled is True or cur.is_on:
+                    st = enable_auto_checkin(
+                        time_str=time_str,
+                        random_delay_minutes=delay,
+                        mode=mode,
+                        cfg=self.cfg,
+                    )
+                    append_cli_log(
+                        "auto-checkin",
+                        "enabled",
+                        f"TUI 更新并启用后台定时签到：{st.schedule_summary()}，模式：{st.mode_label(self.cfg)}",
+                    )
+                    nxt = f" · 下次 {st.next_run}" if st.next_run else ""
+                    msg = f"后台自动签到已开启（{st.schedule_summary()}{nxt}）"
+                    lvl = "ok"
+                else:
+                    # Only update saved preferences without enabling yet
+                    if time_str is not None:
+                        self.cfg.auto_checkin_time = normalize_time_str(time_str)
+                    if delay is not None:
+                        self.cfg.auto_checkin_delay = normalize_delay_minutes(delay)
+                    if mode is not None:
+                        self.cfg.auto_checkin_mode = mode
+                    save_config(self.cfg)
+                    st = get_auto_checkin_status(self.cfg)
+                    msg = f"已更新自动签到计划（{st.schedule_summary()}，当前未开启，按 Space 可开启）"
+                    lvl = "info"
+                logs = get_auto_checkin_logs(lines=12)
+                with self._lock:
+                    self.auto_checkin_status = st
+                    self.auto_checkin_logs = logs
+                    self.status_msg = msg
+                    self.status_level = lvl
+                    self._dirty = True
+            except (AutoCheckinError, ValueError) as exc:
+                self._set_status(f"设置自动签到失败: {exc}", "err")
+
+        self._run_async("正在更新后台自动签到配置...", task)
+
+    def do_checkin_async(self, *, random_mode: bool | None = None) -> None:
+        mode = self.cfg.random_checkin if random_mode is None else random_mode
+
+        def task() -> None:
+            try:
+                res = self.client.checkin(random_mode=mode)
+                append_checkin_history(
+                    {
+                        "status": res.status,
+                        "gain": res.gain,
+                        "current": res.current,
+                        "random_mode": res.random_mode,
+                        "source": "manual",
+                        "message": res.message,
+                    }
+                )
+                gain_note = f" +{res.gain}鸡腿" if res.gain is not None else ""
+                append_cli_log("checkin", res.status, f"{res.message}{gain_note}".strip())
+                with self._lock:
+                    if res.status == "success":
+                        extra = ""
+                        if res.gain is not None:
+                            extra += f" +{res.gain} 鸡腿"
+                        if res.current is not None:
+                            extra += f"（当前 {res.current} 鸡腿）"
+                            if self.login_status.user:
+                                self.login_status.user.coin = res.current
+                        self.status_msg = f"签到成功！{extra} {res.message}".strip()
+                        self.status_level = "ok"
+                        need_dash_refresh = self.view == "status"
+                    elif res.status == "already":
+                        self.status_msg = f"今日已签到：{res.message}"
+                        self.status_level = "info"
+                        need_dash_refresh = False
+                    elif res.status == "unauthorized":
+                        self.login_status = LoginStatus(
+                            logged_in=False, state="expired", message="Cookie 已过期"
+                        )
+                        self.status_msg = f"签到失败：{res.message}（输入 /login 更新 Cookie）"
+                        self.status_level = "err"
+                        need_dash_refresh = False
+                    else:
+                        self.status_msg = f"签到失败（HTTP {res.http_status}）：{res.message}"
+                        self.status_level = "err"
+                        need_dash_refresh = False
+                    self._dirty = True
+                if need_dash_refresh:
+                    self.load_dashboard_async(open_view=False)
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                append_cli_log("checkin", "warn", str(exc))
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                append_cli_log("checkin", "error", str(exc))
+                self._set_status(f"签到出错: {exc}", "err")
+
+        label = "正在执行每日签到（随机鸡腿）..." if mode else "正在执行每日签到（固定 5 鸡腿）..."
+        self._run_async(label, task)
+
+    def do_comment_async(self, post_id: int, content: str) -> None:
+        def task() -> None:
+            try:
+                res = self.client.post_comment(post_id, content)
+                if res.status == "success":
+                    self._set_status(f"评论发布成功！{res.redirect_hash} 正在刷新帖子...", "ok")
+                    # Jump to redirected page if provided, else refresh current/last page
+                    target_page = self.current_post.total_pages if self.current_post else 1
+                    if res.redirect:
+                        _, r_page = extract_post_id(res.redirect)
+                        if r_page:
+                            target_page = r_page
+                    try:
+                        detail = self.client.fetch_post(post_id, page=target_page)
+                        with self._lock:
+                            self.current_post = detail
+                            self.post_render_width = 0
+                            # Scroll to bottom so user immediately sees the new comment
+                            self.post_scroll = 999999
+                            self.selected_floor_idx = -1
+                            self.status_msg = f"评论发布成功！已刷新至第 {detail.page}/{detail.total_pages} 页"
+                            self.status_level = "ok"
+                            self._dirty = True
+                    except NodeSeekError:
+                        pass
+                elif res.status == "unauthorized":
+                    with self._lock:
+                        self.login_status = LoginStatus(
+                            logged_in=False, state="expired", message="Cookie 已失效"
+                        )
+                        self.status_msg = f"评论失败：{res.message}（请用 /login 更新 Cookie）"
+                        self.status_level = "err"
+                        self._dirty = True
+                else:
+                    self._set_status(f"评论失败：{res.message}", "err")
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"评论失败: {exc}", "err")
+
+        self._run_async(f"正在发表评论到 #{post_id}...", task)
+
+    def _save_login_input(self, raw: str) -> None:
+        text = raw.strip()
+        if not text:
+            self._set_status("未输入内容，已取消登录配置。", "warn")
+            return
+        cookie = ""
+        ua = ""
+        if "curl " in text.lower() or "-h " in text.lower() or " -b " in text.lower():
+            cookie, ua = extract_headers_from_curl(text)
+        if not cookie:
+            # Treat raw text as Cookie string (strip optional "Cookie:" prefix)
+            cleaned = re.sub(r"^cookie\s*:\s*", "", text, flags=re.I).strip().strip("'\"")
+            if "=" in cleaned:
+                cookie = cleaned
+        if not cookie:
+            self._set_status("无法识别 Cookie，请粘贴完整的 Copy as cURL 或 Cookie 字符串。", "err")
+            return
+
+        self.cfg.cookie = cookie
+        if ua:
+            self.cfg.user_agent = ua
+        save_config(self.cfg)
+        self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+        self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
+        self.login_status = LoginStatus(logged_in=False, state="checking", message="正在验证登录状态...")
+        self._set_status(f"Cookie 已保存（{mask_cookie(cookie)}），正在验证登录态...", "info")
+        self.check_login_async(announce=True)
+
+    # ── Input & Command Handling ─────────────────────────────────
+
+    def _execute_input(self) -> None:
+        raw = self.input_text.strip()
+
+        # Login paste view: submitting saves cookie/cURL
+        if self.view == "login":
+            if raw.lower() in ("/back", "/cancel", "/q"):
+                self.input_text = ""
+                self.cursor_pos = 0
+                self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
+                self._set_status("已取消登录配置。", "info")
+                return
+            self.input_text = ""
+            self.cursor_pos = 0
+            self._save_login_input(raw)
+            return
+
+        # Empty Enter
+        if not raw:
+            if self.view == "list" and self.posts:
+                post = self.posts[self.selected_idx]
+                self.open_post_async(post.post_id, page=1, summary_fallback=post)
+            elif self.view in ("help", "history", "autocheckin"):
+                self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
+            return
+
+        # Slash command handling
+        if raw.startswith("/"):
+            # If popup is active and user typed partial command like "/ch", pick selected command
+            matches = match_slash_commands(raw)
+            if " " not in raw and matches:
+                chosen = matches[min(self.cmd_popup_idx, len(matches) - 1)]
+                if chosen.needs_arg:
+                    self.input_text = chosen.name + " "
+                    self.cursor_pos = len(self.input_text)
+                    self.cmd_popup_idx = 0
+                    return
+                raw = chosen.name
+
+            self.input_history.append(raw)
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.cmd_popup_idx = 0
+            self._handle_slash_command(raw)
+            return
+
+        # Non-slash plain text input:
+        self.input_history.append(raw)
+        if self.view == "post" and self.current_post is not None:
+            # Directly post comment in post detail view!
+            if not self.cfg.effective_cookie():
+                self._set_status("请先使用 /login 配置登录 Cookie 后再发表评论（草稿已保留）", "warn")
+                return
+            if self.current_post.locked:
+                self._set_status("该帖子已锁定，无法发表评论。", "warn")
+                return
+            comment_body = raw
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.do_comment_async(self.current_post.post_id, comment_body)
+            return
+
+        if self.view == "list":
+            # Plain text in list view performs instant keyword search!
+            self.search_keyword = raw
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.selected_idx = 0
+            self.list_scroll = 0
+            self._apply_filters()
+            self._set_status(f"搜索「{raw}」找到 {len(self.posts)} 篇帖子（输入 /search 清除）", "info")
+            return
+
+        # In help/history views, go back
+        self.input_text = ""
+        self.cursor_pos = 0
+        self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
+
+    def _handle_slash_command(self, raw: str) -> None:
+        parts = raw.split(" ", 1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/quit", "/q", "/exit"):
+            self._running = False
+            return
+
+        if cmd in ("/help", "/h"):
+            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+                self.prev_view = self.view
+            self.view = "help"
+            return
+
+        if cmd in ("/back", "/b"):
+            self.view = "list"
+            self._set_status("已返回帖子列表", "info")
+            return
+
+        if cmd in ("/checkin", "/qd", "/signin"):
+            fixed = arg.lower() in ("fixed", "--fixed", "5", "固定")
+            self.do_checkin_async(random_mode=False if fixed else True)
+            return
+
+        if cmd in ("/autocheckin", "/auto", "/ac"):
+            low = arg.lower().strip()
+            if not low or low in ("status", "view", "show", "查看"):
+                self.load_auto_checkin_async(open_view=True)
+                return
+            if low in ("on", "enable", "start", "开", "开启"):
+                self.set_auto_checkin_async(enabled=True)
+                return
+            if low in ("off", "disable", "stop", "关", "关闭"):
+                self.set_auto_checkin_async(enabled=False)
+                return
+            if low in ("toggle", "switch", "切换"):
+                self.toggle_auto_checkin_async()
+                return
+            if low in ("fixed", "--fixed", "5", "固定"):
+                self.set_auto_checkin_async(mode="fixed")
+                return
+            if low in ("random", "--random", "随机"):
+                self.set_auto_checkin_async(mode="random")
+                return
+            parts_arg = arg.split()
+            if parts_arg[0].lower() in ("delay", "rand", "随机延迟") and len(parts_arg) >= 2:
+                try:
+                    d_val = normalize_delay_minutes(parts_arg[1])
+                except ValueError as exc:
+                    self._set_status(str(exc), "warn")
+                    return
+                self.set_auto_checkin_async(delay=d_val)
+                return
+            time_candidate = parts_arg[1] if (parts_arg[0].lower() == "time" and len(parts_arg) >= 2) else parts_arg[0]
+            try:
+                t_norm = normalize_time_str(time_candidate)
+            except ValueError:
+                self._set_status(
+                    "用法: /autocheckin [on|off|toggle|fixed|random|00:00|delay 30]",
+                    "warn",
+                )
+                return
+            self.set_auto_checkin_async(time_str=t_norm)
+            return
+
+        if cmd in ("/history",):
+            if self.view not in ("help", "history", "login", "status", "autocheckin"):
+                self.prev_view = self.view
+            self.view = "history"
+            return
+
+        if cmd in ("/status", "/me", "/whoami", "/credit"):
+            if not self.cfg.effective_cookie():
+                self._set_status("当前未登录（输入 /login 导入 Cookie）", "warn")
+            else:
+                self.load_dashboard_async(open_view=True)
+            return
+
+        if cmd in ("/login", "/auth"):
+            if arg:
+                self._save_login_input(arg)
+            else:
+                if self.view not in ("help", "history", "login", "status", "autocheckin"):
+                    self.prev_view = self.view
+                self.view = "login"
+                self._set_status("请直接粘贴 Cookie 或浏览器「Copy as cURL」后按回车保存（Esc 取消）", "info")
+            return
+
+        if cmd == "/logout":
+            clear_config()
+            self.cfg = load_config()
+            self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+            self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="未登录")
+            self.dashboard = None
+            if self.view == "status":
+                self.view = "list"
+            self._set_status("已清除本地 Cookie 并退出登录状态。", "ok")
+            return
+
+        if cmd in ("/theme", "/t"):
+            choice = arg.lower()
+            if not choice:
+                # Cycle light -> dark -> auto
+                order = ["light", "dark", "auto"]
+                cur = self.theme_mode if self.theme_mode in order else "auto"
+                choice = order[(order.index(cur) + 1) % len(order)]
+            if choice in ("浅色", "白底", "white"):
+                choice = "light"
+            elif choice in ("深色", "黑底", "black"):
+                choice = "dark"
+            elif choice in ("自动",):
+                choice = "auto"
+            if choice not in ("auto", "light", "dark"):
+                self._set_status("用法: /theme light（白底） | /theme dark（黑底） | /theme auto（自动）", "warn")
+                return
+            self.theme_mode = choice
+            self.theme = resolve_theme(self.theme_mode, self._detected_bg)
+            self.cfg.theme = choice
+            save_config(self.cfg)
+            self.post_render_width = 0  # re-render post body with new theme colors
+            self._set_status(f"已切换主题：{choice}（当前配色: {self.theme.name}）", "ok")
+            return
+
+        if cmd in ("/mouse", "/m"):
+            self.mouse_enabled = not self.mouse_enabled
+            if sys.stdout.isatty():
+                seq = "\x1b[?1000h\x1b[?1006h" if self.mouse_enabled else "\x1b[?1006l\x1b[?1000l"
+                sys.stdout.write(seq)
+                sys.stdout.flush()
+            if self.mouse_enabled:
+                self._set_status("已开启鼠标点击与滚轮（按住 Shift/Option 可拖选复制文字）", "ok")
+            else:
+                self._set_status("已关闭鼠标捕获（现在可直接拖选复制文字；再输 /mouse 可重新开启）", "info")
+            return
+
+        if cmd in ("/refresh", "/rf"):
+            if self.view == "post" and self.current_post is not None:
+                self.open_post_async(self.current_post.post_id, page=self.current_post.page)
+            elif self.view == "status":
+                self.load_dashboard_async(open_view=False)
+            elif self.view == "autocheckin":
+                self.load_auto_checkin_async(open_view=False)
+            else:
+                self.load_list_async(page=self.list_page)
+            return
+
+        if cmd in ("/sort", "/so"):
+            if not arg:
+                target_sort = "replyTime" if self.sort_by == "postTime" else "postTime"
+            else:
+                target_sort = normalize_sort_by(arg)
+                if not target_sort:
+                    self._set_status("用法: /sort post（最新发布/新帖子） | /sort reply（最新更新/新评论）", "warn")
+                    return
+            self.sort_by = target_sort
+            self.cfg.sort_by = target_sort
+            save_config(self.cfg)
+            self.view = "list"
+            self.load_list_async(page=1, reset_cursor=True)
+            return
+
+        if cmd in ("/cat", "/c"):
+            if not arg or arg.lower() in ("all", "全部", "reset"):
+                self.tab_index = 0
+                self.view = "list"
+                self.load_list_async(page=1, reset_cursor=True)
+                return
+            norm = normalize_category(arg)
+            found_idx = None
+            for idx, (slug, _) in enumerate(CATEGORY_TABS):
+                if slug == norm:
+                    found_idx = idx
+                    break
+            if found_idx is None:
+                self._set_status(f"未知分类「{arg}」，可选: daily/tech/trade/review/info/carpool/dev/expose", "warn")
+                return
+            self.tab_index = found_idx
+            self.view = "list"
+            self.load_list_async(page=1, reset_cursor=True)
+            return
+
+        if cmd in ("/search", "/s"):
+            self.search_keyword = arg
+            self.view = "list"
+            self.selected_idx = 0
+            self.list_scroll = 0
+            self._apply_filters()
+            if arg:
+                self._set_status(f"在当前页搜索「{arg}」找到 {len(self.posts)} 篇帖子", "info")
+            else:
+                self._set_status("已清除搜索条件", "info")
+            return
+
+        if cmd in ("/open", "/o"):
+            if not arg:
+                self._set_status("用法: /open <帖子ID或列表编号> [页码]", "warn")
+                return
+            toks = arg.split()
+            target = toks[0]
+            page_override = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else None
+            # Check list index first if small number
+            if target.isdigit() and 1 <= int(target) <= len(self.posts):
+                p = self.posts[int(target) - 1]
+                self.open_post_async(p.post_id, page=page_override or 1, summary_fallback=p)
+                return
+            pid, url_page = extract_post_id(target)
+            if pid is None:
+                self._set_status(f"无法识别帖子 ID: {target}", "err")
+                return
+            fallback = next((p for p in self.all_posts if p.post_id == pid), None)
+            self.open_post_async(pid, page=page_override or url_page or 1, summary_fallback=fallback)
+            return
+
+        if cmd in ("/page", "/p"):
+            if not arg.isdigit() or int(arg) < 1:
+                self._set_status("用法: /page <正整数页码>（如 /p 2）", "warn")
+                return
+            if self.view == "post" and self.current_post is not None:
+                pnum = min(int(arg), max(1, self.current_post.total_pages))
+                self.open_post_async(self.current_post.post_id, page=pnum)
+            else:
+                pnum = min(int(arg), max(1, self.list_total_pages))
+                self.view = "list"
+                self.load_list_async(page=pnum, reset_cursor=True)
+            return
+
+        if cmd in ("/next", "/n"):
+            if self.view == "post" and self.current_post is not None:
+                if self.current_post.page < self.current_post.total_pages:
+                    self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
+                else:
+                    self._set_status(f"已经是最后一页评论（共 {self.current_post.total_pages} 页）", "info")
+            else:
+                if self.list_page < self.list_total_pages:
+                    self.view = "list"
+                    self.load_list_async(page=self.list_page + 1, reset_cursor=True)
+                else:
+                    self._set_status(f"已经是最后一页（共 {self.list_total_pages} 页）", "info")
+            return
+
+        if cmd in ("/prev", "/pr"):
+            if self.view == "post" and self.current_post is not None:
+                if self.current_post.page > 1:
+                    self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
+                else:
+                    self._set_status("已经是第 1 页评论", "info")
+            else:
+                if self.list_page > 1:
+                    self.view = "list"
+                    self.load_list_async(page=self.list_page - 1, reset_cursor=True)
+                else:
+                    self._set_status("已经是第 1 页", "info")
+            return
+
+        if cmd in ("/reply", "/r", "/comment"):
+            if self.view != "post" or self.current_post is None:
+                self._set_status("请先进入帖子详情页后再发表评论。", "warn")
+                return
+            if not arg:
+                self._set_status("用法: /reply <评论内容>  或  /reply #2 <回复内容>", "warn")
+                return
+            if self.current_post.locked:
+                self._set_status("该帖子已锁定，无法发表评论。", "warn")
+                return
+            # Expand "/reply #2 hello" into "@author #2 hello" automatically!
+            content = arg
+            m = re.match(r"^#(\d+)\s+(.+)$", arg, re.S)
+            if m:
+                floor_num = f"#{m.group(1)}"
+                body_rest = m.group(2).strip()
+                target_floor = next((f for f in self.current_post.floors if f.floor == floor_num), None)
+                if target_floor and target_floor.author and target_floor.author != "未知用户":
+                    content = f"@{target_floor.author} {floor_num} {body_rest}"
+            self.do_comment_async(self.current_post.post_id, content)
+            return
+
+        self._set_status(f"未知命令: {cmd}（输入 /help 查看全部命令）", "warn")
+
+    def _select_post_floor(self, floor_idx: int, *, scroll_to_floor: bool = False) -> None:
+        if self.current_post is None or not (0 <= floor_idx < len(self.current_post.floors)):
+            return
+        self.selected_floor_idx = floor_idx
+        self.post_render_width = 0  # refresh highlight indicator
+        floor = self.current_post.floors[floor_idx]
+        prefix = f"@{floor.author} {floor.floor} " if floor.author and floor.author != "未知用户" else f"{floor.floor} "
+        body_clean = re.sub(r"^(?:@\S+\s+)?#\d+\s+", "", self.input_text)
+        self.input_text = prefix + body_clean
+        self.cursor_pos = len(self.input_text)
+        if scroll_to_floor and floor_idx < len(self.post_floor_line_starts):
+            line_start = self.post_floor_line_starts[floor_idx][0]
+            self.post_scroll = max(0, line_start - 1)
+        self._set_status(f"已选中 {floor.floor} ({floor.author})，输入内容后回车即可回复（Esc 取消）", "info")
+
+    def _handle_mouse_click(self, col: int, row: int) -> None:
+        for r, c1, c2, action, data in reversed(self._hit_regions):
+            if r == row and c1 <= col <= c2:
+                if action == "header_back":
+                    if self.view != "list":
+                        self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
+                        self.selected_floor_idx = -1
+                    else:
+                        self.load_list_async(page=self.list_page)
+                elif action == "header_login":
+                    if self.cfg.effective_cookie():
+                        self.load_dashboard_async(open_view=True)
+                    else:
+                        self._handle_slash_command("/login")
+                elif action == "tab":
+                    idx = int(data)
+                    if 0 <= idx < len(CATEGORY_TABS):
+                        self.tab_index = idx
+                        self.view = "list"
+                        self.load_list_async(page=1, reset_cursor=True)
+                elif action == "toggle_sort":
+                    self.sort_by = "replyTime" if self.sort_by == "postTime" else "postTime"
+                    self.cfg.sort_by = self.sort_by
+                    save_config(self.cfg)
+                    self.load_list_async(page=1, reset_cursor=True)
+                elif action == "page_prev":
+                    self._handle_slash_command("/prev")
+                elif action == "page_next":
+                    self._handle_slash_command("/next")
+                elif action == "list_item":
+                    idx = int(data)
+                    if 0 <= idx < len(self.posts):
+                        now = time.monotonic()
+                        prev_idx, prev_t = self._last_click_post
+                        was_selected = idx == self.selected_idx
+                        is_double = (idx == prev_idx) and (now - prev_t <= 0.6)
+                        self.selected_idx = idx
+                        self._last_click_post = (idx, now)
+                        if was_selected or is_double:
+                            post = self.posts[idx]
+                            self.open_post_async(post.post_id, page=1, summary_fallback=post)
+                        else:
+                            post = self.posts[idx]
+                            self._set_status(f"已选中 #{idx + 1}《{truncate_display(post.title, 28)}》再次点击或按 Enter 打开", "info")
+                elif action == "post_floor":
+                    self._select_post_floor(int(data), scroll_to_floor=False)
+                elif action == "autocheckin_toggle":
+                    self.toggle_auto_checkin_async()
+                elif action == "autocheckin_mode":
+                    cur_rand = (
+                        self.auto_checkin_status.effective_random_mode(self.cfg)
+                        if self.auto_checkin_status is not None
+                        else self.cfg.random_checkin
+                    )
+                    self.set_auto_checkin_async(mode="fixed" if cur_rand else "random")
+                elif action == "open_autocheckin":
+                    self.load_auto_checkin_async(open_view=True)
+                elif action == "popup_cmd":
+                    cmd_obj: SlashCommand = data
+                    if cmd_obj.needs_arg:
+                        self.input_text = cmd_obj.name + " "
+                        self.cursor_pos = len(self.input_text)
+                        self.cmd_popup_idx = 0
+                    else:
+                        self.input_text = ""
+                        self.cursor_pos = 0
+                        self.cmd_popup_idx = 0
+                        self._handle_slash_command(cmd_obj.name)
+                self._dirty = True
+                return
+
+    # ── Event Loop Key Dispatch ──────────────────────────────────
+
+    def _handle_event(self, kind: str, payload: Any) -> None:
+        if kind == "mouse_click":
+            col, row = payload
+            self._handle_mouse_click(col, row)
+            return
+
+        if kind == "mouse_right_click":
+            if self.view in ("post", "help", "history", "login", "status", "autocheckin"):
+                self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
+                self.selected_floor_idx = -1
+                self._dirty = True
+            return
+
+        if kind == "paste":
+            pasted = str(payload)
+            if self.view == "login":
+                # Keep full cURL/Cookie single-lined cleanly in input box and let user hit Enter or save immediately!
+                cleaned = re.sub(r"\\\r?\n", " ", pasted).replace("\r", " ").replace("\n", " ").strip()
+                self.input_text = (
+                    self.input_text[: self.cursor_pos] + cleaned + self.input_text[self.cursor_pos :]
+                )
+                self.cursor_pos += len(cleaned)
+                self._set_status("已粘贴内容，按 Enter 确认保存（Esc 取消）", "info")
+            else:
+                flat = pasted.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+                self.input_text = (
+                    self.input_text[: self.cursor_pos] + flat + self.input_text[self.cursor_pos :]
+                )
+                self.cursor_pos += len(flat)
+            self._dirty = True
+            return
+
+        if kind == "char":
+            ch = str(payload)
+            if ch == " " and not self.input_text and self.view == "autocheckin":
+                self.toggle_auto_checkin_async()
+                self._dirty = True
+                return
+            self.input_text = (
+                self.input_text[: self.cursor_pos] + ch + self.input_text[self.cursor_pos :]
+            )
+            self.cursor_pos += len(ch)
+            self.cmd_popup_idx = 0
+            self._dirty = True
+            return
+
+        # Special keys
+        key = str(payload)
+
+        if key == "CTRL_C":
+            if self.input_text:
+                self.input_text = ""
+                self.cursor_pos = 0
+                self._set_status("已清空输入（再按一次 Ctrl+C 退出）", "info")
+                self._last_ctrl_c = time.monotonic()
+            else:
+                now = time.monotonic()
+                if now - self._last_ctrl_c < 2.0 or self.view == "list":
+                    self._running = False
+                else:
+                    self._last_ctrl_c = now
+                    self._set_status("再按一次 Ctrl+C 或输入 /quit 退出", "info")
+            self._dirty = True
+            return
+
+        if key == "CTRL_D":
+            if not self.input_text:
+                self._running = False
+            self._dirty = True
+            return
+
+        if key == "CTRL_U":
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.cmd_popup_idx = 0
+            self._dirty = True
+            return
+
+        if key == "CTRL_R":
+            self._handle_slash_command("/refresh")
+            return
+
+        if key == "ESC":
+            if self.input_text:
+                self.input_text = ""
+                self.cursor_pos = 0
+                self.cmd_popup_idx = 0
+            elif self.view in ("post", "help", "history", "login", "status", "autocheckin"):
+                self.view = "list" if self.view == "post" else (self.prev_view if self.prev_view in ("list", "post") else "list")
+                self.selected_floor_idx = -1
+            elif self.search_keyword:
+                self.search_keyword = ""
+                self._apply_filters()
+                self._set_status("已清除搜索过滤", "info")
+            self._dirty = True
+            return
+
+        if key == "BACKSPACE":
+            if self.cursor_pos > 0:
+                self.input_text = (
+                    self.input_text[: self.cursor_pos - 1] + self.input_text[self.cursor_pos :]
+                )
+                self.cursor_pos -= 1
+                self.cmd_popup_idx = 0
+                self._dirty = True
+            return
+
+        if key == "DELETE":
+            if self.cursor_pos < len(self.input_text):
+                self.input_text = (
+                    self.input_text[: self.cursor_pos] + self.input_text[self.cursor_pos + 1 :]
+                )
+                self._dirty = True
+            return
+
+        if key == "HOME":
+            self.cursor_pos = 0
+            self._dirty = True
+            return
+
+        if key == "END":
+            self.cursor_pos = len(self.input_text)
+            self._dirty = True
+            return
+
+        if key == "ENTER":
+            self._execute_input()
+            self._dirty = True
+            return
+
+        # Slash command popup navigation
+        popup_cmds = match_slash_commands(self.input_text) if self.view != "login" else []
+        if popup_cmds and " " not in self.input_text:
+            if key == "UP":
+                self.cmd_popup_idx = (self.cmd_popup_idx - 1) % len(popup_cmds)
+                self._dirty = True
+                return
+            if key == "DOWN":
+                self.cmd_popup_idx = (self.cmd_popup_idx + 1) % len(popup_cmds)
+                self._dirty = True
+                return
+            if key == "TAB":
+                chosen = popup_cmds[min(self.cmd_popup_idx, len(popup_cmds) - 1)]
+                self.input_text = chosen.name + (" " if chosen.needs_arg else "")
+                self.cursor_pos = len(self.input_text)
+                self.cmd_popup_idx = 0
+                self._dirty = True
+                return
+
+        # TAB in Auto Check-in View (when input empty): toggle random <-> fixed mode!
+        if key in ("TAB", "SHIFT_TAB") and self.view == "autocheckin" and not self.input_text:
+            cur_rand = (
+                self.auto_checkin_status.effective_random_mode(self.cfg)
+                if self.auto_checkin_status is not None
+                else self.cfg.random_checkin
+            )
+            self.set_auto_checkin_async(mode="fixed" if cur_rand else "random")
+            self._dirty = True
+            return
+
+        # TAB in List View (when input empty): toggle sort mode (最新发布 <-> 最新更新)!
+        if key in ("TAB", "SHIFT_TAB") and self.view == "list" and not self.input_text:
+            self.sort_by = "replyTime" if self.sort_by == "postTime" else "postTime"
+            self.cfg.sort_by = self.sort_by
+            save_config(self.cfg)
+            self.load_list_async(page=1, reset_cursor=True)
+            self._dirty = True
+            return
+
+        # TAB in Post View: cycle through floors to quickly reply with "@author #floor "
+        if key in ("TAB", "SHIFT_TAB") and self.view == "post" and self.current_post and self.current_post.floors:
+            n_floors = len(self.current_post.floors)
+            next_idx = (self.selected_floor_idx + 1) % n_floors if key == "TAB" else (self.selected_floor_idx - 1) % n_floors
+            self._select_post_floor(next_idx, scroll_to_floor=True)
+            self._dirty = True
+            return
+
+        # Left / Right arrow keys:
+        # If input box has text -> edit cursor; if empty -> navigate tabs (list) or pages (post)!
+        if key == "LEFT":
+            if self.input_text:
+                if self.cursor_pos > 0:
+                    self.cursor_pos -= 1
+            elif self.view == "list":
+                self.tab_index = (self.tab_index - 1) % len(CATEGORY_TABS)
+                self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "post" and self.current_post is not None:
+                if self.current_post.page > 1:
+                    self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
+                else:
+                    self._set_status("已经是第 1 页了（按 Esc 返回列表）", "info")
+            self._dirty = True
+            return
+
+        if key == "RIGHT":
+            if self.input_text:
+                if self.cursor_pos < len(self.input_text):
+                    self.cursor_pos += 1
+            elif self.view == "list":
+                self.tab_index = (self.tab_index + 1) % len(CATEGORY_TABS)
+                self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "post" and self.current_post is not None:
+                if self.current_post.page < self.current_post.total_pages:
+                    self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
+                else:
+                    self._set_status(f"已经是最后一页（共 {self.current_post.total_pages} 页）", "info")
+            self._dirty = True
+            return
+
+        # Up / Down / PageUp / PageDown / Mouse Wheel navigation
+        if key in ("UP", "WHEEL_UP"):
+            step = 3 if key == "WHEEL_UP" else 1
+            if self.view == "list" and self.posts:
+                self.selected_idx = max(0, self.selected_idx - step)
+            elif self.view == "post":
+                self.post_scroll = max(0, self.post_scroll - step)
+            elif self.view == "status":
+                self.status_scroll = max(0, self.status_scroll - step)
+            self._dirty = True
+            return
+
+        if key in ("DOWN", "WHEEL_DOWN"):
+            step = 3 if key == "WHEEL_DOWN" else 1
+            if self.view == "list" and self.posts:
+                self.selected_idx = min(len(self.posts) - 1, self.selected_idx + step)
+            elif self.view == "post":
+                self.post_scroll += step
+            elif self.view == "status":
+                self.status_scroll += step
+            self._dirty = True
+            return
+
+        if key == "PGUP":
+            jump = max(5, self._viewport_height() - 3)
+            if self.view == "list" and self.posts:
+                if self.selected_idx == 0 and self.list_page > 1:
+                    self.load_list_async(page=self.list_page - 1, reset_cursor=True)
+                else:
+                    self.selected_idx = max(0, self.selected_idx - jump)
+            elif self.view == "post":
+                self.post_scroll = max(0, self.post_scroll - jump)
+            elif self.view == "status":
+                self.status_scroll = max(0, self.status_scroll - jump)
+            self._dirty = True
+            return
+
+        if key == "PGDN":
+            jump = max(5, self._viewport_height() - 3)
+            if self.view == "list" and self.posts:
+                if self.selected_idx >= len(self.posts) - 1 and self.list_page < self.list_total_pages:
+                    self.load_list_async(page=self.list_page + 1, reset_cursor=True)
+                else:
+                    self.selected_idx = min(len(self.posts) - 1, self.selected_idx + jump)
+            elif self.view == "post":
+                self.post_scroll += jump
+            elif self.view == "status":
+                self.status_scroll += jump
+            self._dirty = True
+            return
+
+    # ── Frame Rendering ──────────────────────────────────────────
+
+    def _popup_commands(self) -> list[SlashCommand]:
+        if self.view == "login":
+            return []
+        return match_slash_commands(self.input_text)
+
+    def _viewport_height(self) -> int:
+        # Header (3) + Status (1) + InputBox (3) + Footer (1) = 8 fixed rows
+        popup_cmds = self._popup_commands()
+        popup_h = (min(len(popup_cmds), 7) + 2) if popup_cmds else 0
+        return max(4, self.rows - 8 - popup_h)
+
+    def _build_post_lines(self, width: int) -> None:
+        if self.current_post is None:
+            self.post_rendered_lines = []
+            self.post_floor_line_starts = []
+            self.post_line_floor_map = []
+            self.post_render_width = width
+            return
+
+        t = self.theme
+        detail = self.current_post
+        lines: list[str] = []
+        floor_starts: list[tuple[int, PostFloor]] = []
+        line_map: list[int] = []
+        body_w = max(24, width - 6)
+        thin = f"  {t.divider}{'─' * max(10, width - 4)}{RESET}"
+
+        def add_line(text: str, fidx: int) -> None:
+            lines.append(text)
+            line_map.append(fidx)
+
+        if not detail.floors:
+            add_line(f"  {t.yellow}（未能解析到正文内容）{RESET}", -1)
+        else:
+            for idx, floor in enumerate(detail.floors):
+                if idx > 0:
+                    add_line(thin, -1)
+                floor_starts.append((len(lines), floor))
+                is_sel = idx == self.selected_floor_idx
+                pointer = f"{t.accent}{BOLD}▸{RESET}" if is_sel else " "
+                op_badge = f" {t.yellow}{BOLD}[楼主]{RESET}" if floor.is_op else ""
+                reply_hint = f" {t.accent}[正在回复此楼]{RESET}" if is_sel else ""
+                time_part = f"  {t.muted}{floor.time_str}{RESET}" if floor.time_str else ""
+                add_line(
+                    f"{pointer} {t.magenta}{BOLD}{floor.floor}{RESET} "
+                    f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{time_part}{reply_hint}",
+                    idx,
+                )
+                add_line("", idx)
+                if floor.content:
+                    in_code = False
+                    for raw_l in floor.content.splitlines():
+                        if raw_l.strip().startswith("```"):
+                            in_code = not in_code
+                            add_line(f"    {t.muted}{truncate_display(raw_l, body_w)}{RESET}", idx)
+                            continue
+                        color = t.accent if in_code else t.text
+                        for wrapped in _wrap_text_cjk(raw_l, body_w):
+                            add_line(f"    {color}{wrapped}{RESET}" if color else f"    {wrapped}", idx)
+                else:
+                    add_line(f"    {t.muted}（无文字内容）{RESET}", idx)
+                add_line("", idx)
+
+        self.post_rendered_lines = lines
+        self.post_floor_line_starts = floor_starts
+        self.post_line_floor_map = line_map
+        self.post_render_width = width
+
+    def _login_badge(self) -> tuple[str, int]:
+        t = self.theme
+        st = self.login_status
+        if st.logged_in and st.user:
+            u = st.user
+            parts = [f"● {u.username}"]
+            if u.rank:
+                parts.append(f"Lv.{u.rank}")
+            if u.coin is not None:
+                parts.append(f"鸡腿 {u.coin}")
+            if u.unread_count:
+                parts.append(f"未读 {u.unread_count}")
+            plain = " · ".join(parts)
+            return f"{t.green}{BOLD}{plain}{RESET}", display_width(plain)
+        if st.state == "checking":
+            plain = "◌ 检测登录态..."
+            return f"{t.accent}{plain}{RESET}", display_width(plain)
+        if st.state in ("expired", "cloudflare"):
+            plain = "▲ Cookie需更新 (/login)"
+            return f"{t.yellow}{plain}{RESET}", display_width(plain)
+        plain = "○ 未登录 (/login)"
+        return f"{t.muted}{plain}{RESET}", display_width(plain)
+
+    def _render_header(self, w: int) -> list[str]:
+        t = self.theme
+        badge_ansi, badge_w = self._login_badge()
+        if self.view == "post" and self.current_post is not None:
+            left_plain = f" ‹ 返回 │ 帖子 #{self.current_post.post_id} (第 {self.current_post.page}/{self.current_post.total_pages} 页) "
+        elif self.view == "login":
+            left_plain = " ‹ 返回 │ 登录配置 "
+        elif self.view == "help":
+            left_plain = " ‹ 返回 │ 命令与快捷键帮助 "
+        elif self.view == "history":
+            left_plain = " ‹ 返回 │ 本地签到记录 "
+        elif self.view == "status":
+            left_plain = " ‹ 返回 │ 账号状态与今日收益 "
+        elif self.view == "autocheckin":
+            left_plain = " ‹ 返回 │ 后台自动签到 "
+        else:
+            left_plain = " ✦ NodeSeek CLI "
+
+        left_w = display_width(left_plain)
+        inner_w = max(10, w - 2)
+        dash_len = max(1, inner_w - left_w - badge_w - 2)
+        top = (
+            f"{t.accent}╭{BOLD}{left_plain}{RESET}{t.accent}{'─' * dash_len} "
+            f"{badge_ansi}{t.accent} ╮{RESET}"
+        )
+        # Register Row 1 hitboxes
+        self._hit_regions.append((1, 2, 1 + left_w, "header_back", None))
+        badge_col_start = 1 + left_w + dash_len + 1
+        self._hit_regions.append((1, badge_col_start, badge_col_start + badge_w + 1, "header_login", None))
+
+        # Second header row
+        if self.view == "post" and self.current_post is not None:
+            d = self.current_post
+            cat_badge = f"[{category_short(d.category)}]" if d.category else ""
+            meta = f"楼主: {d.author} · {len(d.floors)} 楼"
+            if d.views is not None:
+                meta += f" · {d.views} 浏览"
+            if d.locked:
+                meta += " · 已锁定"
+            pager_txt = f" ‹ {d.page}/{d.total_pages} ›" if d.total_pages > 1 else ""
+            right_plain_w = display_width(meta) + display_width(pager_txt)
+            title_avail = max(12, inner_w - right_plain_w - 4)
+            title_txt = truncate_display(f"{cat_badge} {d.title}".strip(), title_avail)
+            pad = max(1, inner_w - 2 - display_width(title_txt) - right_plain_w)
+            pager_ansi = f" {t.accent}{BOLD}‹{RESET} {t.muted}{d.page}/{d.total_pages}{RESET} {t.accent}{BOLD}›{RESET}" if d.total_pages > 1 else ""
+            mid = (
+                f"{t.accent}│{RESET} {BOLD}{t.text}{title_txt}{RESET}"
+                f"{' ' * pad}{t.muted}{meta}{RESET}{pager_ansi} {t.accent}│{RESET}"
+            )
+            if d.total_pages > 1:
+                pager_col = 3 + display_width(title_txt) + pad + display_width(meta) + 1
+                self._hit_regions.append((2, pager_col, pager_col + 1, "page_prev", None))
+                next_col = pager_col + display_width(pager_txt) - 2
+                self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+        elif self.view == "status" and self.dashboard is not None:
+            u = self.dashboard.user
+            parts = [f"{u.username} (UID:{u.member_id})", f"Lv.{u.rank}"]
+            if u.coin is not None:
+                parts.append(f"鸡腿 {u.coin}")
+            if u.stardust is not None:
+                parts.append(f"星尘 {u.stardust}")
+            if u.created_at_str:
+                parts.append(f"注册 {u.created_at_str}")
+            summary_txt = truncate_display(" · ".join(parts), max(12, inner_w - 2))
+            pad = max(1, inner_w - 2 - display_width(summary_txt))
+            mid = f"{t.accent}│{RESET} {BOLD}{t.text}{summary_txt}{RESET}{' ' * pad} {t.accent}│{RESET}"
+        else:
+            # Category tab strip + clickable sort pill + clickable page arrows
+            sort_txt = sort_label(self.sort_by, short=True)
+            if self.list_source == "web":
+                page_mid = f"{self.list_page}/{self.list_total_pages}页"
+                right_plain = f"[{sort_txt}] ‹ {page_mid} ›"
+            else:
+                page_mid = ""
+                right_plain = f"RSS · {len(self.posts)} 篇"
+            if self.search_keyword:
+                right_plain = f"搜:{truncate_display(self.search_keyword, 8)} · {right_plain}"
+            right_w = display_width(right_plain)
+            tab_avail = max(16, inner_w - right_w - 3)
+            tab_chunks: list[str] = []
+            used_w = 0
+            cur_col = 3  # '│' at col 1, space at col 2
+            for idx, (_, label) in enumerate(CATEGORY_TABS):
+                cell_plain = f" {label} "
+                cw = display_width(cell_plain)
+                if used_w + cw + 1 > tab_avail:
+                    break
+                if idx == self.tab_index:
+                    tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
+                else:
+                    tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + cw - 1, "tab", idx))
+                cur_col += cw + 1
+                used_w += cw + 1
+            tabs_str = " ".join(tab_chunks)
+            tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
+            pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
+
+            right_start_col = 3 + tabs_plain_w + pad
+            if self.list_source == "web":
+                prefix_s = f"搜:{truncate_display(self.search_keyword, 8)} · " if self.search_keyword else ""
+                sort_col = right_start_col + display_width(prefix_s)
+                sort_w = display_width(f"[{sort_txt}]")
+                self._hit_regions.append((2, sort_col, sort_col + sort_w - 1, "toggle_sort", None))
+                prev_col = sort_col + sort_w + 1
+                self._hit_regions.append((2, prev_col, prev_col + 1, "page_prev", None))
+                next_col = prev_col + 2 + display_width(page_mid) + 1
+                self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+                right_ansi = (
+                    f"{t.muted}{prefix_s}{RESET}"
+                    f"{t.yellow}{BOLD}[{sort_txt}]{RESET} "
+                    f"{t.accent}{BOLD}‹{RESET} {t.muted}{page_mid}{RESET} {t.accent}{BOLD}›{RESET}"
+                )
+            else:
+                right_ansi = f"{t.muted}{right_plain}{RESET}"
+
+            mid = f"{t.accent}│{RESET} {tabs_str}{' ' * pad}{right_ansi} {t.accent}│{RESET}"
+
+        bot = f"{t.accent}╰{'─' * inner_w}╯{RESET}"
+        return [top, mid, bot]
+
+    def _render_list_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        lines: list[str] = []
+        has_stats = any(p.comments_count is not None or p.views is not None for p in self.posts)
+        idx_w = 4
+        cat_w = 6
+        stats_w = 10 if has_stats else 0
+        author_w = 13
+        time_w = 8
+        fixed_cols = (2 + idx_w + 2 + cat_w + 2 + 2 + (stats_w + 2 if has_stats else 0) + author_w + 2 + time_w + 1)
+        title_w = max(16, w - fixed_cols)
+
+        if has_stats:
+            hdr = (
+                f"  {pad_display('#', idx_w, 'right')}  {pad_display('分类', cat_w)}  "
+                f"{pad_display('标题', title_w)}  {pad_display('回/阅', stats_w, 'right')}  "
+                f"{pad_display('作者', author_w)}  {pad_display('活跃', time_w, 'right')}"
+            )
+        else:
+            hdr = (
+                f"  {pad_display('#', idx_w, 'right')}  {pad_display('分类', cat_w)}  "
+                f"{pad_display('标题', title_w)}  {pad_display('作者', author_w)}  "
+                f"{pad_display('时间', time_w, 'right')}"
+            )
+        lines.append(f"{t.muted}{BOLD}{hdr}{RESET}")
+        lines.append(f"{t.divider}{'─' * w}{RESET}")
+
+        # Reserve 2 rows at bottom of list viewport for selected post snippet preview
+        rows_for_items = max(1, h - 4)
+        if not self.posts:
+            msg = "正在拉取主站帖子..." if self.busy_count > 0 else "（当前筛选条件下没有帖子，可按 ←/→ 切换板块或输入 /refresh 刷新）"
+            lines.append(f"  {t.muted}{truncate_display(msg, w - 4)}{RESET}")
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        # Keep selected_idx in visible scroll window
+        if self.selected_idx < self.list_scroll:
+            self.list_scroll = self.selected_idx
+        elif self.selected_idx >= self.list_scroll + rows_for_items:
+            self.list_scroll = self.selected_idx - rows_for_items + 1
+
+        visible = self.posts[self.list_scroll : self.list_scroll + rows_for_items]
+        for offset, post in enumerate(visible):
+            real_idx = self.list_scroll + offset
+            screen_row = 6 + offset  # header(3) + list_hdr(1) + divider(1) + 1-indexed
+            self._hit_regions.append((screen_row, 1, w, "list_item", real_idx))
+            is_sel = real_idx == self.selected_idx
+            cat_label = category_short(post.category)
+            cat_color = t.cat_color(post.category)
+            rel_t = format_relative_time(post.pub_timestamp) or post.pub_date[:10]
+            title_display = f"[顶] {post.title}" if post.pinned else post.title
+            stats_txt = ""
+            if has_stats:
+                c_s = format_count(post.comments_count) or "0"
+                v_s = format_count(post.views) or "-"
+                stats_txt = pad_display(f"{c_s}/{v_s}", stats_w, "right")
+
+            if is_sel and t.sel_uses_reverse:
+                if has_stats:
+                    row_plain = (
+                        f"▸ {pad_display(str(real_idx + 1), idx_w, 'right')}  "
+                        f"{pad_display(f'[{cat_label}]', cat_w)}  "
+                        f"{pad_display(title_display, title_w)}  "
+                        f"{stats_txt}  "
+                        f"{pad_display(post.author, author_w)}  "
+                        f"{pad_display(rel_t, time_w, 'right')}"
+                    )
+                else:
+                    row_plain = (
+                        f"▸ {pad_display(str(real_idx + 1), idx_w, 'right')}  "
+                        f"{pad_display(f'[{cat_label}]', cat_w)}  "
+                        f"{pad_display(title_display, title_w)}  "
+                        f"{pad_display(post.author, author_w)}  "
+                        f"{pad_display(rel_t, time_w, 'right')}"
+                    )
+                lines.append(f"{t.sel_bg}{BOLD}{row_plain}{RESET}")
+            else:
+                bg = t.sel_bg if is_sel else ""
+                ptr = f"{t.accent}{BOLD}▸{RESET}{bg}" if is_sel else " "
+                stats_part = f"{t.muted}{stats_txt}{RESET}{bg}  " if has_stats else ""
+                row = (
+                    f"{bg}{ptr} "
+                    f"{t.muted}{pad_display(str(real_idx + 1), idx_w, 'right')}{RESET}{bg}  "
+                    f"{cat_color}{pad_display(f'[{cat_label}]', cat_w)}{RESET}{bg}  "
+                    f"{BOLD if is_sel else ''}{t.text}{pad_display(title_display, title_w)}{RESET}{bg}  "
+                    f"{stats_part}"
+                    f"{t.green}{pad_display(post.author, author_w)}{RESET}{bg}  "
+                    f"{t.muted}{pad_display(rel_t, time_w, 'right')}{RESET}"
+                )
+                lines.append(row)
+
+        while len(lines) < h - 2:
+            lines.append("")
+
+        # Selected post snippet / metadata preview bar
+        sel_post = self.posts[self.selected_idx]
+        lines.append(f"{t.divider}{'─' * w}{RESET}")
+        if sel_post.description:
+            info_txt = sel_post.description.replace("\n", " ").strip()
+        else:
+            parts = []
+            if sel_post.comments_count is not None:
+                parts.append(f"回复 {sel_post.comments_count}")
+            if sel_post.views is not None:
+                parts.append(f"浏览 {sel_post.views}")
+            if sel_post.last_commenter:
+                parts.append(f"最后回复: {sel_post.last_commenter}")
+            if sel_post.pub_date:
+                parts.append(sel_post.pub_date)
+            parts.append(sel_post.link)
+            info_txt = " · ".join(parts)
+        preview = f"  {t.accent}#{sel_post.post_id}{RESET} {t.muted}{truncate_display(info_txt, max(10, w - 14))}{RESET}"
+        lines.append(preview)
+        return lines[:h]
+
+    def _render_post_view(self, w: int, h: int) -> list[str]:
+        if self.post_render_width != w:
+            self._build_post_lines(w)
+
+        total = len(self.post_rendered_lines)
+        max_scroll = max(0, total - h)
+        self.post_scroll = max(0, min(self.post_scroll, max_scroll))
+        chunk = self.post_rendered_lines[self.post_scroll : self.post_scroll + h]
+        for offset in range(len(chunk)):
+            line_idx = self.post_scroll + offset
+            if line_idx < len(self.post_line_floor_map):
+                fidx = self.post_line_floor_map[line_idx]
+                if fidx >= 0:
+                    self._hit_regions.append((4 + offset, 1, w, "post_floor", fidx))
+        while len(chunk) < h:
+            chunk.append("")
+        return chunk[:h]
+
+    def _render_help_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        lines = [
+            f"  {t.accent}{BOLD}快捷键说明{RESET}",
+            f"  {BOLD}↑ / ↓ / 滚轮{RESET}     首页选择帖子 / 帖子页滚动评论 / 命令菜单选择",
+            f"  {BOLD}← / →{RESET}            首页切换板块标签 / 帖子页翻上·下一页评论 / 编辑光标",
+            f"  {BOLD}Enter{RESET}            首页打开帖子(空输入)或搜索 / 帖子页直接发送评论 / 执行命令",
+            f"  {BOLD}Tab{RESET}              命令补全 / 首页切换排序(最新发布↔最新更新) / 帖子页选楼层 @回复",
+            f"  {BOLD}Esc{RESET}              清空输入框 / 返回帖子列表",
+            f"  {BOLD}Ctrl+R / Ctrl+U{RESET}  快速刷新 / 清空当前输入",
+            "",
+            f"  {t.accent}{BOLD}斜杠命令列表（输入框键入 / 即可实时弹出补全菜单）{RESET}",
+        ]
+        for cmd in SLASH_COMMANDS:
+            usage = pad_display(cmd.usage, 26)
+            desc = truncate_display(cmd.desc, max(12, w - 30))
+            lines.append(f"  {t.yellow}{usage}{RESET} {desc}")
+        lines.append("")
+        lines.append(f"  {t.muted}当前主题: {self.theme_mode} ({t.name}) · 按 Esc 或 Enter 返回上一页面{RESET}")
+        while len(lines) < h:
+            lines.append("")
+        return lines[:h]
+
+    def _render_history_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        history = load_checkin_history()
+        lines = [f"  {t.accent}{BOLD}本地签到历史记录（最近 20 条）{RESET}", f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"]
+        if not history:
+            lines.append(f"  {t.muted}暂无签到记录，输入 /checkin 即可执行今日签到。{RESET}")
+        else:
+            for row in history[: max(1, h - 4)]:
+                ts = row.get("timestamp", "")
+                st = row.get("status", "")
+                src = "[自动] " if row.get("source") == "auto" else ""
+                gain = row.get("gain")
+                msg = row.get("message", "")
+                color = t.green if st == "success" else (t.accent if st == "already" else t.red)
+                gain_s = f" +{gain}鸡腿" if gain is not None else ""
+                lines.append(
+                    f"  {t.muted}{ts}{RESET}  {color}{src}[{st}]{gain_s}{RESET}  "
+                    f"{truncate_display(msg, max(10, w - len(ts) - len(st) - len(gain_s) - display_width(src) - 10))}"
+                )
+        lines.append("")
+        lines.append(f"  {t.muted}按 Esc 或 Enter 返回上一页面{RESET}")
+        while len(lines) < h:
+            lines.append("")
+        return lines[:h]
+
+    def _render_autocheckin_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
+        lines: list[str] = []
+        st = self.auto_checkin_status
+        if st is None:
+            lines.append(f"  {t.muted}正在加载后台自动签到状态...{RESET}")
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        lines.append(f"  {t.accent}{BOLD}后台定时自动签到（systemd timer · 平时 0 占用）{RESET}")
+        lines.append(thin)
+
+        if not st.supported:
+            lines.append(f"    当前状态   : {t.red}{BOLD}不可用{RESET} {t.muted}({st.message}){RESET}")
+        else:
+            state_badge = (
+                f"{t.green}{BOLD}● 已开启（后台定时运行中）{RESET}"
+                if st.is_on
+                else f"{t.yellow}{BOLD}○ 未开启{RESET}"
+            )
+            lines.append(f"    当前状态   : {state_badge}")
+            lines.append(f"    定时计划   : {BOLD}{st.schedule_summary()}{RESET}")
+            lines.append(f"    签到模式   : {t.accent}{st.mode_label(self.cfg)}{RESET}")
+            if st.is_on and st.next_run:
+                rel = f"（{st.next_run_relative}）" if st.next_run_relative else ""
+                lines.append(f"    下次执行   : {t.green}{st.next_run} 北京时间{RESET} {t.muted}{rel}{RESET}")
+            else:
+                lines.append(f"    下次执行   : {t.muted}（未开启）{RESET}")
+            if st.last_run or st.last_result:
+                last_txt = "  ".join(p for p in (st.last_run, st.last_result) if p)
+                lines.append(f"    上次执行   : {truncate_display(last_txt, max(12, w - 18))}")
+            cookie_ok = bool(self.cfg.effective_cookie())
+            ck_badge = (
+                f"{t.green}已配置{RESET}"
+                if cookie_ok
+                else f"{t.yellow}未配置（请先 /login 导入 Cookie）{RESET}"
+            )
+            lines.append(f"    登录凭证   : {ck_badge}")
+            log_sz = format_byte_size(st.total_log_bytes)
+            log_max = format_byte_size(st.max_log_bytes)
+            lines.append(
+                f"    本地日志   : {t.muted}{truncate_display(st.log_path, max(14, w - 38))} "
+                f"({log_sz} / {log_max}){RESET}"
+            )
+            lines.append("")
+
+            # Clickable quick-action buttons
+            btn_row = 4 + len(lines)  # Header occupies 3 rows
+            toggle_label = " Space / 点击：关闭自动签到 " if st.is_on else " Space / 点击：开启自动签到 "
+            mode_label = " Tab / 点击：切换随机↔固定 "
+            toggle_style = f"{t.yellow}{BOLD}" if st.is_on else f"{t.green}{BOLD}"
+            toggle_btn = f"{toggle_style}[{toggle_label}]{RESET}"
+            mode_btn = f"{t.accent}{BOLD}[{mode_label}]{RESET}"
+            lines.append(f"    {toggle_btn}    {mode_btn}")
+
+            t_w = display_width(f"[{toggle_label}]")
+            m_w = display_width(f"[{mode_label}]")
+            t_start = 5
+            t_end = t_start + t_w - 1
+            m_start = t_end + 5
+            m_end = m_start + m_w - 1
+            if btn_row < 4 + h:
+                self._hit_regions.append((btn_row, t_start, t_end, "autocheckin_toggle", None))
+                self._hit_regions.append((btn_row, m_start, m_end, "autocheckin_mode", None))
+
+        lines.append("")
+        lines.append(f"  {t.accent}{BOLD}最近本地日志{RESET}")
+        lines.append(thin)
+        remain = max(1, h - len(lines) - 2)
+        if not self.auto_checkin_logs:
+            lines.append(f"    {t.muted}（暂无本地日志；自动签到后会在此记录成功、已签或 Cookie 失效原因）{RESET}")
+        else:
+            for ln in self.auto_checkin_logs[-remain:]:
+                color = t.text
+                if "[success]" in ln or "[enabled]" in ln:
+                    color = t.green
+                elif "[already]" in ln or "[disabled]" in ln:
+                    color = t.accent
+                elif "[unauthorized]" in ln or "[cloudflare]" in ln or "[error]" in ln:
+                    color = t.yellow
+                txt = truncate_display(ln, max(14, w - 6))
+                lines.append(f"    {color}{txt}{RESET}" if color else f"    {txt}")
+
+        while len(lines) < h - 1:
+            lines.append("")
+        lines.append(
+            f"  {t.muted}快捷命令: /autocheckin on|off  ·  /autocheckin 00:00  ·  /autocheckin delay 30  ·  Esc 返回{RESET}"
+        )
+        return lines[:h]
+
+    def _render_status_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        if self.dashboard is None:
+            msg = "正在拉取账号状态与今日鸡腿收益..." if self.busy_count > 0 else "未获取到账号数据，请确认已登录（/login）或按 Ctrl+R 刷新。"
+            lines = [f"  {t.muted}{msg}{RESET}"]
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        d = self.dashboard
+        u = d.user
+        thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
+        lines: list[str] = []
+
+        # Cumulative profile stats
+        lines.append(f"  {t.accent}{BOLD}账号概览{RESET}")
+        lines.append(thin)
+        cum_parts: list[str] = []
+        if u.n_post is not None:
+            cum_parts.append(f"累计发帖: {BOLD}{u.n_post}{RESET} 篇")
+        if u.n_comment is not None:
+            cum_parts.append(f"累计评论: {BOLD}{u.n_comment}{RESET} 条")
+        if u.follows is not None and u.fans is not None:
+            cum_parts.append(f"关注/粉丝: {u.follows}/{u.fans}")
+        if u.collection_count is not None:
+            cum_parts.append(f"收藏: {u.collection_count}")
+        if u.unread_count:
+            cum_parts.append(f"未读通知: {t.yellow}{BOLD}{u.unread_count}{RESET}")
+        lines.append("    " + ("    ".join(cum_parts) if cum_parts else f"{t.muted}（无更多概览信息）{RESET}"))
+        lines.append("")
+
+        # Today's summary (UTC+8)
+        lines.append(f"  {t.accent}{BOLD}今日统计（{d.date_bjt} · 北京时间）{RESET}")
+        lines.append(thin)
+        net_sign = "+" if d.today_net >= 0 else ""
+        spend_part = f" / 支出 -{d.today_spend}" if d.today_spend else ""
+        checkin_badge = (
+            f"{t.green}{BOLD}✓ 已签到 (+{d.today_checkin_gain} 鸡腿){RESET}"
+            if d.today_checked_in
+            else f"{t.yellow}○ 今日未签到（输入 /checkin 签到）{RESET}"
+        )
+        lines.append(
+            f"    今日获取鸡腿 : {t.yellow}{BOLD}+{d.today_gain} 鸡腿{RESET}"
+            f" {t.muted}（净变动 {net_sign}{d.today_net}{spend_part}）{RESET}"
+        )
+        lines.append(f"    今日签到     : {checkin_badge}")
+        if self.auto_checkin_status is not None:
+            ast = self.auto_checkin_status
+            if not ast.supported:
+                auto_badge = f"{t.muted}不可用 ({ast.message}){RESET}"
+            elif ast.is_on:
+                nxt_p = f" · 下次 {ast.next_run}" if ast.next_run else ""
+                auto_badge = f"{t.green}{BOLD}● 已开启{RESET} {t.muted}({ast.schedule_summary()}{nxt_p}){RESET}"
+            else:
+                auto_badge = f"{t.yellow}○ 未开启{RESET} {t.muted}（点击或输入 /autocheckin 开启）{RESET}"
+            auto_row = 4 + len(lines)  # Header is 3 rows; status_scroll applied below
+            lines.append(f"    后台自动签到 : {auto_badge}")
+            # Register clickable jump when visible (adjusted if scroll == 0)
+            if self.status_scroll == 0 and auto_row < 4 + h:
+                self._hit_regions.append((auto_row, 5, w - 2, "open_autocheckin", None))
+        lines.append(
+            f"    今日发帖     : {t.accent}{BOLD}{d.today_posts} 篇{RESET} {t.muted}(+{d.today_post_gain} 鸡腿){RESET}"
+            f"      今日评论 : {t.blue}{BOLD}{d.today_comments} 条{RESET} {t.muted}(+{d.today_comment_gain} 鸡腿){RESET}"
+        )
+        if d.today_other_gain:
+            lines.append(f"    今日其他收益 : {t.magenta}{BOLD}+{d.today_other_gain} 鸡腿{RESET}")
+        lines.append("")
+
+        # Credit log entries (same as /credit page)
+        entries = d.today_entries if d.today_entries else d.recent_entries
+        sec_title = (
+            f"今日鸡腿流水明细（共 {len(d.today_entries)} 条 · 同 /credit 页面）"
+            if d.today_entries
+            else "近期鸡腿流水明细（今日暂无变动 · 同 /credit 页面）"
+        )
+        lines.append(f"  {t.accent}{BOLD}{sec_title}{RESET}")
+        lines.append(thin)
+        if not entries:
+            lines.append(f"    {t.muted}（暂无鸡腿变动记录）{RESET}")
+        else:
+            for e in entries:
+                t_disp = e.time_local[11:] if (d.today_entries and len(e.time_local) >= 19) else e.time_local
+                tw = 8 if d.today_entries else 19
+                delta_s = f"+{e.delta}" if e.delta >= 0 else str(e.delta)
+                d_col = t.green if e.delta > 0 else (t.red if e.delta < 0 else t.muted)
+                reason_avail = max(10, w - tw - 26)
+                lines.append(
+                    f"    {t.muted}{pad_display(t_disp, tw)}{RESET}  "
+                    f"{d_col}{BOLD}{pad_display(delta_s, 5, 'right')}{RESET}  "
+                    f"{t.muted}{pad_display(f'余额 {e.balance}', 11)}{RESET}  "
+                    f"{truncate_display(e.reason, reason_avail)}"
+                )
+
+        lines.append("")
+        lines.append(
+            f"  {t.muted}注: 今日发帖/评论数按 /credit 鸡腿流水统计 · ↑↓ 滚动 · Ctrl+R 刷新 · Esc 返回{RESET}"
+        )
+
+        max_sc = max(0, len(lines) - h)
+        self.status_scroll = max(0, min(self.status_scroll, max_sc))
+        chunk = lines[self.status_scroll : self.status_scroll + h]
+        while len(chunk) < h:
+            chunk.append("")
+        return chunk[:h]
+
+    def _render_login_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        lines = [
+            f"  {t.accent}{BOLD}导入 NodeSeek 登录凭证（用于每日签到、发表评论与同步账号状态）{RESET}",
+            f"  {t.divider}{'─' * max(10, w - 4)}{RESET}",
+            f"  {BOLD}方式一（推荐，自动提取 Cookie + User-Agent）：{RESET}",
+            f"    1. 在浏览器打开 {t.blue}https://www.nodeseek.com{RESET} 并登录",
+            f"    2. 按 {t.yellow}F12 -> Network{RESET}，刷新页面后右键任意 nodeseek.com 请求",
+            f"    3. 选择 {t.green}Copy -> Copy as cURL (bash){RESET}",
+            f"    4. 直接在下方输入框 {t.yellow}粘贴（支持多行粘贴）后按 Enter{RESET} 保存",
+            "",
+            f"  {BOLD}方式二（直接粘贴 Cookie）：{RESET}",
+            f"    直接粘贴类似 {t.muted}session=...; cf_clearance=...{RESET} 到下方输入框后按 Enter",
+            "",
+            f"  {t.muted}当前配置 Cookie: {mask_cookie(self.cfg.effective_cookie())}{RESET}",
+            f"  {t.muted}按 Esc 取消并返回{RESET}",
+        ]
+        while len(lines) < h:
+            lines.append("")
+        return lines[:h]
+
+    def _render_popup(self, w: int, cmds: list[SlashCommand], start_row: int = 0) -> list[str]:
+        if not cmds:
+            return []
+        t = self.theme
+        max_show = min(len(cmds), 7)
+        self.cmd_popup_idx = max(0, min(self.cmd_popup_idx, len(cmds) - 1))
+        start = 0
+        if self.cmd_popup_idx >= max_show:
+            start = self.cmd_popup_idx - max_show + 1
+        visible = cmds[start : start + max_show]
+
+        inner_w = max(20, w - 4)
+        title = " 命令补全 (↑↓/点击选择 · Tab 补全 · Enter 执行) "
+        dashes = max(1, inner_w - display_width(title) - 1)
+        out = [f" {t.blue}┌─{title}{'─' * dashes}┐{RESET}"]
+        for offset, cmd in enumerate(visible):
+            real_i = start + offset
+            is_sel = real_i == self.cmd_popup_idx
+            if start_row > 0:
+                self._hit_regions.append((start_row + 1 + offset, 2, w - 1, "popup_cmd", cmd))
+            ptr = "▸ " if is_sel else "  "
+            usage_col = pad_display(cmd.usage, 26)
+            desc_col = pad_display(cmd.desc, max(10, inner_w - 30))
+            if is_sel:
+                out.append(
+                    f" {t.blue}│{RESET}{t.popup_sel}{ptr}{BOLD}{usage_col}  {desc_col}{RESET}{t.blue}│{RESET}"
+                )
+            else:
+                bg = t.popup_bg
+                out.append(
+                    f" {t.blue}│{RESET}{bg}{ptr}{t.yellow}{usage_col}{RESET}{bg}  {t.text}{desc_col}{RESET}{t.blue}│{RESET}"
+                )
+        out.append(f" {t.blue}└{'─' * inner_w}┘{RESET}")
+        return out
+
+    def _render_status_line(self, w: int) -> str:
+        t = self.theme
+        if self.busy_count > 0:
+            spin = SPINNER_FRAMES[self._spinner_tick % len(SPINNER_FRAMES)]
+            txt = truncate_display(f" {spin} {self.busy_label}", w)
+            return f"{t.accent}{txt}{RESET}"
+
+        icon_map = {
+            "ok": (t.green, "✓"),
+            "warn": (t.yellow, "▲"),
+            "err": (t.red, "✗"),
+            "info": (t.muted, "•"),
+        }
+        color, icon = icon_map.get(self.status_level, (t.muted, "•"))
+        extra_right = ""
+        if self.view == "post" and self.current_post is not None and self.post_rendered_lines:
+            vh = self._viewport_height()
+            max_sc = max(1, len(self.post_rendered_lines) - vh)
+            pct = 100 if len(self.post_rendered_lines) <= vh else int(min(100, (self.post_scroll / max_sc) * 100))
+            extra_right = f"滚动 {pct}%  第 {self.current_post.page}/{self.current_post.total_pages} 页"
+
+        right_w = display_width(extra_right)
+        left_avail = max(12, w - right_w - 4)
+        left_txt = truncate_display(f" {icon} {self.status_msg}", left_avail)
+        pad = max(1, w - display_width(left_txt) - right_w - 1)
+        return f"{color}{left_txt}{RESET}{' ' * pad}{t.muted}{extra_right}{RESET}"
+
+    def _render_input_box(self, w: int) -> tuple[list[str], int]:
+        t = self.theme
+        inner_w = max(16, w - 2)
+        if self.view == "login":
+            title = " 粘贴 Cookie 或 Copy as cURL 后回车保存 "
+            right_tag = " [Esc 取消] "
+            placeholder = "直接粘贴 Cookie 或 cURL 命令..."
+        elif self.view == "autocheckin":
+            title = " 后台自动签到管理（按 Space 一键开关） "
+            right_tag = " [Space 开关 · Tab 切模式 · Esc 返回] "
+            placeholder = "按 Space 一键开关，或输入 /autocheckin on|off|00:00|delay 30..."
+        elif self.view == "post":
+            title = " 输入评论直接回车发送，或输入 / 命令 "
+            right_tag = " [Tab 选楼层 · ←→ 翻页] "
+            placeholder = "说点什么...（或输入 /checkin /page /back）"
+        else:
+            title = " 输入 / 命令，或直接输入关键词搜索 "
+            right_tag = " [↑↓ 选帖 · ←→ 切分类] "
+            placeholder = "输入 / 查看命令菜单，或按 Enter 打开当前选中帖子..."
+
+        dash_len = max(1, inner_w - display_width(title) - display_width(right_tag) - 1)
+        border_color = t.yellow if self.view == "login" else t.accent
+        top = (
+            f"{border_color}╭─{BOLD}{title}{RESET}{border_color}{'─' * dash_len}"
+            f"{t.muted}{right_tag}{border_color}╮{RESET}"
+        )
+
+        # Compute visible slice of input text with cursor
+        prompt_str = " › "
+        prompt_w = display_width(prompt_str)
+        text_box_w = max(8, inner_w - prompt_w - 1)
+
+        if not self.input_text:
+            shown = f"{t.muted}{pad_display(placeholder, text_box_w)}{RESET}"
+            cursor_col = 1 + prompt_w + 1  # border(1) + prompt_w + 1-indexed
+        else:
+            # Horizontal scroll so cursor stays visible inside text_box_w
+            prefix = self.input_text[: self.cursor_pos]
+            prefix_w = display_width(prefix)
+            start_idx = 0
+            if prefix_w > text_box_w - 1:
+                acc = 0
+                start_idx = self.cursor_pos
+                while start_idx > 0:
+                    cw = char_width(self.input_text[start_idx - 1])
+                    if acc + cw > text_box_w - 2:
+                        break
+                    acc += cw
+                    start_idx -= 1
+
+            vis_chars: list[str] = []
+            vis_w = 0
+            for ch in self.input_text[start_idx:]:
+                cw = char_width(ch)
+                if vis_w + cw > text_box_w:
+                    break
+                vis_chars.append(ch)
+                vis_w += cw
+            vis_text = "".join(vis_chars)
+            pad_right = max(0, text_box_w - vis_w)
+            vis_prefix_w = display_width(self.input_text[start_idx : self.cursor_pos])
+            text_color = t.yellow if self.input_text.startswith("/") else t.text
+            shown = f"{text_color}{vis_text}{RESET}{' ' * pad_right}" if text_color else f"{vis_text}{' ' * pad_right}"
+            cursor_col = 1 + prompt_w + vis_prefix_w + 1
+
+        mid = f"{border_color}│{RESET}{t.accent}{BOLD}{prompt_str}{RESET}{shown} {border_color}│{RESET}"
+        bot = f"{border_color}╰{'─' * inner_w}╯{RESET}"
+        return [top, mid, bot], cursor_col
+
+    def _render_footer(self, w: int) -> str:
+        t = self.theme
+        if self.view == "post":
+            hint = " 点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→/点击 ‹› 翻页  Enter 发送评论  右键/Esc 返回"
+        elif self.view == "status":
+            hint = " ↑↓/滚轮 滚动明细  /checkin 签到  /autocheckin 自动签到  Ctrl+R 刷新  右键/Esc 返回"
+        elif self.view == "autocheckin":
+            hint = " Space/点击 开关自动签到  Tab/点击 切换随机↔固定  Ctrl+R 刷新  右键/Esc 返回上一页"
+        elif self.view == "login":
+            hint = " 直接粘贴 Cookie 或 Copy as cURL  Enter 保存并验证  右键/Esc 取消"
+        else:
+            hint = " 单击选帖·双击打开  点击板块/排序/‹›翻页  / 命令菜单  /mouse 开关鼠标  Ctrl+C 退出"
+        return f"{t.muted}{truncate_display(hint, w)}{RESET}"
+
+    def _render_frame(self) -> None:
+        with self._lock:
+            self.cols, self.rows = self._get_size()
+            w, h = self.cols, self.rows
+            self._hit_regions = []
+
+            popup_cmds = self._popup_commands()
+            popup_h = (min(len(popup_cmds), 7) + 2) if popup_cmds else 0
+            vh = max(4, h - 8 - popup_h)
+
+            header_lines = self._render_header(w)
+            if self.view == "post":
+                body_lines = self._render_post_view(w, vh)
+            elif self.view == "help":
+                body_lines = self._render_help_view(w, vh)
+            elif self.view == "history":
+                body_lines = self._render_history_view(w, vh)
+            elif self.view == "status":
+                body_lines = self._render_status_view(w, vh)
+            elif self.view == "autocheckin":
+                body_lines = self._render_autocheckin_view(w, vh)
+            elif self.view == "login":
+                body_lines = self._render_login_view(w, vh)
+            else:
+                body_lines = self._render_list_view(w, vh)
+
+            popup_start_row = len(header_lines) + len(body_lines) + 1  # 1-indexed
+            popup_lines = self._render_popup(w, popup_cmds, start_row=popup_start_row)
+
+            status_line = self._render_status_line(w)
+            input_lines, cursor_col = self._render_input_box(w)
+            footer_line = self._render_footer(w)
+
+            all_lines = header_lines + body_lines + popup_lines + [status_line] + input_lines + [footer_line]
+            all_lines = all_lines[:h]
+            input_row = len(header_lines) + len(body_lines) + len(popup_lines) + 1 + 2  # 1-indexed middle of input box
+            input_row = min(h, max(1, input_row))
+
+            buf: list[str] = [
+                "\x1b[?2026h",  # Begin synchronized update
+                "\x1b[?25l",    # Hide cursor during draw
+                "\x1b[H",       # Move to top-left
+            ]
+            for i, line in enumerate(all_lines):
+                if i > 0:
+                    buf.append("\r\n")
+                buf.append(line)
+                buf.append("\x1b[K")  # Clear to end of line
+            buf.append("\x1b[J")  # Clear any leftover lines below
+            buf.append(f"\x1b[{input_row};{cursor_col}H")
+            buf.append("\x1b[?25h")     # Show cursor inside input box
+            buf.append("\x1b[?2026l")   # End synchronized update
+
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            self._dirty = False
+
+    # ── Lifecycle ────────────────────────────────────────────────
+
+    def run(self) -> int:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("错误: 交互界面需要在终端（TTY）中运行。请改用 `nodeseek list` / `nodeseek post` / `nodeseek checkin`。", file=sys.stderr)
+            return 1
+
+        fd = sys.stdin.fileno()
+        old_term = termios.tcgetattr(fd)
+        old_winch = signal.getsignal(signal.SIGWINCH)
+
+        def on_resize(_signum: int, _frame: Any) -> None:
+            with self._lock:
+                self._dirty = True
+
+        signal.signal(signal.SIGWINCH, on_resize)
+        reader = KeyReader(fd)
+
+        try:
+            tty.setraw(fd)
+            if self.theme_mode == "auto" and self._detected_bg is None:
+                probed = query_osc11_theme(fd, timeout=0.06)
+                if probed:
+                    self._detected_bg = probed
+                    self.theme = resolve_theme("auto", probed)
+            # Enter alternate screen, enable bracketed paste & SGR mouse wheel
+            sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
+            sys.stdout.flush()
+
+            self.load_list_async(page=1)
+            self._render_frame()
+
+            last_spin = time.monotonic()
+            while self._running:
+                events = reader.read_events(timeout=0.06)
+                for kind, payload in events:
+                    self._handle_event(kind, payload)
+
+                now = time.monotonic()
+                if self.busy_count > 0 and now - last_spin >= 0.1:
+                    self._spinner_tick += 1
+                    last_spin = now
+                    self._dirty = True
+
+                if self._dirty:
+                    self._render_frame()
+        finally:
+            signal.signal(signal.SIGWINCH, old_winch)
+            # Disable mouse, bracketed paste, show cursor, leave alternate screen
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+
+        return 0

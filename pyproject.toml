@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nodeseek-cli"
+version = "0.1.0"
+description = "A lightweight CLI tool for browsing NodeSeek forum posts and daily check-in"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+nodeseek = "nodeseek_cli.cli:main"
+nscli = "nodeseek_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nodeseek_cli*"]

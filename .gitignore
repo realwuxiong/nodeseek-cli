@@ -1,0 +1,24 @@
+# Python bytecode & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Local credentials, config, and logs (never commit personal data)
+config.json
+checkin_history.json
+last_list.json
+*.log
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo

@@ -1,0 +1,411 @@
+"""Terminal formatting utilities with CJK-aware width calculation."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import textwrap
+import unicodedata
+from typing import Iterable
+
+from nodeseek_cli.client import CheckinResult
+from nodeseek_cli.parsers import (
+    AccountDashboard,
+    PostDetail,
+    PostSummary,
+    category_short,
+    format_count,
+    format_relative_time,
+)
+
+
+def use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty()
+
+
+class Style:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN = "\033[36m"
+    GRAY = "\033[90m"
+
+
+CATEGORY_COLORS: dict[str, str] = {
+    "daily": Style.CYAN,
+    "tech": Style.BLUE,
+    "info": Style.MAGENTA,
+    "review": Style.GREEN,
+    "trade": Style.YELLOW,
+    "carpool": Style.YELLOW,
+    "dev": Style.BLUE,
+    "photo-share": Style.MAGENTA,
+    "expose": Style.RED,
+}
+
+
+def paint(text: str, *codes: str) -> str:
+    if not codes or not use_color():
+        return text
+    return "".join(codes) + text + Style.RESET
+
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    ea = unicodedata.east_asian_width(ch)
+    return 2 if ea in ("F", "W") else 1
+
+
+def display_width(text: str) -> int:
+    return sum(char_width(ch) for ch in text)
+
+
+def truncate_display(text: str, max_width: int) -> str:
+    if max_width <= 0:
+        return ""
+    if display_width(text) <= max_width:
+        return text
+    if max_width <= 1:
+        return "…"
+    out: list[str] = []
+    width = 0
+    for ch in text:
+        cw = char_width(ch)
+        if width + cw > max_width - 1:
+            break
+        out.append(ch)
+        width += cw
+    return "".join(out) + "…"
+
+
+def pad_display(text: str, width: int, align: str = "left") -> str:
+    trimmed = truncate_display(text, width)
+    pad = max(0, width - display_width(trimmed))
+    if align == "right":
+        return " " * pad + trimmed
+    return trimmed + " " * pad
+
+
+def term_width() -> int:
+    return max(60, min(140, shutil.get_terminal_size((100, 24)).columns))
+
+
+def render_post_list(
+    posts: list[PostSummary],
+    *,
+    show_snippet: bool = False,
+    start_index: int = 1,
+    header: str | None = None,
+) -> str:
+    width = term_width()
+    lines: list[str] = []
+
+    if header:
+        lines.append(paint(header, Style.BOLD, Style.CYAN))
+
+    if not posts:
+        lines.append(paint("（没有符合条件的帖子）", Style.DIM))
+        return "\n".join(lines)
+
+    has_stats = any(p.comments_count is not None or p.views is not None for p in posts)
+    idx_w = 4
+    cat_w = 6
+    stats_w = 11 if has_stats else 0
+    author_w = 13
+    time_w = 9
+    sep_total = (5 if has_stats else 4) * 2
+    title_w = max(22, width - idx_w - cat_w - stats_w - author_w - time_w - sep_total)
+
+    if has_stats:
+        header_row = (
+            f"{pad_display('#', idx_w, 'right')}  "
+            f"{pad_display('分类', cat_w)}  "
+            f"{pad_display('标题', title_w)}  "
+            f"{pad_display('回/阅', stats_w, 'right')}  "
+            f"{pad_display('作者', author_w)}  "
+            f"{pad_display('活跃', time_w, 'right')}"
+        )
+    else:
+        header_row = (
+            f"{pad_display('#', idx_w, 'right')}  "
+            f"{pad_display('分类', cat_w)}  "
+            f"{pad_display('标题', title_w)}  "
+            f"{pad_display('作者', author_w)}  "
+            f"{pad_display('时间', time_w, 'right')}"
+        )
+    lines.append(paint(header_row, Style.BOLD, Style.GRAY))
+    lines.append(paint("─" * min(width, idx_w + cat_w + title_w + stats_w + author_w + time_w + sep_total), Style.GRAY))
+
+    for offset, post in enumerate(posts):
+        num = start_index + offset
+        cat_label = category_short(post.category)
+        cat_color = CATEGORY_COLORS.get(post.category.lower(), Style.CYAN)
+        rel_time = format_relative_time(post.pub_timestamp) or post.pub_date[:10]
+        title_display = f"[顶] {post.title}" if post.pinned else post.title
+
+        idx_str = paint(pad_display(str(num), idx_w, "right"), Style.DIM)
+        cat_str = paint(pad_display(f"[{cat_label}]", cat_w), cat_color)
+        title_str = paint(pad_display(title_display, title_w), Style.BOLD)
+        author_str = paint(pad_display(post.author, author_w), Style.GREEN)
+        time_str = paint(pad_display(rel_time, time_w, "right"), Style.DIM)
+
+        if has_stats:
+            c_txt = format_count(post.comments_count) or "0"
+            v_txt = format_count(post.views) or "-"
+            stats_str = paint(pad_display(f"{c_txt}/{v_txt}", stats_w, "right"), Style.DIM)
+            lines.append(f"{idx_str}  {cat_str}  {title_str}  {stats_str}  {author_str}  {time_str}")
+        else:
+            lines.append(f"{idx_str}  {cat_str}  {title_str}  {author_str}  {time_str}")
+
+        if show_snippet:
+            if post.description:
+                snippet = truncate_display(post.description.replace("\n", " "), max(30, width - 10))
+                lines.append(" " * 6 + paint(f"↳ {snippet}", Style.DIM))
+            extra = f"  ID: {post.post_id}  {post.link}"
+            if post.last_commenter:
+                extra += f"  最后回复: {post.last_commenter}"
+            lines.append(" " * 6 + paint(extra, Style.GRAY))
+
+    lines.append("")
+    lines.append(
+        paint(
+            "提示: 运行 `nodeseek post <编号或帖子ID>` 查看帖子详情（例如 `nodeseek post 1`）",
+            Style.DIM,
+        )
+    )
+    return "\n".join(lines)
+
+
+def _wrap_body(text: str, width: int, indent: str = "  ") -> list[str]:
+    out: list[str] = []
+    avail = max(30, width - len(indent))
+    in_code = False
+    for raw_line in text.splitlines():
+        if raw_line.strip().startswith("```"):
+            in_code = not in_code
+            out.append(indent + paint(raw_line, Style.GRAY))
+            continue
+        if in_code:
+            out.append(indent + paint(raw_line, Style.CYAN))
+            continue
+        if not raw_line.strip():
+            out.append("")
+            continue
+        # Simple CJK-safe wrapping
+        cur = ""
+        cur_w = 0
+        for ch in raw_line:
+            cw = char_width(ch)
+            if cur_w + cw > avail and cur:
+                out.append(indent + cur)
+                cur = ch
+                cur_w = cw
+            else:
+                cur += ch
+                cur_w += cw
+        if cur:
+            out.append(indent + cur)
+    return out
+
+
+def render_post_detail(
+    detail: PostDetail,
+    *,
+    show_comments: bool = True,
+    fallback_note: str | None = None,
+) -> str:
+    width = term_width()
+    sep = paint("═" * width, Style.CYAN)
+    thin = paint("─" * width, Style.GRAY)
+    lines: list[str] = [sep]
+
+    cat_badge = f"[{category_short(detail.category)}]" if detail.category else ""
+    lines.append(paint(f"{cat_badge} {detail.title}".strip(), Style.BOLD, Style.CYAN))
+
+    meta_parts = [f"ID: {detail.post_id}", f"作者: {detail.author}"]
+    if detail.pub_date:
+        meta_parts.append(f"时间: {detail.pub_date}")
+    if detail.total_pages > 1:
+        meta_parts.append(f"页码: {detail.page}/{detail.total_pages}")
+    lines.append(paint("  ".join(meta_parts), Style.DIM))
+    lines.append(paint(f"链接: {detail.link}", Style.BLUE))
+    lines.append(sep)
+
+    if fallback_note:
+        lines.append(paint(f"提示: {fallback_note}", Style.YELLOW))
+        lines.append(thin)
+
+    if not detail.floors:
+        lines.append(paint("（未能解析到正文内容，可能是页面结构变化或需要登录权限）", Style.YELLOW))
+        return "\n".join(lines)
+
+    floors_to_show = detail.floors if show_comments else detail.floors[:1]
+    for idx, floor in enumerate(floors_to_show):
+        if idx > 0:
+            lines.append(thin)
+        op_tag = paint(" [楼主]", Style.YELLOW, Style.BOLD) if floor.is_op else ""
+        floor_header = (
+            f"{paint(floor.floor, Style.BOLD, Style.MAGENTA)} "
+            f"{paint(floor.author, Style.GREEN, Style.BOLD)}{op_tag}"
+        )
+        if floor.time_str:
+            floor_header += "  " + paint(floor.time_str, Style.DIM)
+        lines.append(floor_header)
+        lines.append("")
+        if floor.content:
+            lines.extend(_wrap_body(floor.content, width))
+        else:
+            lines.append("  " + paint("（无文字内容）", Style.DIM))
+        lines.append("")
+
+    if not show_comments and len(detail.floors) > 1:
+        lines.append(paint(f"（已隐藏 {len(detail.floors) - 1} 条回复，移除 --no-comments 可查看）", Style.DIM))
+    elif detail.page < detail.total_pages:
+        lines.append(
+            paint(
+                f"下一页: nodeseek post {detail.post_id} -p {detail.page + 1} (共 {detail.total_pages} 页)",
+                Style.DIM,
+            )
+        )
+
+    return "\n".join(lines)
+
+
+def render_checkin_result(result: CheckinResult) -> str:
+    mode_label = "随机鸡腿" if result.random_mode else "固定 5 鸡腿"
+    lines: list[str] = []
+
+    if result.status == "success":
+        lines.append(paint(f"✓ NodeSeek 签到成功！（模式: {mode_label}）", Style.GREEN, Style.BOLD))
+        if result.gain is not None:
+            lines.append(f"  本次获得: {paint(f'+{result.gain} 鸡腿', Style.YELLOW, Style.BOLD)}")
+        if result.current is not None:
+            lines.append(f"  当前总计: {paint(f'{result.current} 鸡腿', Style.CYAN, Style.BOLD)}")
+        if result.message:
+            lines.append(f"  返回信息: {result.message}")
+    elif result.status == "already":
+        lines.append(paint(f"ℹ 今日已签到（模式: {mode_label}）", Style.CYAN, Style.BOLD))
+        if result.message:
+            lines.append(f"  返回信息: {result.message}")
+    elif result.status == "unauthorized":
+        lines.append(paint("✗ 签到失败: Cookie 无效或已过期", Style.RED, Style.BOLD))
+        lines.append(f"  详情: {result.message}")
+        lines.append("  请重新运行 `nodeseek config import-curl` 更新 Cookie。")
+    else:
+        lines.append(paint(f"✗ 签到失败（HTTP {result.http_status}）", Style.RED, Style.BOLD))
+        lines.append(f"  详情: {result.message}")
+
+    return "\n".join(lines)
+
+
+def render_categories(counts: dict[str, int], labels: dict[str, str]) -> str:
+    lines = [paint("NodeSeek 板块分类（当前 RSS 统计）", Style.BOLD, Style.CYAN)]
+    lines.append(paint("─" * 44, Style.GRAY))
+    all_keys = list(labels.keys()) + [k for k in counts if k not in labels]
+    for slug in all_keys:
+        cn = labels.get(slug, slug)
+        cnt = counts.get(slug, 0)
+        color = CATEGORY_COLORS.get(slug, Style.CYAN)
+        lines.append(f"  {paint(pad_display(slug, 14), color)} {pad_display(cn, 8)} {paint(f'{cnt} 篇', Style.DIM)}")
+    lines.append("")
+    lines.append(paint("用法示例: nodeseek list -c tech  或  nodeseek list -c 交易", Style.DIM))
+    return "\n".join(lines)
+
+
+def render_account_dashboard(dash: AccountDashboard, *, max_entries: int = 20) -> str:
+    width = term_width()
+    sep = paint("═" * width, Style.CYAN)
+    thin = paint("─" * width, Style.GRAY)
+    u = dash.user
+    lines: list[str] = [sep]
+
+    head = f"● {u.username} (UID: {u.member_id})  Lv.{u.rank}"
+    if u.coin is not None:
+        head += f"  鸡腿: {u.coin}"
+    if u.stardust is not None:
+        head += f"  星尘: {u.stardust}"
+    if u.unread_count:
+        head += f"  未读: {u.unread_count}"
+    lines.append(paint(head, Style.GREEN, Style.BOLD))
+
+    meta_parts: list[str] = []
+    if u.n_post is not None:
+        meta_parts.append(f"累计发帖: {u.n_post}")
+    if u.n_comment is not None:
+        meta_parts.append(f"累计评论: {u.n_comment}")
+    if u.follows is not None and u.fans is not None:
+        meta_parts.append(f"关注/粉丝: {u.follows}/{u.fans}")
+    if u.collection_count is not None:
+        meta_parts.append(f"收藏: {u.collection_count}")
+    if u.created_at_str:
+        meta_parts.append(f"注册: {u.created_at_str}")
+    if meta_parts:
+        lines.append(paint("  ".join(meta_parts), Style.DIM))
+    lines.append(sep)
+
+    # Today's summary
+    lines.append(paint(f"今日统计（{dash.date_bjt} · 北京时间）", Style.BOLD, Style.CYAN))
+    lines.append(thin)
+    net_sign = "+" if dash.today_net >= 0 else ""
+    spend_str = f" / 支出 -{dash.today_spend}" if dash.today_spend else ""
+    checkin_str = (
+        paint(f"✓ 已签到 (+{dash.today_checkin_gain} 鸡腿)", Style.GREEN, Style.BOLD)
+        if dash.today_checked_in
+        else paint("○ 今日未签到（可运行 nodeseek checkin）", Style.YELLOW)
+    )
+    lines.append(
+        f"  今日获取鸡腿 : {paint(f'+{dash.today_gain} 鸡腿', Style.YELLOW, Style.BOLD)}"
+        f"（净变动 {net_sign}{dash.today_net}{spend_str}）"
+    )
+    lines.append(f"  今日签到     : {checkin_str}")
+    lines.append(
+        f"  今日发帖     : {paint(f'{dash.today_posts} 篇', Style.CYAN, Style.BOLD)}"
+        f"（+{dash.today_post_gain} 鸡腿）"
+    )
+    lines.append(
+        f"  今日评论     : {paint(f'{dash.today_comments} 条', Style.BLUE, Style.BOLD)}"
+        f"（+{dash.today_comment_gain} 鸡腿）"
+    )
+    if dash.today_other_gain:
+        lines.append(f"  今日其他收益 : {paint(f'+{dash.today_other_gain} 鸡腿', Style.MAGENTA)}")
+
+    lines.append("")
+    entries_to_show = dash.today_entries if dash.today_entries else dash.recent_entries[:10]
+    section_title = (
+        f"今日鸡腿明细（共 {len(dash.today_entries)} 条 · 同 /credit 页面）"
+        if dash.today_entries
+        else "近期鸡腿明细（今日暂无变动 · 同 /credit 页面）"
+    )
+    lines.append(paint(section_title, Style.BOLD, Style.CYAN))
+    lines.append(thin)
+
+    if not entries_to_show:
+        lines.append(paint("  （暂无鸡腿变动记录）", Style.DIM))
+    else:
+        for entry in entries_to_show[:max_entries]:
+            t_disp = entry.time_local[11:] if (dash.today_entries and len(entry.time_local) >= 19) else entry.time_local
+            delta_str = f"+{entry.delta}" if entry.delta >= 0 else str(entry.delta)
+            d_color = Style.GREEN if entry.delta > 0 else (Style.RED if entry.delta < 0 else Style.DIM)
+            lines.append(
+                f"  {paint(pad_display(t_disp, 19 if not dash.today_entries else 8), Style.DIM)}  "
+                f"{paint(pad_display(delta_str, 5, 'right'), d_color, Style.BOLD)}  "
+                f"{paint(pad_display(f'余额 {entry.balance}', 11), Style.DIM)}  "
+                f"{entry.reason}"
+            )
+        if len(entries_to_show) > max_entries:
+            lines.append(paint(f"  ... 还有 {len(entries_to_show) - max_entries} 条记录", Style.DIM))
+
+    lines.append("")
+    lines.append(paint("注: 今日发帖/评论数基于 NodeSeek /credit 鸡腿流水统计（超出每日奖励上限的发帖/回帖不计入流水）。", Style.DIM))
+    return "\n".join(lines)

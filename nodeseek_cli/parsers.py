@@ -1,0 +1,1253 @@
+"""Parsers for NodeSeek RSS feeds and post HTML pages."""
+
+from __future__ import annotations
+
+import base64
+import html
+import json
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from typing import Any
+
+CATEGORY_LABELS: dict[str, str] = {
+    "daily": "日常",
+    "tech": "技术",
+    "info": "情报",
+    "review": "测评",
+    "trade": "交易",
+    "carpool": "拼车",
+    "dev": "开发",
+    "photo-share": "贴图",
+    "expose": "曝光",
+    "promotion": "推广",
+    "sandbox": "沙盒",
+    "meaningless": "水贴",
+    "inside": "内版",
+}
+
+CATEGORY_ALIASES: dict[str, str] = {v: k for k, v in CATEGORY_LABELS.items()}
+CATEGORY_ALIASES.update({k.lower(): k for k in CATEGORY_LABELS})
+CATEGORY_ALIASES.update({"photo": "photo-share", "图": "photo-share", "水": "meaningless"})
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_POST_ID_RE = re.compile(r"/post-(\d+)(?:-(\d+))?")
+_SPACE_RE = re.compile(r"/space/(\d+)")
+
+
+SORT_LABELS: dict[str, str] = {
+    "postTime": "最新发布",
+    "replyTime": "最新更新",
+}
+
+SORT_SHORT_LABELS: dict[str, str] = {
+    "postTime": "新帖子",
+    "replyTime": "新评论",
+}
+
+SORT_ALIASES: dict[str, str] = {
+    "posttime": "postTime",
+    "post": "postTime",
+    "new": "postTime",
+    "latest": "postTime",
+    "publish": "postTime",
+    "published": "postTime",
+    "新帖子": "postTime",
+    "最新发布": "postTime",
+    "发布": "postTime",
+    "发帖": "postTime",
+    "replytime": "replyTime",
+    "reply": "replyTime",
+    "update": "replyTime",
+    "updated": "replyTime",
+    "active": "replyTime",
+    "comment": "replyTime",
+    "新评论": "replyTime",
+    "最新更新": "replyTime",
+    "最新回复": "replyTime",
+    "更新": "replyTime",
+    "回复": "replyTime",
+}
+
+
+def normalize_sort_by(value: str) -> str | None:
+    raw = value.strip()
+    if not raw:
+        return None
+    return SORT_ALIASES.get(raw.lower(), SORT_ALIASES.get(raw))
+
+
+def sort_label(sort_by: str, *, short: bool = False) -> str:
+    table = SORT_SHORT_LABELS if short else SORT_LABELS
+    return table.get(sort_by, sort_by)
+
+
+def normalize_category(value: str) -> str:
+    raw = value.strip()
+    if not raw:
+        return ""
+    return CATEGORY_ALIASES.get(raw.lower(), CATEGORY_ALIASES.get(raw, raw.lower()))
+
+
+def category_display(slug: str) -> str:
+    if not slug:
+        return "其他"
+    label = CATEGORY_LABELS.get(slug.lower())
+    return f"{label}({slug})" if label else slug
+
+
+def category_short(slug: str) -> str:
+    if not slug:
+        return "其他"
+    return CATEGORY_LABELS.get(slug.lower(), slug)
+
+
+def clean_text(text: str) -> str:
+    text = _ANSI_RE.sub("", text)
+    text = html.unescape(text)
+    return text.strip()
+
+
+def extract_post_id(target: str) -> tuple[int | None, int | None]:
+    """Extract (post_id, page) from URL or numeric string."""
+    s = target.strip()
+    m = _POST_ID_RE.search(s)
+    if m:
+        pid = int(m.group(1))
+        page = int(m.group(2)) if m.group(2) else None
+        return pid, page
+    if s.isdigit():
+        return int(s), None
+    return None, None
+
+
+@dataclass
+class PostSummary:
+    post_id: int
+    title: str
+    author: str
+    category: str
+    link: str
+    pub_date: str
+    pub_timestamp: float = 0.0
+    description: str = ""
+    views: int | None = None
+    comments_count: int | None = None
+    pinned: bool = False
+    last_commenter: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PostListPage:
+    posts: list[PostSummary]
+    page: int = 1
+    total_pages: int = 1
+    category: str = ""
+    source: str = "web"  # "web" | "rss"
+    sort_by: str = "replyTime"
+    current_user: UserProfile | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "page": self.page,
+            "total_pages": self.total_pages,
+            "category": self.category,
+            "source": self.source,
+            "sort_by": self.sort_by,
+            "posts": [p.to_dict() for p in self.posts],
+            "current_user": self.current_user.to_dict() if self.current_user else None,
+        }
+
+
+@dataclass
+class UserProfile:
+    member_id: int
+    username: str
+    rank: int = 0
+    coin: int | None = None
+    stardust: int | None = None
+    unread_count: int = 0
+    is_admin: bool = False
+    n_post: int | None = None
+    n_comment: int | None = None
+    follows: int | None = None
+    fans: int | None = None
+    collection_count: int | None = None
+    created_at: str = ""
+    created_at_str: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CreditEntry:
+    delta: int
+    balance: int
+    reason: str
+    timestamp_utc: str
+    time_local: str
+    date_bjt: str  # YYYY-MM-DD in Asia/Shanghai (UTC+8)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AccountDashboard:
+    user: UserProfile
+    date_bjt: str
+    today_gain: int = 0
+    today_spend: int = 0
+    today_net: int = 0
+    today_posts: int = 0
+    today_post_gain: int = 0
+    today_comments: int = 0
+    today_comment_gain: int = 0
+    today_checked_in: bool = False
+    today_checkin_gain: int = 0
+    today_other_gain: int = 0
+    today_entries: list[CreditEntry] = field(default_factory=list)
+    recent_entries: list[CreditEntry] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "user": self.user.to_dict(),
+            "date_bjt": self.date_bjt,
+            "today_gain": self.today_gain,
+            "today_spend": self.today_spend,
+            "today_net": self.today_net,
+            "today_posts": self.today_posts,
+            "today_post_gain": self.today_post_gain,
+            "today_comments": self.today_comments,
+            "today_comment_gain": self.today_comment_gain,
+            "today_checked_in": self.today_checked_in,
+            "today_checkin_gain": self.today_checkin_gain,
+            "today_other_gain": self.today_other_gain,
+            "today_entries": [e.to_dict() for e in self.today_entries],
+            "recent_entries": [e.to_dict() for e in self.recent_entries],
+        }
+
+
+@dataclass
+class PostFloor:
+    floor: str
+    author: str
+    time_str: str
+    content: str
+    is_op: bool = False
+    comment_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PostDetail:
+    post_id: int
+    page: int
+    title: str
+    author: str
+    category: str
+    link: str
+    pub_date: str = ""
+    total_pages: int = 1
+    views: int | None = None
+    locked: bool = False
+    floors: list[PostFloor] = field(default_factory=list)
+    source: str = "web"
+    current_user: UserProfile | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "post_id": self.post_id,
+            "page": self.page,
+            "title": self.title,
+            "author": self.author,
+            "category": self.category,
+            "link": self.link,
+            "pub_date": self.pub_date,
+            "total_pages": self.total_pages,
+            "views": self.views,
+            "locked": self.locked,
+            "source": self.source,
+            "floors": [f.to_dict() for f in self.floors],
+            "current_user": self.current_user.to_dict() if self.current_user else None,
+        }
+
+
+def parse_rss_feed(xml_text: str) -> list[PostSummary]:
+    """Parse NodeSeek RSS XML into a list of PostSummary items."""
+    sanitized = _XML_CTRL_RE.sub("", _ANSI_RE.sub("", xml_text))
+    root = ET.fromstring(sanitized)
+    dc_ns = "{http://purl.org/dc/elements/1.1/}"
+
+    items: list[PostSummary] = []
+    for item in root.findall("./channel/item"):
+        title = clean_text(item.findtext("title") or "")
+        link = (item.findtext("link") or "").strip()
+        guid = (item.findtext("guid") or "").strip()
+        category = (item.findtext("category") or "").strip()
+        author = clean_text(item.findtext(f"{dc_ns}creator") or item.findtext("author") or "")
+        raw_desc = item.findtext("description") or ""
+        desc = html_to_plain_text(raw_desc) if ("<" in raw_desc and ">" in raw_desc) else clean_text(raw_desc)
+        pub_raw = (item.findtext("pubDate") or "").strip()
+
+        post_id = 0
+        if guid.isdigit():
+            post_id = int(guid)
+        else:
+            pid, _ = extract_post_id(link)
+            if pid:
+                post_id = pid
+
+        pub_ts = 0.0
+        pub_iso = pub_raw
+        if pub_raw:
+            try:
+                dt = parsedate_to_datetime(pub_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                pub_ts = dt.timestamp()
+                pub_iso = dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError):
+                pass
+
+        items.append(
+            PostSummary(
+                post_id=post_id,
+                title=title,
+                author=author,
+                category=category,
+                link=link or f"https://www.nodeseek.com/post-{post_id}-1",
+                pub_date=pub_iso,
+                pub_timestamp=pub_ts,
+                description=desc,
+            )
+        )
+
+    return items
+
+
+class _HtmlToTextParser(HTMLParser):
+    """Lightweight HTML-to-terminal text renderer."""
+
+    BLOCK_TAGS = {"p", "div", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "tr"}
+    SKIP_TAGS = {"script", "style", "svg", "noscript"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip_depth = 0
+        self._in_pre = 0
+        self._in_quote = 0
+        self._link_href: str | None = None
+        self._link_buf: list[str] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_href is not None:
+            self._link_buf.append(text)
+        else:
+            self.parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = dict(attrs)
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if tag == "br":
+            self._emit("\n")
+        elif tag == "hr":
+            self._emit("\n" + "─" * 40 + "\n")
+        elif tag == "pre":
+            self._in_pre += 1
+            self._emit("\n```\n")
+        elif tag == "code" and self._in_pre == 0:
+            self._emit("`")
+        elif tag == "blockquote":
+            self._in_quote += 1
+            self._emit("\n> ")
+        elif tag == "li":
+            self._emit("\n• ")
+        elif tag in ("h1", "h2", "h3", "h4"):
+            self._emit("\n" + "#" * int(tag[1]) + " ")
+        elif tag in self.BLOCK_TAGS:
+            self._emit("\n")
+        elif tag == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.startswith("javascript:"):
+                self._link_href = href
+                self._link_buf = []
+        elif tag == "img":
+            src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
+            alt = (attr_map.get("alt") or "").strip()
+            if src:
+                if "/static/image/sticker/" in src:
+                    self._emit(f"[表情:{alt or 'sticker'}]")
+                else:
+                    label = f"[图片: {alt} ({src})]" if alt else f"[图片: {src}]"
+                    self._emit(label)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if tag == "pre":
+            self._in_pre = max(0, self._in_pre - 1)
+            self._emit("\n```\n")
+        elif tag == "code" and self._in_pre == 0:
+            self._emit("`")
+        elif tag == "blockquote":
+            self._in_quote = max(0, self._in_quote - 1)
+            self._emit("\n")
+        elif tag == "a" and self._link_href is not None:
+            text = "".join(self._link_buf).strip()
+            href = self._link_href
+            self._link_href = None
+            self._link_buf = []
+            if not text or text == href:
+                self._emit(href)
+            elif href.startswith("#") or href.startswith("/member?") or _POST_ID_RE.match(href) and "#" in href:
+                self._emit(text)
+            else:
+                self._emit(f"{text} ({href})")
+        elif tag in self.BLOCK_TAGS or tag in ("ul", "ol"):
+            self._emit("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_pre > 0:
+            self._emit(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            if collapsed:
+                self._emit(collapsed)
+
+    def get_text(self) -> str:
+        raw = "".join(self.parts)
+        raw = _ANSI_RE.sub("", raw)
+        lines = [line.rstrip() for line in raw.splitlines()]
+        cleaned_lines: list[str] = []
+        blank_count = 0
+        for line in lines:
+            if not line.strip():
+                blank_count += 1
+                if blank_count <= 1 and cleaned_lines:
+                    cleaned_lines.append("")
+            else:
+                blank_count = 0
+                cleaned_lines.append(line.lstrip() if not line.startswith("    ") else line)
+        return "\n".join(cleaned_lines).strip()
+
+
+def html_to_plain_text(fragment: str) -> str:
+    parser = _HtmlToTextParser()
+    parser.feed(fragment)
+    parser.close()
+    return parser.get_text()
+
+
+def _has_class(attrs: dict[str, str], target: str) -> bool:
+    classes = attrs.get("class", "").split()
+    return target in classes
+
+
+class _NodeSeekPostParser(HTMLParser):
+    """DOM parser for NodeSeek post pages (/post-{id}-{page})."""
+
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.page_title = ""
+        self.h1_title = ""
+        self.category = ""
+        self.temp_script_text = ""
+        self.max_page = 1
+        self.items: list[dict[str, Any]] = []
+        self.standalone_articles: list[str] = []
+
+        self._in_title = False
+        self._in_h1 = False
+        self._in_temp_script = False
+        self._depth = 0
+
+        # Active content-item state
+        self._item_depth: int | None = None
+        self._cur_item: dict[str, Any] | None = None
+
+        # Active sub-element capture inside content-item
+        self._capture_author_depth: int | None = None
+        self._author_buf: list[str] = []
+
+        self._capture_floor_depth: int | None = None
+        self._floor_buf: list[str] = []
+
+        self._capture_time_depth: int | None = None
+        self._time_buf: list[str] = []
+        self._time_attr: str = ""
+
+        # Active article.post-content raw HTML capture
+        self._article_depth: int | None = None
+        self._article_buf: list[str] = []
+
+        # Category capture inside .content-category
+        self._in_category_depth: int | None = None
+
+    def _raw_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        parts = [tag]
+        for k, v in attrs:
+            if v is None:
+                parts.append(k)
+            else:
+                escaped = html.escape(v, quote=True)
+                parts.append(f'{k}="{escaped}"')
+        return "<" + " ".join(parts) + ">"
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if self._article_depth is not None:
+            self._article_buf.append(self._raw_starttag(tag_l, attrs))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        is_void = tag_l in self.VOID_TAGS
+
+        # If currently recording inside <article class="post-content">, capture inner HTML
+        if self._article_depth is not None:
+            if not is_void:
+                self._depth += 1
+            self._article_buf.append(self._raw_starttag(tag_l, attrs))
+            return
+
+        if is_void:
+            return
+
+        self._depth += 1
+
+        if tag_l == "title":
+            self._in_title = True
+        elif tag_l == "h1" and not self.h1_title:
+            self._in_h1 = True
+        elif tag_l == "script" and attr_map.get("id") == "temp-script":
+            self._in_temp_script = True
+
+        # Detect pagination links like /post-12345-3
+        if tag_l == "a":
+            href = attr_map.get("href", "")
+            m = _POST_ID_RE.search(href)
+            if m and m.group(2):
+                try:
+                    self.max_page = max(self.max_page, int(m.group(2)))
+                except ValueError:
+                    pass
+            # Detect post category link inside .content-category
+            if self._in_category_depth is not None and not self.category:
+                cm = re.search(r"/categories/([a-zA-Z0-9_-]+)", href)
+                if cm:
+                    self.category = cm.group(1)
+
+        if _has_class(attr_map, "content-category") and self._in_category_depth is None:
+            self._in_category_depth = self._depth
+
+        # Start of a floor / post item
+        if self._item_depth is None and _has_class(attr_map, "content-item"):
+            self._item_depth = self._depth
+            self._cur_item = {
+                "floor": "",
+                "author": "",
+                "time": "",
+                "html": "",
+                "is_op": _has_class(attr_map, "op-item") or False,
+            }
+            return
+
+        # Start of <article class="post-content"> (either inside or outside content-item)
+        if tag_l == "article" and _has_class(attr_map, "post-content"):
+            self._article_depth = self._depth
+            self._article_buf = []
+            return
+
+        # Metadata inside content-item
+        if self._cur_item is not None:
+            if _has_class(attr_map, "author-name") and not self._cur_item["author"]:
+                self._capture_author_depth = self._depth
+                self._author_buf = []
+            elif (
+                tag_l == "a"
+                and _SPACE_RE.search(attr_map.get("href", ""))
+                and not self._cur_item["author"]
+                and self._capture_author_depth is None
+                and not attr_map.get("title")
+            ):
+                self._capture_author_depth = self._depth
+                self._author_buf = []
+
+            if _has_class(attr_map, "floor-link") and not self._cur_item["floor"]:
+                self._capture_floor_depth = self._depth
+                self._floor_buf = []
+
+            if tag_l == "time" and not self._cur_item["time"]:
+                self._capture_time_depth = self._depth
+                self._time_buf = []
+                self._time_attr = attr_map.get("title") or attr_map.get("datetime") or ""
+
+            if _has_class(attr_map, "is-poster") or _has_class(attr_map, "post-author"):
+                self._cur_item["is_op"] = True
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l in self.VOID_TAGS:
+            return
+
+        if self._article_depth is not None:
+            if self._depth == self._article_depth and tag_l == "article":
+                frag = "".join(self._article_buf)
+                if self._cur_item is not None and not self._cur_item["html"]:
+                    self._cur_item["html"] = frag
+                else:
+                    self.standalone_articles.append(frag)
+                self._article_depth = None
+                self._article_buf = []
+            else:
+                self._article_buf.append(f"</{tag_l}>")
+            self._depth = max(0, self._depth - 1)
+            return
+
+        if tag_l == "title":
+            self._in_title = False
+        elif tag_l == "h1":
+            self._in_h1 = False
+        elif tag_l == "script" and self._in_temp_script:
+            self._in_temp_script = False
+
+        if self._in_category_depth == self._depth:
+            self._in_category_depth = None
+
+        if self._capture_author_depth == self._depth and self._cur_item is not None:
+            text = html.unescape("".join(self._author_buf)).strip()
+            if text:
+                self._cur_item["author"] = text
+            self._capture_author_depth = None
+            self._author_buf = []
+
+        if self._capture_floor_depth == self._depth and self._cur_item is not None:
+            text = html.unescape("".join(self._floor_buf)).strip()
+            if text:
+                self._cur_item["floor"] = text
+            self._capture_floor_depth = None
+            self._floor_buf = []
+
+        if self._capture_time_depth == self._depth and self._cur_item is not None:
+            text = html.unescape("".join(self._time_buf)).strip()
+            self._cur_item["time"] = self._time_attr or text
+            self._capture_time_depth = None
+            self._time_buf = []
+            self._time_attr = ""
+
+        if self._item_depth == self._depth and self._cur_item is not None:
+            if self._cur_item["html"] or self._cur_item["author"]:
+                self.items.append(self._cur_item)
+            self._cur_item = None
+            self._item_depth = None
+
+        self._depth = max(0, self._depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._article_depth is not None:
+            self._article_buf.append(data)
+            return
+        if self._in_temp_script:
+            self.temp_script_text += data
+            return
+        if self._in_title:
+            self.page_title += data
+        if self._in_h1:
+            self.h1_title += data
+        if self._capture_author_depth is not None:
+            self._author_buf.append(data)
+        if self._capture_floor_depth is not None:
+            self._floor_buf.append(data)
+        if self._capture_time_depth is not None:
+            self._time_buf.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        text = f"&{name};"
+        if self._article_depth is not None:
+            self._article_buf.append(text)
+        else:
+            self.handle_data(html.unescape(text))
+
+    def handle_charref(self, name: str) -> None:
+        text = f"&#{name};"
+        if self._article_depth is not None:
+            self._article_buf.append(text)
+        else:
+            self.handle_data(html.unescape(text))
+
+
+def _extract_embedded_config(script_text: str) -> dict[str, Any]:
+    """Try decoding base64 JSON embedded in script#temp-script if present."""
+    raw = script_text.strip()
+    if not raw:
+        return {}
+    candidates = [raw]
+    for m in re.finditer(r"""["']([A-Za-z0-9+/=_-]{40,})["']""", raw):
+        candidates.append(m.group(1))
+    for b64 in candidates:
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
+            decoded = base64.b64decode(padded).decode("utf-8")
+            obj = json.loads(decoded)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return {}
+
+
+def parse_user_from_embedded(embedded: dict[str, Any]) -> UserProfile | None:
+    """Extract logged-in user profile from NodeSeek embedded __config__ JSON."""
+    user = embedded.get("user")
+    if not isinstance(user, dict):
+        return None
+    member_id = user.get("member_id") or user.get("memberId") or user.get("id")
+    username = (
+        user.get("member_name")
+        or user.get("memberName")
+        or user.get("username")
+        or user.get("name")
+        or ""
+    )
+    if not member_id and not username:
+        return None
+    rank_val = user.get("rank")
+    coin_val = user.get("coin")
+    stardust_val = user.get("stardust")
+    unread_val = user.get("unViewedCount") or user.get("unreadCount") or 0
+    n_post_val = user.get("nPost")
+    n_comment_val = user.get("nComment")
+    follows_val = user.get("follows")
+    fans_val = user.get("fans")
+    col_val = user.get("collectionCount")
+    return UserProfile(
+        member_id=int(member_id) if str(member_id or "").isdigit() else 0,
+        username=str(username or f"UID:{member_id}"),
+        rank=int(rank_val) if isinstance(rank_val, (int, float)) else 0,
+        coin=int(coin_val) if isinstance(coin_val, (int, float)) else None,
+        stardust=int(stardust_val) if isinstance(stardust_val, (int, float)) else None,
+        unread_count=int(unread_val) if isinstance(unread_val, (int, float)) else 0,
+        is_admin=bool(user.get("isAdmin", False)),
+        n_post=int(n_post_val) if isinstance(n_post_val, (int, float)) else None,
+        n_comment=int(n_comment_val) if isinstance(n_comment_val, (int, float)) else None,
+        follows=int(follows_val) if isinstance(follows_val, (int, float)) else None,
+        fans=int(fans_val) if isinstance(fans_val, (int, float)) else None,
+        collection_count=int(col_val) if isinstance(col_val, (int, float)) else None,
+        created_at=str(user.get("created_at") or ""),
+        created_at_str=str(user.get("created_at_str") or ""),
+    )
+
+
+_BJT_TZ = timezone(timedelta(hours=8))
+
+
+def parse_credit_entries(raw_rows: list[Any]) -> list[CreditEntry]:
+    """Parse rows from /api/account/credit/page-N ([delta, balance, reason, iso_ts])."""
+    entries: list[CreditEntry] = []
+    for row in raw_rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
+            continue
+        try:
+            delta = int(row[0])
+            balance = int(row[1])
+        except (TypeError, ValueError):
+            continue
+        reason = str(row[2] or "").strip()
+        ts_raw = str(row[3] or "").strip()
+        time_bjt = ts_raw
+        date_bjt = ""
+        if ts_raw:
+            try:
+                fixed = ts_raw[:-1] + "+00:00" if ts_raw.endswith("Z") else ts_raw
+                dt = datetime.fromisoformat(fixed)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt_bjt = dt.astimezone(_BJT_TZ)
+                date_bjt = dt_bjt.strftime("%Y-%m-%d")
+                time_bjt = dt_bjt.strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+        entries.append(
+            CreditEntry(
+                delta=delta,
+                balance=balance,
+                reason=reason,
+                timestamp_utc=ts_raw,
+                time_local=time_bjt,
+                date_bjt=date_bjt,
+            )
+        )
+    return entries
+
+
+def build_account_dashboard(
+    user: UserProfile,
+    entries: list[CreditEntry],
+    *,
+    today_bjt: str | None = None,
+) -> AccountDashboard:
+    """Summarize today's (UTC+8) drumstick earnings, posts, comments, and check-in from credit entries."""
+    today = today_bjt or datetime.now(_BJT_TZ).strftime("%Y-%m-%d")
+    dash = AccountDashboard(user=user, date_bjt=today, recent_entries=entries[:20])
+
+    for e in entries:
+        if e.date_bjt != today:
+            continue
+        dash.today_entries.append(e)
+        dash.today_net += e.delta
+        if e.delta > 0:
+            dash.today_gain += e.delta
+        elif e.delta < 0:
+            dash.today_spend += abs(e.delta)
+
+        reason = e.reason
+        if "签到" in reason and e.delta >= 0:
+            dash.today_checked_in = True
+            dash.today_checkin_gain += e.delta
+        elif "发帖" in reason and e.delta > 0:
+            dash.today_posts += 1
+            dash.today_post_gain += e.delta
+        elif ("回帖" in reason or "评论" in reason) and e.delta > 0:
+            dash.today_comments += 1
+            dash.today_comment_gain += e.delta
+        elif e.delta > 0:
+            dash.today_other_gain += e.delta
+
+    return dash
+
+
+def extract_user_from_html(html_text: str) -> UserProfile | None:
+    """Extract logged-in user profile from any NodeSeek HTML page containing #temp-script."""
+    m = re.search(r'<script[^>]+id=["\']temp-script["\'][^>]*>(.*?)</script>', html_text, re.S | re.I)
+    if not m:
+        return None
+    embedded = _extract_embedded_config(m.group(1))
+    return parse_user_from_embedded(embedded)
+
+
+def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str = "https://www.nodeseek.com") -> PostDetail:
+    """Parse a NodeSeek post HTML page into PostDetail."""
+    parser = _NodeSeekPostParser()
+    parser.feed(html_text)
+    parser.close()
+
+    embedded = _extract_embedded_config(parser.temp_script_text)
+    post_data = embedded.get("postData") if isinstance(embedded.get("postData"), dict) else {}
+    current_user = parse_user_from_embedded(embedded)
+
+    title = clean_text(parser.h1_title)
+    if not title and isinstance(post_data.get("title"), str):
+        title = clean_text(post_data["title"])
+    if not title:
+        raw_t = clean_text(parser.page_title)
+        title = re.sub(r"\s*[-|]\s*NodeSeek\s*$", "", raw_t, flags=re.I)
+
+    category = parser.category or str(post_data.get("category", "") or "")
+    embedded_comments = post_data.get("comments") if isinstance(post_data.get("comments"), list) else []
+    floors: list[PostFloor] = []
+
+    if parser.items:
+        for idx, item in enumerate(parser.items):
+            content = html_to_plain_text(item["html"]) if item["html"] else ""
+            floor_label = item["floor"] or (f"#{idx}" if page == 1 else f"#{(page - 1) * 10 + idx}")
+            is_op = bool(item["is_op"] or (page == 1 and idx == 0) or floor_label == "#0")
+            cid = None
+            if idx < len(embedded_comments) and isinstance(embedded_comments[idx], dict):
+                raw_cid = embedded_comments[idx].get("commentId")
+                if isinstance(raw_cid, int):
+                    cid = raw_cid
+            floors.append(
+                PostFloor(
+                    floor=floor_label,
+                    author=item["author"] or "未知用户",
+                    time_str=item["time"],
+                    content=content,
+                    is_op=is_op,
+                    comment_id=cid,
+                )
+            )
+    elif parser.standalone_articles:
+        for idx, frag in enumerate(parser.standalone_articles):
+            floors.append(
+                PostFloor(
+                    floor=f"#{idx}",
+                    author="未知用户",
+                    time_str="",
+                    content=html_to_plain_text(frag),
+                    is_op=(page == 1 and idx == 0),
+                )
+            )
+
+    op_author = floors[0].author if floors and page == 1 else str(post_data.get("op", "") or post_data.get("author", "") or "")
+    pub_date = floors[0].time_str if floors and page == 1 else ""
+    page_count_embedded = post_data.get("postPageCount")
+    total_pages = max(
+        page,
+        parser.max_page,
+        int(page_count_embedded) if isinstance(page_count_embedded, (int, float)) else 1,
+    )
+    views_val = post_data.get("views")
+    views = int(views_val) if isinstance(views_val, (int, float)) else None
+    locked = bool(post_data.get("locked", False))
+
+    return PostDetail(
+        post_id=post_id,
+        page=page,
+        title=title or f"帖子 #{post_id}",
+        author=op_author or "未知用户",
+        category=category,
+        link=f"{base_url.rstrip('/')}/post-{post_id}-{page}",
+        pub_date=pub_date,
+        total_pages=total_pages,
+        views=views,
+        locked=locked,
+        floors=floors,
+        source="web",
+        current_user=current_user,
+    )
+
+
+def format_count(n: int | None) -> str:
+    if n is None:
+        return ""
+    if n >= 10000:
+        return f"{n / 10000:.1f}w"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def _parse_iso_timestamp(iso_str: str) -> tuple[float, str]:
+    raw = iso_str.strip()
+    if not raw:
+        return 0.0, ""
+    try:
+        fixed = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(fixed)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp(), dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0.0, raw
+
+
+class _NodeSeekListParser(HTMLParser):
+    """DOM parser for NodeSeek main-site post listing pages (/page-N, /categories/{cat}/page-N)."""
+
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[dict[str, Any]] = []
+        self.max_page: int = 1
+        self.selected_sort: str = ""
+        self.temp_script_text: str = ""
+
+        self._depth = 0
+        self._in_temp_script = False
+
+        self._item_depth: int | None = None
+        self._cur: dict[str, Any] | None = None
+
+        self._in_title_div_depth: int | None = None
+        self._cap_title_depth: int | None = None
+        self._title_buf: list[str] = []
+
+        self._in_author_depth: int | None = None
+        self._cap_author_depth: int | None = None
+        self._author_buf: list[str] = []
+
+        self._in_views_depth: int | None = None
+        self._views_buf: list[str] = []
+
+        self._in_comments_depth: int | None = None
+        self._comments_buf: list[str] = []
+
+        self._in_last_commenter_depth: int | None = None
+        self._cap_last_commenter_depth: int | None = None
+        self._last_commenter_buf: list[str] = []
+
+        self._cap_time_depth: int | None = None
+        self._time_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l in self.VOID_TAGS:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        self._depth += 1
+
+        if tag_l == "script" and attr_map.get("id") == "temp-script":
+            self._in_temp_script = True
+            return
+
+        # Pagination links: /page-100 or /categories/tech/page-100, and active sort tab
+        if tag_l == "a" and self._item_depth is None:
+            data_sort = attr_map.get("data-sort", "")
+            if data_sort in ("postTime", "replyTime") and _has_class(attr_map, "selected"):
+                self.selected_sort = data_sort
+            href = attr_map.get("href", "")
+            pm = re.search(r"/page-(\d+)(?:\b|$)", href)
+            if pm:
+                try:
+                    self.max_page = max(self.max_page, int(pm.group(1)))
+                except ValueError:
+                    pass
+
+        if tag_l == "li" and self._item_depth is None and _has_class(attr_map, "post-list-item"):
+            self._item_depth = self._depth
+            self._cur = {
+                "post_id": 0,
+                "title": "",
+                "link": "",
+                "author": "",
+                "category": "",
+                "views": None,
+                "comments": None,
+                "pinned": False,
+                "last_commenter": "",
+                "time_title": "",
+                "datetime": "",
+                "time_text": "",
+            }
+            return
+
+        if self._cur is None:
+            return
+
+        if _has_class(attr_map, "post-title"):
+            self._in_title_div_depth = self._depth
+        elif self._in_title_div_depth is not None:
+            if tag_l == "a" and not self._cur["post_id"]:
+                href = attr_map.get("href", "")
+                pid, _ = extract_post_id(href)
+                if pid:
+                    self._cur["post_id"] = pid
+                    self._cur["link"] = href
+                    self._cap_title_depth = self._depth
+                    self._title_buf = []
+            if attr_map.get("title") == "置顶" or _has_class(attr_map, "pined"):
+                self._cur["pinned"] = True
+
+        if _has_class(attr_map, "info-author"):
+            self._in_author_depth = self._depth
+        elif self._in_author_depth is not None and tag_l == "a" and not self._cur["author"]:
+            self._cap_author_depth = self._depth
+            self._author_buf = []
+
+        if _has_class(attr_map, "info-views"):
+            self._in_views_depth = self._depth
+            self._views_buf = []
+        elif self._in_views_depth is not None and attr_map.get("title"):
+            m = re.search(r"(\d+)", attr_map["title"])
+            if m and self._cur["views"] is None:
+                self._cur["views"] = int(m.group(1))
+
+        if _has_class(attr_map, "info-comments-count"):
+            self._in_comments_depth = self._depth
+            self._comments_buf = []
+            if attr_map.get("title"):
+                m = re.search(r"(\d+)", attr_map["title"])
+                if m:
+                    self._cur["comments"] = int(m.group(1))
+
+        if _has_class(attr_map, "info-last-commenter"):
+            self._in_last_commenter_depth = self._depth
+        elif self._in_last_commenter_depth is not None and tag_l == "a" and not self._cur["last_commenter"]:
+            self._cap_last_commenter_depth = self._depth
+            self._last_commenter_buf = []
+
+        if tag_l == "time" and not self._cur["datetime"]:
+            self._cur["time_title"] = attr_map.get("title", "")
+            self._cur["datetime"] = attr_map.get("datetime", "")
+            self._cap_time_depth = self._depth
+            self._time_buf = []
+
+        if tag_l == "a" and _has_class(attr_map, "post-category"):
+            cm = re.search(r"/categories/([a-zA-Z0-9_-]+)", attr_map.get("href", ""))
+            if cm:
+                self._cur["category"] = cm.group(1)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l in self.VOID_TAGS:
+            return
+
+        if tag_l == "script" and self._in_temp_script:
+            self._in_temp_script = False
+
+        if self._cur is not None:
+            if self._cap_title_depth == self._depth:
+                self._cur["title"] = clean_text("".join(self._title_buf))
+                self._cap_title_depth = None
+                self._title_buf = []
+            if self._in_title_div_depth == self._depth:
+                self._in_title_div_depth = None
+
+            if self._cap_author_depth == self._depth:
+                self._cur["author"] = clean_text("".join(self._author_buf))
+                self._cap_author_depth = None
+                self._author_buf = []
+            if self._in_author_depth == self._depth:
+                self._in_author_depth = None
+
+            if self._in_views_depth == self._depth:
+                if self._cur["views"] is None:
+                    m = re.search(r"(\d+)", "".join(self._views_buf))
+                    if m:
+                        self._cur["views"] = int(m.group(1))
+                self._in_views_depth = None
+                self._views_buf = []
+
+            if self._in_comments_depth == self._depth:
+                if self._cur["comments"] is None:
+                    m = re.search(r"(\d+)", "".join(self._comments_buf))
+                    if m:
+                        self._cur["comments"] = int(m.group(1))
+                self._in_comments_depth = None
+                self._comments_buf = []
+
+            if self._cap_last_commenter_depth == self._depth:
+                self._cur["last_commenter"] = clean_text("".join(self._last_commenter_buf))
+                self._cap_last_commenter_depth = None
+                self._last_commenter_buf = []
+            if self._in_last_commenter_depth == self._depth:
+                self._in_last_commenter_depth = None
+
+            if self._cap_time_depth == self._depth:
+                self._cur["time_text"] = clean_text("".join(self._time_buf))
+                self._cap_time_depth = None
+                self._time_buf = []
+
+            if self._item_depth == self._depth:
+                if self._cur["post_id"] and self._cur["title"]:
+                    self.items.append(self._cur)
+                self._cur = None
+                self._item_depth = None
+
+        self._depth = max(0, self._depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_temp_script:
+            self.temp_script_text += data
+            return
+        if self._cap_title_depth is not None:
+            self._title_buf.append(data)
+        if self._cap_author_depth is not None:
+            self._author_buf.append(data)
+        if self._in_views_depth is not None:
+            self._views_buf.append(data)
+        if self._in_comments_depth is not None:
+            self._comments_buf.append(data)
+        if self._cap_last_commenter_depth is not None:
+            self._last_commenter_buf.append(data)
+        if self._cap_time_depth is not None:
+            self._time_buf.append(data)
+
+
+def parse_post_list_html(
+    html_text: str,
+    *,
+    page: int = 1,
+    category: str = "",
+    sort_by: str = "",
+    base_url: str = "https://www.nodeseek.com",
+) -> PostListPage:
+    """Parse a NodeSeek main-site post listing page into PostListPage."""
+    parser = _NodeSeekListParser()
+    parser.feed(html_text)
+    parser.close()
+
+    embedded = _extract_embedded_config(parser.temp_script_text)
+    current_user = parse_user_from_embedded(embedded)
+    base = base_url.rstrip("/")
+
+    posts: list[PostSummary] = []
+    for item in parser.items:
+        pid = int(item["post_id"])
+        link = item["link"]
+        if link.startswith("/"):
+            link = f"{base}{link}"
+        elif not link:
+            link = f"{base}/post-{pid}-1"
+
+        ts, iso_local = _parse_iso_timestamp(item["datetime"])
+        pub_date = item["time_title"] or iso_local or item["time_text"]
+        cat = item["category"] or category
+        posts.append(
+            PostSummary(
+                post_id=pid,
+                title=item["title"],
+                author=item["author"] or "未知用户",
+                category=cat,
+                link=link,
+                pub_date=pub_date,
+                pub_timestamp=ts,
+                views=item["views"],
+                comments_count=item["comments"],
+                pinned=bool(item["pinned"]),
+                last_commenter=item["last_commenter"],
+            )
+        )
+
+    return PostListPage(
+        posts=posts,
+        page=page,
+        total_pages=max(page, parser.max_page),
+        category=category,
+        source="web",
+        sort_by=parser.selected_sort or sort_by or "replyTime",
+        current_user=current_user,
+    )
+
+
+def format_relative_time(ts: float, now: float | None = None) -> str:
+    if ts <= 0:
+        return ""
+    cur = now if now is not None else datetime.now(timezone.utc).timestamp()
+    diff = int(cur - ts)
+    if diff < 0:
+        return "刚刚"
+    if diff < 60:
+        return f"{diff}秒前"
+    if diff < 3600:
+        return f"{diff // 60}分钟前"
+    if diff < 86400:
+        return f"{diff // 3600}小时前"
+    if diff < 86400 * 30:
+        return f"{diff // 86400}天前"
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")

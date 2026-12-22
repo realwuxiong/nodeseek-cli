@@ -1,0 +1,598 @@
+"""Unit tests for nodeseek-cli."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from nodeseek_cli.autocheckin import (
+    DEFAULT_AUTO_TIME,
+    DEFAULT_RANDOM_DELAY_MINUTES,
+    AutoCheckinStatus,
+    normalize_delay_minutes,
+    normalize_time_str,
+    parse_service_unit,
+    parse_timer_unit,
+    render_service_unit,
+    render_timer_unit,
+)
+from nodeseek_cli.client import parse_checkin_response, parse_comment_response
+from nodeseek_cli.config import (
+    MAX_TOTAL_LOG_BYTES,
+    Config,
+    append_checkin_history,
+    append_cli_log,
+    extract_headers_from_curl,
+    get_total_log_bytes,
+    load_config,
+    mask_cookie,
+    read_cli_logs,
+    save_config,
+)
+from nodeseek_cli.parsers import (
+    PostDetail,
+    PostFloor,
+    PostSummary,
+    UserProfile,
+    build_account_dashboard,
+    extract_post_id,
+    extract_user_from_html,
+    html_to_plain_text,
+    normalize_category,
+    normalize_sort_by,
+    parse_credit_entries,
+    parse_post_html,
+    parse_post_list_html,
+    parse_rss_feed,
+)
+from nodeseek_cli.tui import (
+    ADAPTIVE_THEME,
+    DARK_THEME,
+    LIGHT_THEME,
+    KeyReader,
+    NodeSeekTUI,
+    detect_env_theme,
+    match_slash_commands,
+    parse_osc11_theme,
+    resolve_theme,
+)
+from nodeseek_cli.ui import display_width, pad_display, truncate_display
+
+
+SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+  <channel>
+    <title><![CDATA[NodeSeek]]></title>
+    <item>
+      <title><![CDATA[测试帖子标题 &amp; VPS 推荐]]></title>
+      <description><![CDATA[这是一段测试摘要内容，包含\x1b[36m颜色\x1b[0m。]]></description>
+      <link>https://www.nodeseek.com/post-1147531-1</link>
+      <guid isPermaLink="false">1147531</guid>
+      <category><![CDATA[tech]]></category>
+      <dc:creator><![CDATA[alice]]></dc:creator>
+      <pubDate>Tue, 22 Dec 2026 06:37:52 GMT</pubDate>
+    </item>
+    <item>
+      <title><![CDATA[出一台日本小鸡]]></title>
+      <description><![CDATA[明盘 100 元]]></description>
+      <link>https://www.nodeseek.com/post-1147530-1</link>
+      <guid isPermaLink="false">1147530</guid>
+      <category><![CDATA[trade]]></category>
+      <dc:creator><![CDATA[bob]]></dc:creator>
+      <pubDate>Tue, 22 Dec 2026 06:30:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+class TestParsers(unittest.TestCase):
+    def test_parse_rss_feed(self) -> None:
+        posts = parse_rss_feed(SAMPLE_RSS)
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0].post_id, 1147531)
+        self.assertEqual(posts[0].title, "测试帖子标题 & VPS 推荐")
+        self.assertEqual(posts[0].author, "alice")
+        self.assertEqual(posts[0].category, "tech")
+        self.assertNotIn("\x1b", posts[0].description)
+        self.assertIn("颜色", posts[0].description)
+        self.assertGreater(posts[0].pub_timestamp, 0)
+
+    def test_extract_post_id(self) -> None:
+        self.assertEqual(extract_post_id("https://www.nodeseek.com/post-1147531-2"), (1147531, 2))
+        self.assertEqual(extract_post_id("1147531"), (1147531, None))
+        self.assertEqual(extract_post_id("invalid"), (None, None))
+
+    def test_normalize_category(self) -> None:
+        self.assertEqual(normalize_category("交易"), "trade")
+        self.assertEqual(normalize_category("TECH"), "tech")
+        self.assertEqual(normalize_category("贴图"), "photo-share")
+        self.assertEqual(normalize_sort_by("最新发布"), "postTime")
+        self.assertEqual(normalize_sort_by("post"), "postTime")
+        self.assertEqual(normalize_sort_by("最新更新"), "replyTime")
+        self.assertEqual(normalize_sort_by("新评论"), "replyTime")
+        self.assertIsNone(normalize_sort_by("unknown"))
+
+    def test_html_to_plain_text(self) -> None:
+        frag = '<p>Hello <b>NodeSeek</b>!</p><pre><code>echo 1</code></pre><a href="https://example.com">示例</a>'
+        txt = html_to_plain_text(frag)
+        self.assertIn("Hello NodeSeek!", txt)
+        self.assertIn("```", txt)
+        self.assertIn("echo 1", txt)
+        self.assertIn("示例 (https://example.com)", txt)
+
+    def test_parse_post_html(self) -> None:
+        cfg_b64 = base64.b64encode(
+            json.dumps({"postData": {"title": "Fallback Title", "category": "trade"}}).encode("utf-8")
+        ).decode("ascii")
+        sample_html = f"""<!doctype html>
+        <html>
+          <head><meta charset="utf-8"><link rel="icon" href="/favicon.ico"><title>测试主帖 - NodeSeek</title></head>
+          <body>
+            <nav><a href="/categories/daily">日常</a></nav>
+            <div class="post-title"><h1>测试主帖标题</h1></div>
+            <div class="nsk-post">
+              <div id="0" class="content-item">
+                <div class="avatar-wrapper"><a title="楼主大大" href="/space/100"><img src="/avatar/100.png" alt="楼主大大"></a></div>
+                <div class="author-info"><a class="author-name" href="/space/100">楼主大大</a><span class="is-poster">楼主</span></div>
+                <div class="content-info"><time title="2026-12-22 14:00:00">刚刚</time><span class="content-category"> in <a href="/categories/trade">交易</a></span></div>
+                <a class="floor-link" href="#0">#0</a>
+                <article class="post-content"><p>主楼第一段<br>换行内容</p><p>主楼第二段</p></article>
+              </div>
+              <ul class="comments">
+                <li id="1" class="content-item">
+                  <div class="avatar-wrapper"><a title="热心网友" href="/space/200"><img src="/avatar/200.png" alt="热心网友"></a></div>
+                  <div class="author-info"><a class="author-name" href="/space/200">热心网友</a></div>
+                  <a class="floor-link" href="#1">#1</a>
+                  <time datetime="2026-12-22 14:05:00">5分钟前</time>
+                  <article class="post-content"><p>前排支持！</p></article>
+                </li>
+              </ul>
+            </div>
+            <a href="/post-1147531-3">3</a>
+            <script id="temp-script" type="application/json">{cfg_b64}</script>
+          </body>
+        </html>
+        """
+        detail = parse_post_html(sample_html, post_id=1147531, page=1)
+        self.assertEqual(detail.title, "测试主帖标题")
+        self.assertEqual(detail.category, "trade")
+        self.assertEqual(detail.total_pages, 3)
+        self.assertEqual(len(detail.floors), 2)
+        self.assertEqual(detail.floors[0].author, "楼主大大")
+        self.assertTrue(detail.floors[0].is_op)
+        self.assertIn("主楼第一段", detail.floors[0].content)
+        self.assertIn("换行内容", detail.floors[0].content)
+        self.assertEqual(detail.floors[1].floor, "#1")
+        self.assertEqual(detail.floors[1].author, "热心网友")
+        self.assertIn("前排支持", detail.floors[1].content)
+
+    def test_parse_post_list_html(self) -> None:
+        u_b64 = base64.b64encode(
+            json.dumps({"user": {"member_id": 99, "member_name": "tester", "rank": 3, "coin": 188}}).encode("utf-8")
+        ).decode("ascii")
+        sample_list = f"""<!doctype html>
+        <html><body>
+          <div class="nsk-pager">
+            <a href="/page-1">1</a><a href="/page-2">2</a><a href="/page-100">100</a>
+          </div>
+          <ul class="post-list">
+            <li class="post-list-item">
+              <a href="/space/9"><img src="/avatar/9.png" alt="酒神"></a>
+              <div class="post-list-content">
+                <div class="post-title">
+                  <a href="/post-832584-1">iLatency公测</a>
+                  <span title="置顶"><svg class="pined"></svg></span>
+                </div>
+                <div class="post-info">
+                  <span class="info-item info-author"><a href="/space/9">酒神</a></span>
+                  <span class="info-item info-views"><span title="554537 views">554537</span></span>
+                  <span title="856 comments" class="info-item info-comments-count"><span>856</span></span>
+                  <span class="info-item info-last-commenter"><a href="/space/81230">phaimon</a></span>
+                  <a href="/post-832584-86#856"><time title="2026-12-22 12:18:41" datetime="2026-12-22T04:18:41.000Z">3h ago</time></a>
+                  <a href="/categories/dev" class="info-item post-category">Dev</a>
+                </div>
+              </div>
+            </li>
+            <li class="post-list-item">
+              <div class="post-list-content">
+                <div class="post-title"><a href="/post-1147624-1">普通技术讨论贴</a></div>
+                <div class="post-info">
+                  <span class="info-item info-author"><a href="/space/79866">CCCCY</a></span>
+                  <span class="info-item info-views"><span>120</span></span>
+                  <span class="info-item info-comments-count"><span>15</span></span>
+                  <time title="2026-12-22 15:00:00" datetime="2026-12-22T07:00:00.000Z">5m ago</time>
+                  <a href="/categories/tech" class="info-item post-category">Tech</a>
+                </div>
+              </div>
+            </li>
+          </ul>
+          <script id="temp-script" type="application/json">{u_b64}</script>
+        </body></html>
+        """
+        page = parse_post_list_html(sample_list, page=1)
+        self.assertEqual(page.total_pages, 100)
+        self.assertEqual(len(page.posts), 2)
+        self.assertIsNotNone(page.current_user)
+        assert page.current_user is not None
+        self.assertEqual(page.current_user.username, "tester")
+        self.assertEqual(page.posts[0].post_id, 832584)
+        self.assertTrue(page.posts[0].pinned)
+        self.assertEqual(page.posts[0].views, 554537)
+        self.assertEqual(page.posts[0].comments_count, 856)
+        self.assertEqual(page.posts[0].last_commenter, "phaimon")
+        self.assertEqual(page.posts[0].category, "dev")
+        self.assertEqual(page.posts[1].post_id, 1147624)
+        self.assertFalse(page.posts[1].pinned)
+        self.assertEqual(page.posts[1].comments_count, 15)
+
+
+class TestCheckinAndConfig(unittest.TestCase):
+    def test_parse_checkin_responses(self) -> None:
+        ok = parse_checkin_response(
+            200,
+            json.dumps({"success": True, "message": "签到成功，获得 12 个鸡腿", "gain": 12, "current": 345}),
+            random_mode=True,
+        )
+        self.assertEqual(ok.status, "success")
+        self.assertEqual(ok.gain, 12)
+        self.assertEqual(ok.current, 345)
+
+        dup = parse_checkin_response(
+            500,
+            json.dumps({"success": False, "message": "今天已完成签到，请勿重复操作"}),
+            random_mode=False,
+        )
+        self.assertEqual(dup.status, "already")
+
+        unauth = parse_checkin_response(
+            404,
+            json.dumps({"success": False, "message": "USER NOT FOUND"}),
+        )
+        self.assertEqual(unauth.status, "unauthorized")
+
+    def test_extract_headers_from_curl(self) -> None:
+        curl_cmd = """curl 'https://www.nodeseek.com/api/attendance?random=true' \\
+          -H 'accept: application/json' \\
+          -b 'session=abc123456789; cf_clearance=xyz987654321' \\
+          -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
+        """
+        cookie, ua = extract_headers_from_curl(curl_cmd)
+        self.assertEqual(cookie, "session=abc123456789; cf_clearance=xyz987654321")
+        self.assertEqual(ua, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+
+    def test_mask_and_save_config(self) -> None:
+        masked = mask_cookie("session=abcdefghijkl; smac=1234")
+        self.assertIn("session=abcd...ijkl", masked)
+        self.assertIn("smac=12***", masked)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = Config(cookie="session=secret123456", random_checkin=False)
+            save_config(cfg, cfg_path)
+            mode = os.stat(cfg_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            loaded = load_config(cfg_path)
+            self.assertEqual(loaded.cookie, "session=secret123456")
+            self.assertFalse(loaded.random_checkin)
+
+
+class TestUIWidth(unittest.TestCase):
+    def test_cjk_display_width(self) -> None:
+        self.assertEqual(display_width("abc中文"), 7)
+        self.assertEqual(display_width(pad_display("中文", 8)), 8)
+        trimmed = truncate_display("非常长的中文标题测试", 9)
+        self.assertLessEqual(display_width(trimmed), 9)
+        self.assertTrue(trimmed.endswith("…"))
+
+
+class TestCommentUserAndTUI(unittest.TestCase):
+    def test_parse_comment_response(self) -> None:
+        ok = parse_comment_response(
+            200,
+            json.dumps({"success": True, "redirect": "/post-1147531-1", "redirectHash": "#8"}),
+        )
+        self.assertEqual(ok.status, "success")
+        self.assertEqual(ok.redirect, "/post-1147531-1")
+        self.assertEqual(ok.redirect_hash, "#8")
+
+        unauth = parse_comment_response(401, json.dumps({"success": False, "message": "未登录"}))
+        self.assertEqual(unauth.status, "unauthorized")
+
+        err = parse_comment_response(400, json.dumps({"success": False, "message": "评论太频繁"}))
+        self.assertEqual(err.status, "error")
+        self.assertIn("频繁", err.message)
+
+    def test_extract_user_from_html(self) -> None:
+        payload = {
+            "pageType": "post",
+            "user": {
+                "member_id": 12345,
+                "member_name": "alice_ns",
+                "rank": 4,
+                "coin": 520,
+                "unViewedCount": 3,
+                "isAdmin": False,
+            },
+        }
+        b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        html_doc = f'<html><body><script id="temp-script" type="application/json">{b64}</script></body></html>'
+        user = extract_user_from_html(html_doc)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertEqual(user.member_id, 12345)
+        self.assertEqual(user.username, "alice_ns")
+        self.assertEqual(user.rank, 4)
+        self.assertEqual(user.coin, 520)
+        self.assertEqual(user.unread_count, 3)
+
+        guest_b64 = base64.b64encode(json.dumps({"user": None}).encode("utf-8")).decode("ascii")
+        guest_html = f'<script id="temp-script" type="application/json">{guest_b64}</script>'
+        self.assertIsNone(extract_user_from_html(guest_html))
+
+    def test_tui_slash_match_and_render(self) -> None:
+        cmds = match_slash_commands("/c")
+        names = [c.name for c in cmds]
+        self.assertIn("/checkin", names)
+        self.assertIn("/cat", names)
+        self.assertEqual(match_slash_commands("hello"), [])
+
+        app = NodeSeekTUI()
+        app.all_posts = [
+            PostSummary(
+                post_id=1147531,
+                title="测试帖子标题",
+                author="alice",
+                category="tech",
+                link="https://www.nodeseek.com/post-1147531-1",
+                pub_date="2026-12-22 14:37:52",
+                pub_timestamp=1797921472.0,
+                description="摘要内容",
+            )
+        ]
+        app._apply_filters()
+        app.login_status.logged_in = True
+        app.login_status.state = "logged_in"
+        app.login_status.user = UserProfile(member_id=1, username="alice", rank=4, coin=328)
+
+        # Render all views cleanly at width=90, height=24
+        hdr = app._render_header(90)
+        self.assertEqual(len(hdr), 3)
+        self.assertIn("alice", hdr[0])
+        self.assertIn("328", hdr[0])
+
+        list_lines = app._render_list_view(90, 14)
+        self.assertEqual(len(list_lines), 14)
+
+        app.current_post = PostDetail(
+            post_id=1147531,
+            page=1,
+            title="测试帖子标题",
+            author="alice",
+            category="tech",
+            link="https://www.nodeseek.com/post-1147531-1",
+            total_pages=2,
+            floors=[
+                PostFloor(floor="#0", author="alice", time_str="2026-12-22 14:37:52", content="主楼正文", is_op=True),
+                PostFloor(floor="#1", author="bob", time_str="2026-12-22 14:38:00", content="沙发评论", is_op=False),
+            ],
+        )
+        app.view = "post"
+        post_lines = app._render_post_view(90, 14)
+        self.assertEqual(len(post_lines), 14)
+        self.assertTrue(any("沙发评论" in ln for ln in app.post_rendered_lines))
+
+        app.input_text = "/ch"
+        app.cursor_pos = 3
+        popup = app._render_popup(90, match_slash_commands("/ch"))
+        self.assertTrue(any("/checkin" in ln for ln in popup))
+        inp_lines, col = app._render_input_box(90)
+        self.assertEqual(len(inp_lines), 3)
+        self.assertGreater(col, 4)
+
+    def test_theme_detection_and_light_readability(self) -> None:
+        self.assertEqual(parse_osc11_theme("\x1b]11;rgb:ffff/ffff/ffff\x07"), "light")
+        self.assertEqual(parse_osc11_theme("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"), "dark")
+        self.assertEqual(detect_env_theme({"COLORFGBG": "0;15"}), "light")
+        self.assertEqual(detect_env_theme({"COLORFGBG": "15;0"}), "dark")
+        self.assertIs(resolve_theme("auto", "light"), LIGHT_THEME)
+        self.assertIs(resolve_theme("auto", "dark"), DARK_THEME)
+        self.assertIs(resolve_theme("auto", None), ADAPTIVE_THEME)
+
+        # Verify light and adaptive themes NEVER emit bright-white foreground (\x1b[97m) for titles or body text
+        for mode in ("light", "auto"):
+            app = NodeSeekTUI(theme_override=mode)
+            app.all_posts = [
+                PostSummary(
+                    post_id=1,
+                    title="白底可见标题",
+                    author="alice",
+                    category="daily",
+                    link="https://www.nodeseek.com/post-1-1",
+                    pub_date="2026-12-22 14:00:00",
+                    pub_timestamp=1797921472.0,
+                    description="正文摘要",
+                )
+            ]
+            app._apply_filters()
+            list_out = "\n".join(app._render_list_view(90, 10))
+            self.assertNotIn("\x1b[97m", list_out)
+            app.current_post = PostDetail(
+                post_id=1,
+                page=1,
+                title="白底可见标题",
+                author="alice",
+                category="daily",
+                link="https://www.nodeseek.com/post-1-1",
+                floors=[PostFloor(floor="#0", author="alice", time_str="", content="白底可见正文", is_op=True)],
+            )
+            app.view = "post"
+            post_out = "\n".join(app._render_post_view(90, 10))
+            self.assertNotIn("\x1b[97m", post_out)
+            app.input_text = "测试输入"
+            app.cursor_pos = 4
+            inp_out = "\n".join(app._render_input_box(90)[0])
+            self.assertNotIn("\x1b[97m", inp_out)
+
+    def test_credit_parsing_and_account_dashboard(self) -> None:
+        raw_rows = [
+            [1, 500, "回帖奖励", "2026-12-22T07:23:53.000Z"],   # 2026-12-22 15:23:53 BJT
+            [5, 499, "发帖奖励", "2026-12-22T01:10:00.000Z"],   # 2026-12-22 09:10:00 BJT
+            [8, 494, "签到收益8个鸡腿", "2026-12-22T00:05:57.000Z"],  # 2026-12-22 08:05:57 BJT
+            [1, 486, "回帖奖励", "2026-12-21T16:05:00.000Z"],   # 2026-12-22 00:05:00 BJT (still today in UTC+8!)
+            [-5, 485, "内版发帖扣费", "2026-12-22T02:00:00.000Z"],
+            [1, 484, "回帖奖励", "2026-12-21T15:59:59.000Z"],   # 2026-12-21 23:59:59 BJT (yesterday!)
+        ]
+        entries = parse_credit_entries(raw_rows)
+        self.assertEqual(len(entries), 6)
+        self.assertEqual(entries[3].date_bjt, "2026-12-22")
+        self.assertEqual(entries[5].date_bjt, "2026-12-21")
+
+        user = UserProfile(member_id=10001, username="demo_user", rank=3, coin=500, stardust=10, n_post=12, n_comment=34)
+        dash = build_account_dashboard(user, entries, today_bjt="2026-12-22")
+        self.assertEqual(dash.today_gain, 15)  # 1 + 5 + 8 + 1
+        self.assertEqual(dash.today_spend, 5)
+        self.assertEqual(dash.today_net, 10)
+        self.assertTrue(dash.today_checked_in)
+        self.assertEqual(dash.today_checkin_gain, 8)
+        self.assertEqual(dash.today_posts, 1)
+        self.assertEqual(dash.today_post_gain, 5)
+        self.assertEqual(dash.today_comments, 2)
+        self.assertEqual(dash.today_comment_gain, 2)
+        self.assertEqual(len(dash.today_entries), 5)
+
+        app = NodeSeekTUI(theme_override="light")
+        app.dashboard = dash
+        app.view = "status"
+        rendered = "\n".join(app._render_status_view(96, 20))
+        self.assertIn("+15 鸡腿", rendered)
+        self.assertIn("1 篇", rendered)
+        self.assertIn("2 条", rendered)
+        self.assertIn("签到收益8个鸡腿", rendered)
+
+    def test_mouse_click_decoding_and_hitboxes(self) -> None:
+        self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<0;15;7M"), ("mouse_click", (15, 7)))
+        self.assertIsNone(KeyReader._map_escape_seq(b"\x1b[<0;15;7m"))  # release ignored
+        self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<2;10;5M"), ("mouse_right_click", (10, 5)))
+        self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<64;10;5M"), ("key", "WHEEL_UP"))
+
+        app = NodeSeekTUI(theme_override="light")
+        app.all_posts = [
+            PostSummary(post_id=101, title="第一篇", author="a", category="daily", link="", pub_date="", pub_timestamp=0.0),
+            PostSummary(post_id=102, title="第二篇", author="b", category="tech", link="", pub_date="", pub_timestamp=0.0),
+        ]
+        app._apply_filters()
+        app._hit_regions = []
+        app._render_header(100)
+        app._render_list_view(100, 14)
+
+        # Click row 7 (second post, index 1) -> selects index 1
+        app._handle_event("mouse_click", (20, 7))
+        self.assertEqual(app.selected_idx, 1)
+
+        # Test clicking floor #1 in post view -> fills "@bob #1 "
+        app.current_post = PostDetail(
+            post_id=102,
+            page=1,
+            title="第二篇",
+            author="b",
+            category="tech",
+            link="",
+            floors=[
+                PostFloor(floor="#0", author="b", time_str="", content="主楼", is_op=True),
+                PostFloor(floor="#1", author="bob", time_str="", content="测试回复", is_op=False),
+            ],
+        )
+        app.view = "post"
+        app._hit_regions = []
+        app._render_header(100)
+        app._render_post_view(100, 16)
+        floor1_region = next(r for r in app._hit_regions if r[3] == "post_floor" and r[4] == 1)
+        app._handle_event("mouse_click", (10, floor1_region[0]))
+        self.assertEqual(app.selected_floor_idx, 1)
+        self.assertEqual(app.input_text, "@bob #1 ")
+
+        # Right click returns to list view
+        app._handle_event("mouse_right_click", (10, 10))
+        self.assertEqual(app.view, "list")
+
+
+class TestAutoCheckinAndLogs(unittest.TestCase):
+    def test_unit_render_and_parse(self) -> None:
+        self.assertEqual(DEFAULT_AUTO_TIME, "00:00")
+        self.assertEqual(DEFAULT_RANDOM_DELAY_MINUTES, 30)
+        self.assertEqual(normalize_time_str("0:05"), "00:05")
+        self.assertEqual(normalize_delay_minutes("30"), 30)
+        with self.assertRaises(ValueError):
+            normalize_time_str("25:00")
+        with self.assertRaises(ValueError):
+            normalize_delay_minutes(-1)
+
+        tmr = render_timer_unit(time_str="00:00", random_delay_minutes=30)
+        self.assertIn("OnCalendar=*-*-* 00:00:00 Asia/Shanghai", tmr)
+        self.assertIn("RandomizedDelaySec=1800", tmr)
+        self.assertEqual(parse_timer_unit(tmr), ("00:00", 30, "Asia/Shanghai"))
+
+        svc = render_service_unit(["/usr/local/bin/nodeseek"], home_dir="/home/demo", mode="fixed")
+        self.assertIn("ExecStart=/usr/local/bin/nodeseek checkin --source auto --fixed", svc)
+        self.assertIn("SuccessExitStatus=0 2 3", svc)
+        self.assertEqual(parse_service_unit(svc), "fixed")
+
+    def test_total_log_size_cap(self) -> None:
+        self.assertEqual(MAX_TOTAL_LOG_BYTES, 20 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_p = Path(tmp) / "nodeseek.log"
+            hist_p = Path(tmp) / "checkin_history.json"
+            append_checkin_history({"status": "already", "message": "今天已完成签到"}, path=hist_p)
+            cap = 2048
+            for i in range(60):
+                append_cli_log(
+                    "auto-checkin",
+                    "already",
+                    f"第 {i:03d} 次记录：今天已完成签到，请勿重复操作",
+                    path=log_p,
+                    max_total_bytes=cap,
+                )
+                total = get_total_log_bytes(log_path=log_p, history_path=hist_p)
+                self.assertLessEqual(total, cap)
+            recent = read_cli_logs(lines=5, path=log_p)
+            self.assertTrue(any("059" in ln for ln in recent))
+            self.assertFalse(any("000" in ln for ln in recent))
+
+    def test_tui_autocheckin_view(self) -> None:
+        cmds = match_slash_commands("/au")
+        self.assertTrue(any(c.name == "/autocheckin" for c in cmds))
+
+        app = NodeSeekTUI(theme_override="light")
+        app.auto_checkin_status = AutoCheckinStatus(
+            supported=True,
+            scope="system",
+            enabled=True,
+            active=True,
+            installed=True,
+            time_str="00:00",
+            random_delay_minutes=30,
+            next_run="2026-12-23 00:14:22",
+            next_run_relative="7小时后",
+            log_path="/home/demo/.config/nodeseek-cli/nodeseek.log",
+            total_log_bytes=512,
+        )
+        app.auto_checkin_logs = ["2026-12-22 16:30:00 +0800 [auto-checkin] [already] 今天已完成签到"]
+        app.view = "autocheckin"
+        app._hit_regions = []
+        rendered = "\n".join(app._render_autocheckin_view(96, 20))
+        self.assertIn("已开启", rendered)
+        self.assertIn("00:00 + 0~30 分钟随机延迟", rendered)
+        self.assertIn("2026-12-23 00:14:22", rendered)
+        self.assertNotIn("\x1b[97m", rendered)
+        actions = {r[3] for r in app._hit_regions}
+        self.assertIn("autocheckin_toggle", actions)
+        self.assertIn("autocheckin_mode", actions)
+
+
+if __name__ == "__main__":
+    unittest.main()
