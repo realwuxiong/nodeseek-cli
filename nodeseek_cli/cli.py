@@ -71,6 +71,11 @@ from nodeseek_cli.ui import (
     render_post_detail,
     render_post_list,
 )
+from nodeseek_cli.updater import (
+    UpdateError,
+    check_for_updates,
+    perform_update,
+)
 
 
 def _filter_posts(
@@ -581,6 +586,59 @@ def cmd_auto_checkin(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    check_only = bool(getattr(args, "check", False))
+    force = bool(getattr(args, "force", False))
+    as_json = bool(getattr(args, "json", False))
+
+    if check_only:
+        try:
+            info = check_for_updates(cfg=cfg, use_cache=False, timeout=args.timeout)
+        except UpdateError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"检查更新失败: {exc}", Style.RED), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(info.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        print(paint("NodeSeek CLI 版本更新检查", Style.BOLD, Style.CYAN))
+        print(paint("─" * 52, Style.GRAY))
+        print(f"  当前版本  : {info.current_label()}")
+        print(f"  最新版本  : {info.latest_label()}")
+        if info.latest_commit_message:
+            print(f"  最新提交  : {info.latest_commit_message}")
+        print(f"  安装目录  : {info.install_dir} ({info.install_method})")
+        if info.has_update:
+            print(paint("  状态      : ▲ 发现新版本，运行 `nodeseek update` 即可一键更新", Style.YELLOW, Style.BOLD))
+        else:
+            print(paint("  状态      : ✓ 当前已是最新版本", Style.GREEN))
+        return 0
+
+    try:
+        updated, msg, info = perform_update(cfg=cfg, force=force, timeout=max(20, args.timeout))
+    except UpdateError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "updated": False, "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"更新失败: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps({"ok": True, "updated": updated, "message": msg, **info.to_dict()}, ensure_ascii=False, indent=2))
+        return 0
+
+    if updated:
+        print(paint(f"✓ {msg}", Style.GREEN, Style.BOLD))
+        if info.latest_commit_message:
+            print(f"  最新提交: {info.latest_commit_message}")
+    else:
+        print(paint(f"✓ {msg}", Style.GREEN))
+    return 0
+
+
 def cmd_categories(args: argparse.Namespace) -> int:
     cfg = load_config()
     client = NodeSeekClient(cfg, timeout=args.timeout)
@@ -1055,6 +1113,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_auto_run = auto_sub.add_parser("run", help="立即手动触发一次后台签到任务")
     p_auto_run.set_defaults(func=cmd_auto_checkin, auto_action="run")
+
+    # update / upgrade
+    p_upd = sub.add_parser("update", aliases=["upgrade"], help="检查并一键更新 nodeseek-cli 到最新版本")
+    p_upd.add_argument("-c", "--check", action="store_true", help="仅检查是否有新版本，不执行更新")
+    p_upd.add_argument("-f", "--force", action="store_true", help="强制覆盖更新（即使版本相同或有本地改动）")
+    p_upd.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_upd.set_defaults(func=cmd_update)
 
     # browse / tui
     p_browse = sub.add_parser("browse", aliases=["tui", "i"], help="全屏交互式看帖、评论与签到界面")

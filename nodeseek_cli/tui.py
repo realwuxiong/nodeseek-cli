@@ -63,6 +63,12 @@ from nodeseek_cli.parsers import (
     sort_label,
 )
 from nodeseek_cli.ui import char_width, display_width, pad_display, truncate_display
+from nodeseek_cli.updater import (
+    UpdateError,
+    UpdateInfo,
+    check_for_updates,
+    perform_update,
+)
 
 
 # ANSI Styling & Adaptive Light/Dark Theme Palettes
@@ -278,6 +284,7 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/theme", "/theme [light|dark|auto]", "切换界面配色（白底用 light，黑底用 dark，自动检测用 auto）", aliases=("/t",)),
     SlashCommand("/mouse", "/mouse", "开关鼠标点击与滚轮捕获（关闭后可直接拖选复制文字）", aliases=("/m",)),
     SlashCommand("/history", "/history", "查看本地签到历史记录"),
+    SlashCommand("/update", "/update [now]", "检查版本更新（/update now 一键更新到最新版）", aliases=("/upgrade",)),
     SlashCommand("/back", "/back", "从帖子详情返回首页列表", aliases=("/b",)),
     SlashCommand("/logout", "/logout", "退出并清除本地保存的 Cookie"),
     SlashCommand("/help", "/help", "显示快捷键与全部命令帮助", aliases=("/h",)),
@@ -591,6 +598,7 @@ class NodeSeekTUI:
         self.status_scroll: int = 0
         self.auto_checkin_status: AutoCheckinStatus | None = None
         self.auto_checkin_logs: list[str] = []
+        self.update_info: UpdateInfo | None = None
 
         # Input box state
         self.input_text: str = ""
@@ -865,6 +873,65 @@ class NodeSeekTUI:
                 self._set_status(f"打开帖子失败: {exc}", "err")
 
         self._run_async(f"正在加载帖子 #{post_id} 第 {page} 页...", task)
+
+    def check_update_async(self, *, silent: bool = False) -> None:
+        if silent:
+            def bg_task() -> None:
+                try:
+                    info = check_for_updates(cfg=self.cfg, use_cache=True, timeout=6)
+                except Exception:
+                    return
+                with self._lock:
+                    self.update_info = info
+                    if info.has_update and self.status_level != "err":
+                        self.status_msg = f"发现新版本 {info.latest_label()}（输入 /update now 一键更新）"
+                        self.status_level = "warn"
+                        self._dirty = True
+
+            threading.Thread(target=bg_task, daemon=True).start()
+            return
+
+        def task() -> None:
+            try:
+                info = check_for_updates(cfg=self.cfg, use_cache=False, timeout=self.timeout)
+                with self._lock:
+                    self.update_info = info
+                    if info.has_update:
+                        msg_part = f"（{info.latest_commit_message}）" if info.latest_commit_message else ""
+                        self.status_msg = (
+                            f"发现新版本 {info.latest_label()}{msg_part}，输入 /update now 一键更新"
+                        )
+                        self.status_level = "warn"
+                    else:
+                        self.status_msg = f"当前已是最新版本 {info.current_label()}"
+                        self.status_level = "ok"
+                    self._dirty = True
+            except UpdateError as exc:
+                self._set_status(f"检查更新失败: {exc}", "err")
+
+        self._run_async("正在检查 GitHub 最新版本...", task)
+
+    def apply_update_async(self, *, force: bool = False) -> None:
+        def task() -> None:
+            try:
+                updated, msg, info = perform_update(
+                    cfg=self.cfg,
+                    force=force,
+                    timeout=max(20, self.timeout),
+                )
+                with self._lock:
+                    self.update_info = info
+                    if updated:
+                        self.status_msg = f"{msg}（请退出并重新运行 nodeseek 以加载新版本）"
+                        self.status_level = "ok"
+                    else:
+                        self.status_msg = msg
+                        self.status_level = "info"
+                    self._dirty = True
+            except UpdateError as exc:
+                self._set_status(f"更新失败: {exc}", "err")
+
+        self._run_async("正在拉取并更新 nodeseek-cli...", task)
 
     def load_auto_checkin_async(self, *, open_view: bool = False) -> None:
         if open_view:
@@ -1254,6 +1321,20 @@ class NodeSeekTUI:
             if self.view not in ("help", "history", "login", "status", "autocheckin"):
                 self.prev_view = self.view
             self.view = "history"
+            return
+
+        if cmd in ("/update", "/upgrade"):
+            low = arg.lower().strip()
+            if not low or low in ("check", "status", "检查"):
+                self.check_update_async(silent=False)
+                return
+            if low in ("now", "apply", "yes", "y", "更新", "立即更新"):
+                self.apply_update_async(force=False)
+                return
+            if low in ("force", "--force", "强制"):
+                self.apply_update_async(force=True)
+                return
+            self._set_status("用法: /update（检查更新） | /update now（一键更新） | /update force（强制覆盖）", "warn")
             return
 
         if cmd in ("/status", "/me", "/whoami", "/credit"):
@@ -2657,6 +2738,7 @@ class NodeSeekTUI:
             sys.stdout.flush()
 
             self.load_list_async(page=1)
+            self.check_update_async(silent=True)
             self._render_frame()
 
             last_spin = time.monotonic()

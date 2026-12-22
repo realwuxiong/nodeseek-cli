@@ -11,7 +11,30 @@
   - **方向键浏览**：`↑`/`↓`（及鼠标滚轮）选帖或滚动评论，`←`/`→` 首页切板块、帖子页翻评论页，`PgUp`/`PgDn` 或 `/next`、`/prev`、`/page` 跨页翻看，`Enter` 打开帖子或直接发表评论，`Tab` 自动补全命令或在帖子页选中楼层快速 `@回复`
 - **看帖子 & 看评论 & 发评论**：支持查看主楼及全部评论楼层、多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）
 - **每日签到 & 后台定时自动签到**：支持 `/checkin`（随机鸡腿）与 `/checkin fixed`（固定 5 鸡腿）；支持基于 `systemd timer` 的零常驻后台定时自动签到（默认每天北京时间 `00:00` + `0~30` 分钟随机延迟），TUI 内支持 `/autocheckin` 快捷查看与一键开关，所有本地日志总大小严格限制在 20 MB 以内
-- **命令行子命令模式**：同样保留 `list` / `post` / `comment` / `checkin` / `auto-checkin` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
+- **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
+- **命令行子命令模式**：同样保留 `list` / `post` / `comment` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
+
+## 一键安装
+
+需要 Python 3.10+，无需安装任何第三方依赖包：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash
+```
+
+或使用 `wget`：
+
+```bash
+wget -qO- https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash
+```
+
+升级与卸载：
+
+```bash
+nodeseek update --check                                                                          # 检查是否有新版本
+nodeseek update                                                                                  # 一键更新到最新版本
+curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall  # 卸载（保留本地配置）
+```
 
 ## 快速开始
 
@@ -45,6 +68,7 @@ nodeseek
 | `/theme [light\|dark\|auto]` | 切换白底/黑底/自动检测主题 |
 | `/refresh` | 刷新当前列表或帖子评论 |
 | `/history` | 查看本地签到记录 |
+| `/update [now]` | 检查版本更新（`/update now` 一键更新到最新版） |
 | `/back` | 返回首页帖子列表 |
 | `/logout` | 清除本地 Cookie |
 | `/help` | 查看快捷键与命令帮助 |
@@ -71,5 +95,7 @@ nodeseek auto-checkin enable       # 开启后台定时自动签到（默认每�
 nodeseek auto-checkin status       # 查看后台自动签到状态、下次执行时间与日志占用
 nodeseek auto-checkin logs         # 查看本地签到日志（总日志限制 20MB）
 nodeseek auto-checkin disable      # 关闭并移除后台定时任务
+nodeseek update --check            # 检查是否有新版本
+nodeseek update                    # 一键更新到最新版本
 nodeseek watch -c trade -k 绿云    # 监控新帖
 ```

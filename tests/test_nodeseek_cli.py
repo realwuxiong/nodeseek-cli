@@ -61,6 +61,12 @@ from nodeseek_cli.tui import (
     resolve_theme,
 )
 from nodeseek_cli.ui import display_width, pad_display, truncate_display
+from nodeseek_cli.updater import (
+    UpdateInfo,
+    extract_version_from_init,
+    is_newer_version,
+    parse_version_tuple,
+)
 
 
 SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -592,6 +598,30 @@ class TestAutoCheckinAndLogs(unittest.TestCase):
         actions = {r[3] for r in app._hit_regions}
         self.assertIn("autocheckin_toggle", actions)
         self.assertIn("autocheckin_mode", actions)
+
+
+class TestUpdater(unittest.TestCase):
+    def test_version_parsing_and_comparison(self) -> None:
+        self.assertEqual(parse_version_tuple("0.1.0"), (0, 1, 0))
+        self.assertEqual(parse_version_tuple("v1.2.10"), (1, 2, 10))
+        self.assertTrue(is_newer_version("0.1.1", "0.1.0"))
+        self.assertTrue(is_newer_version("0.2", "0.1.9"))
+        self.assertFalse(is_newer_version("0.1.0", "0.1.0"))
+        self.assertFalse(is_newer_version("0.0.9", "0.1.0"))
+        self.assertEqual(extract_version_from_init('__version__ = "0.2.3"\n'), "0.2.3")
+
+        info = UpdateInfo(
+            current_version="0.1.0",
+            latest_version="0.2.0",
+            current_commit="1234567abcdef",
+            latest_commit="89abcde012345",
+            has_update=True,
+        )
+        self.assertEqual(info.current_label(), "v0.1.0 (1234567)")
+        self.assertEqual(info.latest_label(), "v0.2.0 (89abcde)")
+
+        cmds = match_slash_commands("/up")
+        self.assertTrue(any(c.name == "/update" for c in cmds))
 
 
 if __name__ == "__main__":
