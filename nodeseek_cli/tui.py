@@ -60,6 +60,7 @@ from nodeseek_cli.images import (
     encode_image_for_protocol,
     encode_image_with_metrics,
     fetch_image,
+    has_pillow,
     parse_image_probe_reply,
     protocol_display_name,
     terminal_probe_sequences,
@@ -2501,8 +2502,9 @@ class NodeSeekTUI:
                     self.open_image_viewer(int(cleaned_idx))
                     return
             eff = self._effective_image_protocol()
+            pil_state = "Pillow 已启用" if has_pillow() else "Pillow 未安装"
             self._set_status(
-                f"当前图片协议: {self.image_protocol_mode}（生效: {protocol_display_name(eff)}）· "
+                f"当前图片协议: {self.image_protocol_mode}（生效: {protocol_display_name(eff)} · {pil_state}）· "
                 "用法: /img <编号> 或 /img auto|kitty|iterm2|sixel|off",
                 "info",
             )
