@@ -557,9 +557,23 @@ class TestCommentUserAndTUI(unittest.TestCase):
         app.view = "status"
         rendered = "\n".join(app._render_status_view(96, 20))
         self.assertIn("+15 鸡腿", rendered)
-        self.assertIn("1 篇", rendered)
-        self.assertIn("2 条", rendered)
+        self.assertIn("1/4 篇", rendered)
+        self.assertIn("+5/20 鸡腿", rendered)
+        self.assertIn("2/20 条", rendered)
+        self.assertIn("+2/20 鸡腿", rendered)
         self.assertIn("签到收益8个鸡腿", rendered)
+
+        # Maxed-out daily reward cap displays ✓已达上限 badge
+        dash_full = build_account_dashboard(user, entries, today_bjt="2026-12-22")
+        dash_full.today_posts = 4
+        dash_full.today_post_gain = 20
+        dash_full.today_comments = 20
+        dash_full.today_comment_gain = 20
+        app.dashboard = dash_full
+        rendered_full = "\n".join(app._render_status_view(96, 20))
+        self.assertIn("4/4 篇", rendered_full)
+        self.assertIn("20/20 条", rendered_full)
+        self.assertIn("✓已达上限", rendered_full)
 
     def test_mouse_click_decoding_and_hitboxes(self) -> None:
         self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<0;15;7M"), ("mouse_click", (15, 7)))

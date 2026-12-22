@@ -488,6 +488,12 @@ class CreditEntry:
         return asdict(self)
 
 
+DAILY_POST_REWARD_LIMIT = 4       # 每日发帖有奖上限：4 篇（每篇 +5 鸡腿）
+DAILY_POST_COIN_LIMIT = 20        # 每日发帖鸡腿上限：20 鸡腿
+DAILY_COMMENT_REWARD_LIMIT = 20   # 每日评论有奖上限：20 条（每条 +1 鸡腿）
+DAILY_COMMENT_COIN_LIMIT = 20     # 每日评论鸡腿上限：20 鸡腿
+
+
 @dataclass
 class AccountDashboard:
     user: UserProfile
@@ -502,6 +508,10 @@ class AccountDashboard:
     today_checked_in: bool = False
     today_checkin_gain: int = 0
     today_other_gain: int = 0
+    post_reward_limit: int = DAILY_POST_REWARD_LIMIT
+    post_coin_limit: int = DAILY_POST_COIN_LIMIT
+    comment_reward_limit: int = DAILY_COMMENT_REWARD_LIMIT
+    comment_coin_limit: int = DAILY_COMMENT_COIN_LIMIT
     today_entries: list[CreditEntry] = field(default_factory=list)
     recent_entries: list[CreditEntry] = field(default_factory=list)
 
@@ -516,6 +526,10 @@ class AccountDashboard:
             "today_post_gain": self.today_post_gain,
             "today_comments": self.today_comments,
             "today_comment_gain": self.today_comment_gain,
+            "post_reward_limit": self.post_reward_limit,
+            "post_coin_limit": self.post_coin_limit,
+            "comment_reward_limit": self.comment_reward_limit,
+            "comment_coin_limit": self.comment_coin_limit,
             "today_checked_in": self.today_checked_in,
             "today_checkin_gain": self.today_checkin_gain,
             "today_other_gain": self.today_other_gain,

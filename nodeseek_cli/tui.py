@@ -4145,9 +4145,21 @@ class NodeSeekTUI:
             # Register clickable jump when visible (adjusted if scroll == 0)
             if self.status_scroll == 0 and auto_row < 4 + h:
                 self._hit_regions.append((auto_row, 5, w - 2, "open_autocheckin", None))
+        post_full = d.today_post_gain >= d.post_coin_limit or d.today_posts >= d.post_reward_limit
+        post_col = t.green if post_full else t.accent
+        post_tag = f"  {t.green}{BOLD}✓已达上限{RESET}" if post_full else ""
+
+        cmt_full = d.today_comment_gain >= d.comment_coin_limit or d.today_comments >= d.comment_reward_limit
+        cmt_col = t.green if cmt_full else t.blue
+        cmt_tag = f"  {t.green}{BOLD}✓已达上限{RESET}" if cmt_full else ""
+
         lines.append(
-            f"    今日发帖     : {t.accent}{BOLD}{d.today_posts} 篇{RESET} {t.muted}(+{d.today_post_gain} 鸡腿){RESET}"
-            f"      今日评论 : {t.blue}{BOLD}{d.today_comments} 条{RESET} {t.muted}(+{d.today_comment_gain} 鸡腿){RESET}"
+            f"    今日发帖     : {post_col}{BOLD}{d.today_posts}/{d.post_reward_limit} 篇{RESET}"
+            f" {t.muted}(+{d.today_post_gain}/{d.post_coin_limit} 鸡腿){RESET}{post_tag}"
+        )
+        lines.append(
+            f"    今日评论     : {cmt_col}{BOLD}{d.today_comments}/{d.comment_reward_limit} 条{RESET}"
+            f" {t.muted}(+{d.today_comment_gain}/{d.comment_coin_limit} 鸡腿){RESET}{cmt_tag}"
         )
         if d.today_other_gain:
             lines.append(f"    今日其他收益 : {t.magenta}{BOLD}+{d.today_other_gain} 鸡腿{RESET}")

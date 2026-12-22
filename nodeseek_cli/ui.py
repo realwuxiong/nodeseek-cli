@@ -387,13 +387,17 @@ def render_account_dashboard(dash: AccountDashboard, *, max_entries: int = 20) -
         f"（净变动 {net_sign}{dash.today_net}{spend_str}）"
     )
     lines.append(f"  今日签到     : {checkin_str}")
+    post_full = dash.today_post_gain >= dash.post_coin_limit or dash.today_posts >= dash.post_reward_limit
+    post_tag = f" {paint('✓已达上限', Style.GREEN, Style.BOLD)}" if post_full else ""
+    cmt_full = dash.today_comment_gain >= dash.comment_coin_limit or dash.today_comments >= dash.comment_reward_limit
+    cmt_tag = f" {paint('✓已达上限', Style.GREEN, Style.BOLD)}" if cmt_full else ""
     lines.append(
-        f"  今日发帖     : {paint(f'{dash.today_posts} 篇', Style.CYAN, Style.BOLD)}"
-        f"（+{dash.today_post_gain} 鸡腿）"
+        f"  今日发帖     : {paint(f'{dash.today_posts}/{dash.post_reward_limit} 篇', Style.GREEN if post_full else Style.CYAN, Style.BOLD)}"
+        f"（+{dash.today_post_gain}/{dash.post_coin_limit} 鸡腿）{post_tag}"
     )
     lines.append(
-        f"  今日评论     : {paint(f'{dash.today_comments} 条', Style.BLUE, Style.BOLD)}"
-        f"（+{dash.today_comment_gain} 鸡腿）"
+        f"  今日评论     : {paint(f'{dash.today_comments}/{dash.comment_reward_limit} 条', Style.GREEN if cmt_full else Style.BLUE, Style.BOLD)}"
+        f"（+{dash.today_comment_gain}/{dash.comment_coin_limit} 鸡腿）{cmt_tag}"
     )
     if dash.today_other_gain:
         lines.append(f"  今日其他收益 : {paint(f'+{dash.today_other_gain} 鸡腿', Style.MAGENTA)}")
