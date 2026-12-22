@@ -357,7 +357,8 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/mouse", "/mouse", "开关鼠标点击与滚轮捕获（关闭后可直接拖选复制文字）", aliases=("/m",)),
     SlashCommand("/history", "/history", "查看本地签到历史记录"),
     SlashCommand("/update", "/update [now]", "检查版本更新（/update now 一键更新到最新版）", aliases=("/upgrade",)),
-    SlashCommand("/back", "/back", "从帖子详情返回首页列表", aliases=("/b",)),
+    SlashCommand("/back", "/back", "返回上一级页面", aliases=("/b",)),
+    SlashCommand("/home", "/home [all]", "一键直接回到主页帖子列表（加 all 重置分类与搜索回第 1 页）", aliases=("/index", "/main", "/首页")),
     SlashCommand("/logout", "/logout", "退出并清除本地保存的 Cookie"),
     SlashCommand("/help", "/help", "显示快捷键与全部命令帮助", aliases=("/h",)),
     SlashCommand("/exit", "/exit | /quit", "退出 NodeSeek CLI", aliases=("/quit", "/q")),
@@ -373,6 +374,7 @@ COMPOSE_SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/undo", "/undo", "删除正文最后一行", aliases=("/del",)),
     SlashCommand("/clear", "/clear", "清空当前标题与正文草稿", aliases=("/reset",)),
     SlashCommand("/back", "/back", "返回上一页面（草稿保留）", aliases=("/b",)),
+    SlashCommand("/home", "/home", "一键直接回到主页帖子列表（草稿保留）", aliases=("/index", "/main", "/首页")),
 ]
 
 
@@ -2323,6 +2325,11 @@ class NodeSeekTUI:
                 self.cursor_pos = 0
                 self._running = False
                 return
+            if raw.lower() in ("/home", "/index", "/main", "/首页"):
+                self.input_text = ""
+                self.cursor_pos = 0
+                self._go_home()
+                return
             if raw.lower() in ("/back", "/cancel", "/q"):
                 self.input_text = ""
                 self.cursor_pos = 0
@@ -2648,16 +2655,22 @@ class NodeSeekTUI:
             self.view = "help"
             return
 
+        if cmd in ("/home", "/index", "/main", "/首页"):
+            reset_all = arg.lower() in ("all", "reset", "clear", "全部")
+            self._go_home(reset_filter=reset_all)
+            return
+
         if cmd in ("/back", "/b"):
-            if self.view == "message_thread":
-                self.view = "notifications"
+            self._navigate_back()
+            if self.view == "notifications":
                 self._set_status("已返回通知中心", "info")
-            elif self.view == "post" and self._post_return_view == "notifications":
-                self.view = "notifications"
-                self._post_return_view = "list"
-                self._set_status("已返回通知中心", "info")
+            elif self.view == "user_space":
+                self._set_status("已返回用户主页", "info")
+            elif self.view == "status":
+                self._set_status("已返回账号状态", "info")
+            elif self.view == "post":
+                self._set_status("已返回帖子详情", "info")
             else:
-                self.view = "list"
                 self._set_status("已返回帖子列表", "info")
             return
 
@@ -3234,6 +3247,26 @@ class NodeSeekTUI:
                     self._dirty = True
 
         self._run_async(f"正在加载图片 #{img.index} ({img.label()})...", task)
+
+    def _go_home(self, *, reset_filter: bool = False) -> None:
+        """Jump straight back to the homepage post list from any view."""
+        if self.view in ("image_viewer", "post"):
+            self._clear_graphics_next_frame = True
+        self.image_viewer_payload = ""
+        self.prev_view = "list"
+        self._post_return_view = "list"
+        self.user_space_return_view = "list"
+        self.selected_floor_idx = -1
+        self.view = "list"
+        if reset_filter:
+            self.tab_index = 0
+            self.search_keyword = ""
+            self.load_list_async(page=1, reset_cursor=True)
+            self._set_status("已回到主页（全部板块 · 第 1 页）", "ok")
+        elif not self.posts:
+            self.load_list_async(page=1, reset_cursor=True)
+        else:
+            self._set_status("已回到主页列表", "info")
 
     def _navigate_back(self) -> None:
         if self.view == "image_viewer":

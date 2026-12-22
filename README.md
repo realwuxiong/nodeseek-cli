@@ -81,7 +81,8 @@ nodeseek
 | `/refresh` | 刷新当前列表或帖子评论 |
 | `/history` | 查看本地签到记录 |
 | `/update [now]` | 检查版本更新（`/update now` 一键更新到最新版） |
-| `/back` | 返回首页帖子列表 |
+| `/back` | 返回上一级页面 |
+| `/home [all]` | 一键直接回到主页列表（加 `all` 重置分类与搜索回第 1 页） |
 | `/logout` | 清除本地 Cookie |
 | `/help` | 查看快捷键与命令帮助 |
 | `/exit` / `/quit` | 退出（首页也可直接输入 `exit`） |

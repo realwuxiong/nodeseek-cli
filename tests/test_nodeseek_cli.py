@@ -1731,6 +1731,18 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         self.assertIn("#12", body_cmts)
         self.assertIn("前排支持", body_cmts)
 
+        # /home jumps straight back to list view from nested views (user_space / post / status / login)
+        self.assertTrue(any(c.name == "/home" for c in match_slash_commands("/ho")))
+        app.view = "user_space"
+        app.user_space_return_view = "status"
+        app._handle_slash_command("/home")
+        self.assertEqual(app.view, "list")
+        app.view = "login"
+        app.input_text = "/home"
+        app.cursor_pos = 5
+        app._execute_input()
+        self.assertEqual(app.view, "list")
+
         # CLI render_user_space
         from nodeseek_cli.ui import render_user_space
         cli_p = render_user_space(app.user_space_profile, uid=56346, tab="posts", discussions=app.user_space_posts)
