@@ -1,6 +1,6 @@
 # nodeseek-cli
 
-轻量级、零第三方依赖（纯 Python 3 标准库）的 NodeSeek 论坛命令行 & 全屏交互工具（Codex / Antigravity 风格）。
+轻量级、零第三方依赖（纯 Python 3 标准库）的 NodeSeek 论坛命令行 & 全屏交互工具（支持鼠标单击）。
 
 ## 核心特性
 
