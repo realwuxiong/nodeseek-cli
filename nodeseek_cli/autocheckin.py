@@ -515,10 +515,10 @@ def enable_auto_checkin(
 
 
 def disable_auto_checkin(*, cfg: Config | None = None) -> AutoCheckinStatus:
-    """Disable and clean up systemd timer & service unit files."""
+    """Disable and clean up systemd timer, service unit files, and persistent stamp file."""
     if cfg is None:
         cfg = load_config()
-    _, unit_dir, sc = _systemd_scope()
+    scope, unit_dir, sc = _systemd_scope()
     supported, err_msg = _systemd_available(sc)
     if not supported:
         raise AutoCheckinError(err_msg)
@@ -526,7 +526,14 @@ def disable_auto_checkin(*, cfg: Config | None = None) -> AutoCheckinStatus:
     _run_cmd([*sc, "disable", "--now", TIMER_UNIT])
     svc_path = unit_dir / SERVICE_UNIT
     tmr_path = unit_dir / TIMER_UNIT
-    for p in (tmr_path, svc_path):
+    if scope == "system":
+        stamp_path = Path("/var/lib/systemd/timers") / f"stamp-{TIMER_UNIT}"
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        data_base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+        stamp_path = data_base / "systemd" / "timers" / f"stamp-{TIMER_UNIT}"
+
+    for p in (tmr_path, svc_path, stamp_path):
         try:
             if p.exists():
                 p.unlink()

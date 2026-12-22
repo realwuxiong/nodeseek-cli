@@ -3,10 +3,16 @@ set -euo pipefail
 
 REPO="${NODESEEK_REPO:-realwuxiong/nodeseek-cli}"
 BRANCH="${NODESEEK_BRANCH:-master}"
+STANDALONE_PY_VER="${NODESEEK_PYTHON_VER:-3.12.16}"
+STANDALONE_PY_TAG="${NODESEEK_PYTHON_TAG:-20261215}"
+
 UNINSTALL=0
 PURGE=0
+FORCE_STANDALONE_PY=0
 CUSTOM_INSTALL_DIR=""
 CUSTOM_BIN_DIR=""
+PYTHON_BIN=""
+INSTALLED_METHOD=""
 
 info()  { printf "\033[1;36m==>\033[0m %s\n" "$*"; }
 ok()    { printf "\033[1;32m✓\033[0m %s\n" "$*"; }
@@ -22,12 +28,13 @@ NodeSeek CLI 一键安装 / 升级 / 卸载脚本
   curl -fsSL https://raw.githubusercontent.com/${REPO}/${BRANCH}/install.sh | bash -s -- [选项]
 
 选项:
-  --dir <路径>       指定安装目录（root 默认 /opt/nodeseek-cli，普通用户默认 ~/.local/share/nodeseek-cli）
-  --bin-dir <路径>   指定可执行命令目录（root 默认 /usr/local/bin，普通用户默认 ~/.local/bin）
-  --branch <分支>    指定安装分支（默认 ${BRANCH}）
-  --uninstall        卸载 nodeseek-cli（保留本地 Cookie 与日志）
-  --purge            配合 --uninstall，同时删除本地配置、Cookie 与日志
-  -h, --help         显示帮助
+  --dir <路径>          指定安装目录（root 默认 /opt/nodeseek-cli，普通用户默认 ~/.local/share/nodeseek-cli）
+  --bin-dir <路径>      指定可执行命令目录（root 默认 /usr/local/bin，普通用户默认 ~/.local/bin）
+  --branch <分支>       指定安装分支（默认 ${BRANCH}）
+  --standalone-python   强制使用隔离便携版 Python（不修改系统 Python）
+  --uninstall           卸载 nodeseek-cli（停用并清理定时任务，保留本地 Cookie 与日志）
+  --purge               配合 --uninstall，同时彻底删除本地配置、Cookie、日志与缓存
+  -h, --help            显示帮助
 EOF
 }
 
@@ -44,6 +51,10 @@ while [[ $# -gt 0 ]]; do
         --branch)
             BRANCH="${2:-master}"
             shift 2
+            ;;
+        --standalone-python)
+            FORCE_STANDALONE_PY=1
+            shift
             ;;
         --uninstall)
             UNINSTALL=1
@@ -97,19 +108,6 @@ detect_default_dirs() {
     BIN_DIR="${CUSTOM_BIN_DIR:-$DEFAULT_BIN_DIR}"
 }
 
-check_python() {
-    if ! command -v python3 >/dev/null 2>&1; then
-        err "未检测到 python3，请先安装 Python 3.10 或更高版本。"
-        exit 1
-    fi
-    if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-        local ver
-        ver="$(python3 --version 2>&1 || true)"
-        err "Python 版本过低（当前: ${ver}），需要 Python 3.10+。"
-        exit 1
-    fi
-}
-
 download_file() {
     local url="$1"
     local out="$2"
@@ -117,17 +115,225 @@ download_file() {
         curl -fsSL "$url" -o "$out"
     elif command -v wget >/dev/null 2>&1; then
         wget -qO "$out" "$url"
-    else
+    elif command -v python3 >/dev/null 2>&1; then
         python3 -c 'import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$url" "$out"
+    else
+        err "未找到 curl / wget，无法下载文件: $url"
+        return 1
+    fi
+}
+
+is_python_310_plus() {
+    local py="$1"
+    [[ -n "$py" && -x "$py" ]] || return 1
+    "$py" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+find_existing_python() {
+    local cand path
+    # Prefer existing isolated portable Python if already installed
+    if is_python_310_plus "${INSTALL_DIR}/.python/bin/python3"; then
+        PYTHON_BIN="${INSTALL_DIR}/.python/bin/python3"
+        return 0
+    fi
+    if [[ "$FORCE_STANDALONE_PY" -eq 1 ]]; then
+        return 1
+    fi
+    # Scan system Python candidates (3.13 -> 3.10 -> default python3)
+    for cand in python3 python3.13 python3.12 python3.11 python3.10; do
+        path="$(command -v "$cand" 2>/dev/null || true)"
+        if [[ -n "$path" ]] && is_python_310_plus "$path"; then
+            PYTHON_BIN="$path"
+            return 0
+        fi
+    done
+    # Also check common Homebrew / local paths
+    for path in /opt/homebrew/bin/python3 /usr/local/bin/python3.12 /usr/local/bin/python3.11 /usr/local/bin/python3.10; do
+        if is_python_310_plus "$path"; then
+            PYTHON_BIN="$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+try_install_system_python() {
+    local sudo_cmd=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if command -v brew >/dev/null 2>&1; then
+            info "尝试通过 Homebrew 安装 python3 ..."
+            brew install python@3.12 >/dev/null 2>&1 || brew install python3 >/dev/null 2>&1 || return 1
+            return 0
+        fi
+        if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+            sudo_cmd="sudo"
+        else
+            return 1
+        fi
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then
+        info "尝试通过 apt-get 安装 python3 ..."
+        $sudo_cmd apt-get update -qq >/dev/null 2>&1 || true
+        $sudo_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1 || return 1
+    elif command -v dnf >/dev/null 2>&1; then
+        info "尝试通过 dnf 安装 python3 ..."
+        $sudo_cmd dnf install -y -q python3 >/dev/null 2>&1 || return 1
+    elif command -v yum >/dev/null 2>&1; then
+        info "尝试通过 yum 安装 python3 ..."
+        $sudo_cmd yum install -y -q python3 >/dev/null 2>&1 || return 1
+    elif command -v apk >/dev/null 2>&1; then
+        info "尝试通过 apk 安装 python3 ..."
+        $sudo_cmd apk add --no-cache python3 >/dev/null 2>&1 || return 1
+    elif command -v pacman >/dev/null 2>&1; then
+        info "尝试通过 pacman 安装 python ..."
+        $sudo_cmd pacman -Sy --noconfirm --needed python >/dev/null 2>&1 || return 1
+    elif command -v zypper >/dev/null 2>&1; then
+        info "尝试通过 zypper 安装 python3 ..."
+        $sudo_cmd zypper --non-interactive install python3 >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+    return 0
+}
+
+detect_standalone_triple() {
+    local os arch libc
+    os="$(uname -s)"
+    arch="$(uname -m)"
+
+    case "$arch" in
+        x86_64|amd64) arch="x86_64" ;;
+        aarch64|arm64) arch="aarch64" ;;
+        *) return 1 ;;
+    esac
+
+    case "$os" in
+        Linux)
+            libc="gnu"
+            if [[ -f /etc/alpine-release ]] || (ldd --version 2>&1 | grep -qi musl); then
+                libc="musl"
+            fi
+            echo "${arch}-unknown-linux-${libc}"
+            ;;
+        Darwin)
+            echo "${arch}-apple-darwin"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+install_standalone_python() {
+    local triple
+    triple="$(detect_standalone_triple)" || {
+        err "当前架构 ($(uname -s)/$(uname -m)) 暂不支持自动下载便携版 Python，请手动安装 Python 3.10+ 后重试。"
+        return 1
+    }
+
+    local filename="cpython-${STANDALONE_PY_VER}+${STANDALONE_PY_TAG}-${triple}-install_only_stripped.tar.gz"
+    local url="https://github.com/astral-sh/python-build-standalone/releases/download/${STANDALONE_PY_TAG}/cpython-${STANDALONE_PY_VER}%2B${STANDALONE_PY_TAG}-${triple}-install_only_stripped.tar.gz"
+    local py_dir="${INSTALL_DIR}/.python"
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+
+    info "未找到系统 Python 3.10+，正在安装隔离便携版 Python ${STANDALONE_PY_VER} 到 ${py_dir}（不影响系统 Python）..."
+    if ! download_file "$url" "$tmp_dir/${filename}"; then
+        rm -rf "$tmp_dir"
+        err "下载便携版 Python 失败: ${url}"
+        return 1
+    fi
+
+    mkdir -p "$tmp_dir/extract"
+    if ! tar -xzf "$tmp_dir/${filename}" -C "$tmp_dir/extract"; then
+        rm -rf "$tmp_dir"
+        err "解压便携版 Python 失败。"
+        return 1
+    fi
+
+    if [[ ! -x "$tmp_dir/extract/python/bin/python3" ]]; then
+        rm -rf "$tmp_dir"
+        err "便携版 Python 压缩包结构异常。"
+        return 1
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+    rm -rf "$py_dir"
+    mv "$tmp_dir/extract/python" "$py_dir"
+    rm -rf "$tmp_dir"
+
+    if ! is_python_310_plus "${py_dir}/bin/python3"; then
+        err "便携版 Python 无法正常运行（可能不兼容当前系统库）。"
+        return 1
+    fi
+
+    PYTHON_BIN="${py_dir}/bin/python3"
+    ok "已安装隔离便携版 Python: $("${PYTHON_BIN}" --version 2>&1)"
+    return 0
+}
+
+ensure_python() {
+    # 1. Reuse existing Python 3.10+ (0 extra download)
+    if find_existing_python; then
+        ok "检测到可用 Python: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version 2>&1))"
+        return 0
+    fi
+
+    # 2. Try system package manager when allowed (skip if --standalone-python forced)
+    if [[ "$FORCE_STANDALONE_PY" -ne 1 ]]; then
+        if try_install_system_python && find_existing_python; then
+            ok "已通过系统包管理器准备 Python: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version 2>&1))"
+            return 0
+        fi
+    fi
+
+    # 3. Fallback to isolated standalone Python inside INSTALL_DIR/.python
+    install_standalone_python
+}
+
+cleanup_systemd_units_fallback() {
+    # Safety net: remove unit files and 0-byte persistent stamp files cleanly
+    if [[ "$(id -u)" -eq 0 ]]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now nodeseek-checkin.timer >/dev/null 2>&1 || true
+        fi
+        rm -f /etc/systemd/system/nodeseek-checkin.timer \
+              /etc/systemd/system/nodeseek-checkin.service \
+              /var/lib/systemd/timers/stamp-nodeseek-checkin.timer
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl reset-failed nodeseek-checkin.service nodeseek-checkin.timer >/dev/null 2>&1 || true
+        fi
+    else
+        local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+        local stamp_file="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/timers/stamp-nodeseek-checkin.timer"
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user disable --now nodeseek-checkin.timer >/dev/null 2>&1 || true
+        fi
+        rm -f "${unit_dir}/nodeseek-checkin.timer" \
+              "${unit_dir}/nodeseek-checkin.service" \
+              "${stamp_file}"
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+            systemctl --user reset-failed nodeseek-checkin.service nodeseek-checkin.timer >/dev/null 2>&1 || true
+        fi
     fi
 }
 
 do_uninstall() {
     info "正在卸载 nodeseek-cli ..."
 
-    # Stop background auto-checkin timer if present (only when uninstalling the active binary)
-    if [[ -x "${BIN_DIR}/nodeseek" ]] && [[ "$(command -v nodeseek 2>/dev/null || true)" == "${BIN_DIR}/nodeseek" ]]; then
-        "${BIN_DIR}/nodeseek" auto-checkin disable >/dev/null 2>&1 || true
+    # Stop background auto-checkin timer (works even when BIN_DIR is not in PATH)
+    local active_bin
+    active_bin="$(command -v nodeseek 2>/dev/null || true)"
+    if [[ -z "$active_bin" || "$active_bin" == "${BIN_DIR}/nodeseek" ]]; then
+        if [[ -x "${BIN_DIR}/nodeseek" ]]; then
+            "${BIN_DIR}/nodeseek" auto-checkin disable >/dev/null 2>&1 || true
+        fi
+        if [[ -z "$CUSTOM_BIN_DIR" ]]; then
+            cleanup_systemd_units_fallback
+        fi
     fi
 
     rm -f "${BIN_DIR}/nodeseek" "${BIN_DIR}/nscli"
@@ -135,16 +341,16 @@ do_uninstall() {
 
     if [[ -d "$INSTALL_DIR" && -d "$INSTALL_DIR/nodeseek_cli" ]]; then
         rm -rf "$INSTALL_DIR"
-        ok "已移除安装目录: ${INSTALL_DIR}"
+        ok "已移除安装目录（含隔离 Python 若有）: ${INSTALL_DIR}"
     fi
 
     if [[ "$PURGE" -eq 1 ]]; then
         local cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nodeseek-cli"
         local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/nodeseek-cli"
         rm -rf "$cfg_dir" "$cache_dir"
-        ok "已清除本地配置、Cookie 与日志目录"
+        ok "已彻底清除本地配置、Cookie、日志与缓存目录"
     else
-        warn "本地配置与日志已保留（如需一并删除请加 --purge）。"
+        warn "本地配置与日志已保留（如需彻底清除请加 --purge）。"
     fi
     ok "卸载完成。"
 }
@@ -162,25 +368,38 @@ install_from_git() {
         fi
     else
         info "正在从 GitHub 克隆 ${REPO} (${BRANCH}) 到 ${INSTALL_DIR} ..."
+        local saved_py=""
+        if [[ -d "${INSTALL_DIR}/.python" ]]; then
+            saved_py="$(mktemp -d)"
+            mv "${INSTALL_DIR}/.python" "${saved_py}/.python"
+        fi
         mkdir -p "$(dirname "$INSTALL_DIR")"
         rm -rf "$INSTALL_DIR"
         git clone --depth=1 --branch "$BRANCH" "$repo_url" "$INSTALL_DIR"
+        if [[ -n "$saved_py" && -d "${saved_py}/.python" ]]; then
+            mv "${saved_py}/.python" "${INSTALL_DIR}/.python"
+            rm -rf "$saved_py"
+        fi
     fi
+    INSTALLED_METHOD="git"
 }
 
 install_from_tarball() {
     local tar_url="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
     local tmp_dir
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir:-}"' EXIT
 
     info "正在下载源码包 ${tar_url} ..."
-    download_file "$tar_url" "$tmp_dir/src.tar.gz"
+    if ! download_file "$tar_url" "$tmp_dir/src.tar.gz"; then
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
     tar -xzf "$tmp_dir/src.tar.gz" -C "$tmp_dir"
 
     local extracted
     extracted="$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     if [[ -z "$extracted" || ! -d "$extracted/nodeseek_cli" ]]; then
+        rm -rf "$tmp_dir"
         err "解压源码包失败，未找到 nodeseek_cli 目录。"
         exit 1
     fi
@@ -192,9 +411,13 @@ install_from_tarball() {
     for f in README.md pyproject.toml install.sh .gitignore; do
         [[ -f "$extracted/$f" ]] && cp "$extracted/$f" "$INSTALL_DIR/"
     done
+    rm -rf "$tmp_dir"
+    INSTALLED_METHOD="tarball"
+}
 
-    # Record remote commit metadata for update checks
-    python3 - "$REPO" "$BRANCH" "$INSTALL_DIR" <<'PY'
+write_tarball_meta() {
+    [[ "$INSTALLED_METHOD" == "tarball" ]] || return 0
+    "${PYTHON_BIN}" - "$REPO" "$BRANCH" "$INSTALL_DIR" <<'PY'
 import json, sys, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -225,11 +448,9 @@ PY
 
 write_launchers() {
     mkdir -p "$BIN_DIR"
-    local py_bin
-    py_bin="$(command -v python3)"
     for name in nodeseek nscli; do
         cat > "${BIN_DIR}/${name}" <<EOF
-#!${py_bin}
+#!${PYTHON_BIN}
 import sys
 
 sys.path.insert(0, "${INSTALL_DIR}")
@@ -252,8 +473,6 @@ main() {
         exit 0
     fi
 
-    check_python
-
     if command -v git >/dev/null 2>&1; then
         install_from_git || {
             warn "git 克隆失败，自动回退为源码压缩包安装..."
@@ -263,6 +482,8 @@ main() {
         install_from_tarball
     fi
 
+    ensure_python
+    write_tarball_meta
     write_launchers
 
     local ver

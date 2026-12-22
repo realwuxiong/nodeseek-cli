@@ -16,7 +16,9 @@
 
 ## 一键安装
 
-需要 Python 3.10+，无需安装任何第三方依赖包：
+零第三方依赖，支持 Linux / macOS：
+- 本机已有 Python 3.10+ 时直接复用（0 额外下载）；
+- 缺少或版本过低（如 Ubuntu 20.04 / Debian 11 / CentOS 7）或无 root 权限时，脚本会优先尝试系统包管理器，若仍不满足则自动安装隔离便携版 Python 到安装目录内（不修改系统自带 Python，卸载时一并清理）。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash
@@ -31,9 +33,10 @@ wget -qO- https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/inst
 升级与卸载：
 
 ```bash
-nodeseek update --check                                                                          # 检查是否有新版本
-nodeseek update                                                                                  # 一键更新到最新版本
-curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall  # 卸载（保留本地配置）
+nodeseek update --check                                                                                 # 检查是否有新版本
+nodeseek update                                                                                         # 一键更新到最新版本
+curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall          # 卸载程序与定时任务（保留本地配置）
+curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall --purge  # 彻底卸载（含配置、Cookie、日志与缓存）
 ```
 
 ## 快速开始
