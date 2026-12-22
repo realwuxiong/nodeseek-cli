@@ -10,16 +10,17 @@
   - 底部常驻 **输入框** + 输入 `/` 实时弹出 **斜杠命令补全菜单**
   - **方向键浏览**：`↑`/`↓`（及鼠标滚轮）选帖或滚动评论，`←`/`→` 首页切板块、帖子页翻评论页，`PgUp`/`PgDn` 或 `/next`、`/prev`、`/page` 跨页翻看，`Enter` 打开帖子或直接发表评论，`Tab` 自动补全命令或在帖子页选中楼层快速 `@回复`
 - **通知中心 & 实时未读提醒**：支持查看 `@我`、`主题回复`、`私信 / 系统通知`，支持一键跳转至通知对应帖子及精确楼层、查看并回复私信对话、单条/分类/全部标记已读；TUI 内默认每 60 秒后台静默轮询未读数，收到新通知时在顶部徽标与状态栏实时高亮并触发终端响铃提醒（可用 `/notify bell` 开关），也支持命令行 `nodeseek notify watch` 持续监听与桌面提醒
-- **看帖子 & 发新帖 & 发评论**：支持查看主楼及全部评论楼层、**Markdown 富文本终端渲染**（标题、粗斜体、删除线、行内代码、代码块边框、引用块、列表/任务列表、Unicode 表格、OSC 8 可点击链接与 `/jump?to=` 还原）与**原生终端图片协议高清看图**（自动检测 Kitty / iTerm2 / Sixel，不支持时回退链接；可选安装 `Pillow` 解码 WebP/JPEG/GIF/PNG）；支持多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）；支持发布新帖子（TUI `/new` 交互编辑器与命令行 `nodeseek new`，支持选板块、可见权限、Markdown 多行正文、文件/管道输入与 `$EDITOR` 外部编辑器）
+- **看帖子 & 发新帖 & 发评论**：支持查看主楼及全部评论楼层、**Markdown 富文本终端渲染**（标题、粗斜体、删除线、行内代码、代码块边框、引用块、列表/任务列表、Unicode 表格、OSC 8 可点击链接与 `/jump?to=` 还原）与**原生终端图片协议高清看图**（自动检测 Kitty / iTerm2 / Sixel，不支持时回退链接；一键安装脚本默认自动安装 `Pillow` 解码 WebP/JPEG/GIF/PNG）；支持多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）；支持发布新帖子（TUI `/new` 交互编辑器与命令行 `nodeseek new`，支持选板块、可见权限、Markdown 多行正文、文件/管道输入与 `$EDITOR` 外部编辑器）
 - **每日签到 & 后台定时自动签到**：支持 `/checkin`（随机鸡腿）与 `/checkin fixed`（固定 5 鸡腿）；支持基于 `systemd timer` 的零常驻后台定时自动签到（默认每天北京时间 `00:00` + `0~30` 分钟随机延迟），TUI 内支持 `/autocheckin` 快捷查看与一键开关，所有本地日志总大小严格限制在 20 MB 以内
-- **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
+- **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（默认在隔离环境中自动安装 `Pillow` 以支持高清看图，也可加 `--no-pillow` 保持零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
 - **命令行子命令模式**：同样保留 `list` / `search` / `post` / `new` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
 
 ## 一键安装
 
-零第三方依赖，支持 Linux / macOS：
-- 本机已有 Python 3.10+ 时直接复用（0 额外下载）；
-- 缺少或版本过低（如 Ubuntu 20.04 / Debian 11 / CentOS 7）或无 root 权限时，脚本会优先尝试系统包管理器，若仍不满足则自动安装隔离便携版 Python 到安装目录内（不修改系统自带 Python，卸载时一并清理）。
+支持 Linux / macOS：
+- 本机已有 Python 3.10+ 时直接复用（0 额外 Python 下载）；
+- 缺少或版本过低（如 Ubuntu 20.04 / Debian 11 / CentOS 7）或无 root 权限时，脚本会优先尝试系统包管理器，若仍不满足则自动安装隔离便携版 Python 到安装目录内（不修改系统自带 Python，卸载时一并清理）；
+- **默认自动安装 `Pillow`**（优先安装到安装目录内的隔离 `.venv` 环境，不污染系统 Python，卸载时一并清理），开箱即支持 WebP / JPEG / GIF / PNG 原生终端高清看图；如不需要可附加 `--no-pillow` 参数保持纯标准库零依赖。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash
@@ -81,7 +82,7 @@ nodeseek
 | `/back` | 返回首页帖子列表 |
 | `/logout` | 清除本地 Cookie |
 | `/help` | 查看快捷键与命令帮助 |
-| `/quit` | 退出 |
+| `/exit` / `/quit` | 退出（首页也可直接输入 `exit`） |
 
 ### 2. 登录配置（签到、发表评论、显示登录状态）
 

@@ -8,6 +8,7 @@ build/
 .venv/
 venv/
 .python/
+.deps/
 .install_meta.json
 .pytest_cache/
 .mypy_cache/

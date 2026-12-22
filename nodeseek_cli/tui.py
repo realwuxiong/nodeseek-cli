@@ -354,7 +354,7 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/back", "/back", "从帖子详情返回首页列表", aliases=("/b",)),
     SlashCommand("/logout", "/logout", "退出并清除本地保存的 Cookie"),
     SlashCommand("/help", "/help", "显示快捷键与全部命令帮助", aliases=("/h",)),
-    SlashCommand("/quit", "/quit", "退出 NodeSeek CLI", aliases=("/q", "/exit")),
+    SlashCommand("/exit", "/exit | /quit", "退出 NodeSeek CLI", aliases=("/quit", "/q")),
 ]
 
 
@@ -382,11 +382,14 @@ def match_slash_commands(text: str, commands: list[SlashCommand] | None = None) 
         return exact
     if head == "/":
         return list(pool)
-    matches = []
+    exact_matches: list[SlashCommand] = []
+    prefix_matches: list[SlashCommand] = []
     for cmd in pool:
-        if cmd.name.startswith(head) or any(a.startswith(head) for a in cmd.aliases):
-            matches.append(cmd)
-    return matches
+        if cmd.name == head or head in cmd.aliases:
+            exact_matches.append(cmd)
+        elif cmd.name.startswith(head) or any(a.startswith(head) for a in cmd.aliases):
+            prefix_matches.append(cmd)
+    return exact_matches + prefix_matches
 
 
 def _wrap_text_cjk(text: str, max_width: int) -> list[str]:
@@ -1912,6 +1915,11 @@ class NodeSeekTUI:
 
         # Login paste view: submitting saves cookie/cURL
         if self.view == "login":
+            if raw.lower() in ("/exit", "/quit"):
+                self.input_text = ""
+                self.cursor_pos = 0
+                self._running = False
+                return
             if raw.lower() in ("/back", "/cancel", "/q"):
                 self.input_text = ""
                 self.cursor_pos = 0
@@ -2055,6 +2063,12 @@ class NodeSeekTUI:
 
         # Non-slash plain text input:
         self.input_history.append(raw)
+        if raw.lower() in ("exit", "quit") and self.view not in ("post", "compose", "login", "message_thread"):
+            self.input_text = ""
+            self.cursor_pos = 0
+            self._running = False
+            return
+
         if self.view == "message_thread" and self.current_thread is not None:
             if not self.cfg.effective_cookie():
                 self._set_status("请先使用 /login 配置登录 Cookie 后再发送私信。", "warn")
@@ -3003,7 +3017,7 @@ class NodeSeekTUI:
                     self._running = False
                 else:
                     self._last_ctrl_c = now
-                    self._set_status("再按一次 Ctrl+C 或输入 /quit 退出", "info")
+                    self._set_status("再按一次 Ctrl+C 或输入 /exit 退出", "info")
             self._dirty = True
             return
 

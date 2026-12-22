@@ -450,6 +450,17 @@ class TestCommentUserAndTUI(unittest.TestCase):
         self.assertEqual(len(inp_lines), 3)
         self.assertGreater(col, 4)
 
+        # /exit, /quit, /q and plain exit in list view all exit cleanly
+        self.assertTrue(any(c.name == "/exit" for c in match_slash_commands("/ex")))
+        self.assertTrue(any(c.name == "/exit" for c in match_slash_commands("/qu")))
+        for view_name, cmd_text in [("list", "/exit"), ("list", "/quit"), ("list", "/q"), ("list", "exit"), ("login", "/exit")]:
+            app._running = True
+            app.view = view_name
+            app.input_text = cmd_text
+            app.cursor_pos = len(cmd_text)
+            app._execute_input()
+            self.assertFalse(app._running, f"{cmd_text!r} in view {view_name!r} should exit TUI")
+
     def test_theme_detection_and_light_readability(self) -> None:
         self.assertEqual(parse_osc11_theme("\x1b]11;rgb:ffff/ffff/ffff\x07"), "light")
         self.assertEqual(parse_osc11_theme("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"), "dark")

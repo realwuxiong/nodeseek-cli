@@ -9,6 +9,7 @@ STANDALONE_PY_TAG="${NODESEEK_PYTHON_TAG:-20261215}"
 UNINSTALL=0
 PURGE=0
 FORCE_STANDALONE_PY=0
+INSTALL_PILLOW="${NODESEEK_INSTALL_PILLOW:-1}"
 CUSTOM_INSTALL_DIR=""
 CUSTOM_BIN_DIR=""
 PYTHON_BIN=""
@@ -32,6 +33,7 @@ NodeSeek CLI 一键安装 / 升级 / 卸载脚本
   --bin-dir <路径>      指定可执行命令目录（root 默认 /usr/local/bin，普通用户默认 ~/.local/bin）
   --branch <分支>       指定安装分支（默认 ${BRANCH}）
   --standalone-python   强制使用隔离便携版 Python（不修改系统 Python）
+  --no-pillow           跳过默认安装 Pillow（保持零第三方依赖，仅纯标准库）
   --uninstall           卸载 nodeseek-cli（停用并清理定时任务，保留本地 Cookie 与日志）
   --purge               配合 --uninstall，同时彻底删除本地配置、Cookie、日志与缓存
   -h, --help            显示帮助
@@ -54,6 +56,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --standalone-python)
             FORCE_STANDALONE_PY=1
+            shift
+            ;;
+        --no-pillow)
+            INSTALL_PILLOW=0
             shift
             ;;
         --uninstall)
@@ -138,6 +144,11 @@ find_existing_python() {
     fi
     if [[ "$FORCE_STANDALONE_PY" -eq 1 ]]; then
         return 1
+    fi
+    # Reuse existing isolated virtualenv if already created
+    if is_python_310_plus "${INSTALL_DIR}/.venv/bin/python3"; then
+        PYTHON_BIN="${INSTALL_DIR}/.venv/bin/python3"
+        return 0
     fi
     # Scan system Python candidates (3.13 -> 3.10 -> default python3)
     for cand in python3 python3.13 python3.12 python3.11 python3.10; do
@@ -292,6 +303,161 @@ ensure_python() {
     install_standalone_python
 }
 
+has_pillow() {
+    local py="$1"
+    [[ -n "$py" && -x "$py" ]] || return 1
+    if "$py" -c 'from PIL import Image' >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -d "${INSTALL_DIR}/.deps" ]]; then
+        case "$py" in
+            "${INSTALL_DIR}/.python/"*|"${INSTALL_DIR}/.venv/"*) ;;
+            *)
+                PYTHONPATH="${INSTALL_DIR}/.deps${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'from PIL import Image' >/dev/null 2>&1 && return 0
+                ;;
+        esac
+    fi
+    return 1
+}
+
+get_pillow_version() {
+    local py="$1"
+    local ver=""
+    ver="$("$py" -c 'import PIL; print(PIL.__version__)' 2>/dev/null || true)"
+    if [[ -z "$ver" && -d "${INSTALL_DIR}/.deps" ]]; then
+        case "$py" in
+            "${INSTALL_DIR}/.python/"*|"${INSTALL_DIR}/.venv/"*) ;;
+            *)
+                ver="$(PYTHONPATH="${INSTALL_DIR}/.deps${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'import PIL; print(PIL.__version__)' 2>/dev/null || true)"
+                ;;
+        esac
+    fi
+    printf '%s' "$ver"
+}
+
+pip_install_pillow_into_py() {
+    local py="$1"
+    if ! "$py" -m pip --version >/dev/null 2>&1; then
+        "$py" -m ensurepip --upgrade >/dev/null 2>&1 || return 1
+    fi
+    "$py" -m pip install --quiet --disable-pip-version-check --prefer-binary "Pillow>=10.0" >/dev/null 2>&1 \
+        || "$py" -m pip install --quiet --disable-pip-version-check --prefer-binary Pillow >/dev/null 2>&1
+}
+
+try_install_system_pillow() {
+    local sudo_cmd=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+            sudo_cmd="sudo"
+        else
+            return 1
+        fi
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then
+        info "尝试通过 apt-get 安装 python3-pil ..."
+        $sudo_cmd apt-get update -qq >/dev/null 2>&1 || true
+        $sudo_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pil >/dev/null 2>&1 || return 1
+    elif command -v dnf >/dev/null 2>&1; then
+        info "尝试通过 dnf 安装 python3-pillow ..."
+        $sudo_cmd dnf install -y -q python3-pillow >/dev/null 2>&1 || return 1
+    elif command -v yum >/dev/null 2>&1; then
+        info "尝试通过 yum 安装 python3-pillow ..."
+        $sudo_cmd yum install -y -q python3-pillow >/dev/null 2>&1 || return 1
+    elif command -v apk >/dev/null 2>&1; then
+        info "尝试通过 apk 安装 py3-pillow ..."
+        $sudo_cmd apk add --no-cache py3-pillow >/dev/null 2>&1 || return 1
+    elif command -v pacman >/dev/null 2>&1; then
+        info "尝试通过 pacman 安装 python-pillow ..."
+        $sudo_cmd pacman -Sy --noconfirm --needed python-pillow >/dev/null 2>&1 || return 1
+    elif command -v zypper >/dev/null 2>&1; then
+        info "尝试通过 zypper 安装 python3-Pillow ..."
+        $sudo_cmd zypper --non-interactive install python3-Pillow >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+    return 0
+}
+
+ensure_pillow() {
+    if [[ "$INSTALL_PILLOW" -eq 0 ]]; then
+        info "已跳过 Pillow 安装（--no-pillow），仅使用纯标准库。"
+        return 0
+    fi
+
+    if has_pillow "$PYTHON_BIN"; then
+        local pil_ver
+        pil_ver="$(get_pillow_version "$PYTHON_BIN")"
+        ok "检测到已安装 Pillow${pil_ver:+ (${pil_ver})}（支持终端内联图片全格式解码）"
+        return 0
+    fi
+
+    info "正在安装 Pillow（用于终端内联图片 WebP/JPEG/GIF/PNG 高清解码）..."
+
+    # 1. If already using an isolated Python owned by nodeseek-cli (.python or .venv), install directly into it
+    case "$PYTHON_BIN" in
+        "${INSTALL_DIR}/.python/"*|"${INSTALL_DIR}/.venv/"*)
+            if pip_install_pillow_into_py "$PYTHON_BIN" && has_pillow "$PYTHON_BIN"; then
+                rm -rf "${INSTALL_DIR}/.deps"
+                local pil_ver
+                pil_ver="$(get_pillow_version "$PYTHON_BIN")"
+                ok "已在隔离环境中安装 Pillow${pil_ver:+ (${pil_ver})}"
+                return 0
+            fi
+            warn "自动安装 Pillow 失败（nodeseek-cli 仍可正常使用，仅部分 WebP/JPEG 图片回退链接显示）。"
+            warn "如需手动启用，可执行: ${PYTHON_BIN} -m pip install Pillow"
+            return 0
+            ;;
+    esac
+
+    # 2. For system Python, prefer an isolated virtualenv inside INSTALL_DIR/.venv (PEP 668 safe, root & non-root)
+    local venv_dir="${INSTALL_DIR}/.venv"
+    local venv_py="${venv_dir}/bin/python3"
+    if ! is_python_310_plus "$venv_py"; then
+        rm -rf "$venv_dir"
+        "${PYTHON_BIN}" -m venv "$venv_dir" >/dev/null 2>&1 || rm -rf "$venv_dir"
+    fi
+    if is_python_310_plus "$venv_py" && pip_install_pillow_into_py "$venv_py" && has_pillow "$venv_py"; then
+        rm -rf "${INSTALL_DIR}/.deps"
+        PYTHON_BIN="$venv_py"
+        local pil_ver
+        pil_ver="$(get_pillow_version "$PYTHON_BIN")"
+        ok "已在隔离虚拟环境 ${venv_dir} 中安装 Pillow${pil_ver:+ (${pil_ver})}"
+        return 0
+    fi
+    if [[ -d "$venv_dir" ]] && ! has_pillow "$venv_py"; then
+        rm -rf "$venv_dir"
+    fi
+
+    # 3. Fallback: install into isolated INSTALL_DIR/.deps via pip --target (works without python3-venv & under PEP 668)
+    if "${PYTHON_BIN}" -m pip --version >/dev/null 2>&1; then
+        local deps_dir="${INSTALL_DIR}/.deps"
+        mkdir -p "$deps_dir"
+        if ("${PYTHON_BIN}" -m pip install --quiet --disable-pip-version-check --prefer-binary --target "$deps_dir" "Pillow>=10.0" >/dev/null 2>&1 \
+            || "${PYTHON_BIN}" -m pip install --quiet --disable-pip-version-check --prefer-binary --target "$deps_dir" Pillow >/dev/null 2>&1) \
+            && has_pillow "$PYTHON_BIN"; then
+            local pil_ver
+            pil_ver="$(get_pillow_version "$PYTHON_BIN")"
+            ok "已在隔离依赖目录 ${deps_dir} 中安装 Pillow${pil_ver:+ (${pil_ver})}"
+            return 0
+        fi
+        rm -rf "$deps_dir"
+    fi
+
+    # 4. Fallback: system package manager (for minimal Linux VPS without python3-venv / pip)
+    if try_install_system_pillow && has_pillow "$PYTHON_BIN"; then
+        local pil_ver
+        pil_ver="$(get_pillow_version "$PYTHON_BIN")"
+        ok "已通过系统包管理器安装 Pillow${pil_ver:+ (${pil_ver})}"
+        return 0
+    fi
+
+    # 5. Graceful degradation: never fail the whole CLI installation
+    warn "自动安装 Pillow 失败（nodeseek-cli 仍可正常使用，仅部分 WebP/JPEG 图片回退链接显示）。"
+    warn "如需手动启用，可安装 python3-pil 或在运行环境中执行: pip install Pillow"
+    return 0
+}
+
 cleanup_systemd_units_fallback() {
     # Safety net: remove unit files and 0-byte persistent stamp files cleanly
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -341,7 +507,7 @@ do_uninstall() {
 
     if [[ -d "$INSTALL_DIR" && -d "$INSTALL_DIR/nodeseek_cli" ]]; then
         rm -rf "$INSTALL_DIR"
-        ok "已移除安装目录（含隔离 Python 若有）: ${INSTALL_DIR}"
+        ok "已移除安装目录（含隔离 Python / 依赖环境若有）: ${INSTALL_DIR}"
     fi
 
     if [[ "$PURGE" -eq 1 ]]; then
@@ -368,17 +534,24 @@ install_from_git() {
         fi
     else
         info "正在从 GitHub 克隆 ${REPO} (${BRANCH}) 到 ${INSTALL_DIR} ..."
-        local saved_py=""
-        if [[ -d "${INSTALL_DIR}/.python" ]]; then
-            saved_py="$(mktemp -d)"
-            mv "${INSTALL_DIR}/.python" "${saved_py}/.python"
-        fi
+        local saved_runtime=""
+        local rt
+        for rt in .python .venv .deps; do
+            if [[ -d "${INSTALL_DIR}/${rt}" ]]; then
+                [[ -z "$saved_runtime" ]] && saved_runtime="$(mktemp -d)"
+                mv "${INSTALL_DIR}/${rt}" "${saved_runtime}/${rt}"
+            fi
+        done
         mkdir -p "$(dirname "$INSTALL_DIR")"
         rm -rf "$INSTALL_DIR"
         git clone --depth=1 --branch "$BRANCH" "$repo_url" "$INSTALL_DIR"
-        if [[ -n "$saved_py" && -d "${saved_py}/.python" ]]; then
-            mv "${saved_py}/.python" "${INSTALL_DIR}/.python"
-            rm -rf "$saved_py"
+        if [[ -n "$saved_runtime" ]]; then
+            for rt in .python .venv .deps; do
+                if [[ -d "${saved_runtime}/${rt}" ]]; then
+                    mv "${saved_runtime}/${rt}" "${INSTALL_DIR}/${rt}"
+                fi
+            done
+            rm -rf "$saved_runtime"
         fi
     fi
     INSTALLED_METHOD="git"
@@ -448,18 +621,25 @@ PY
 
 write_launchers() {
     mkdir -p "$BIN_DIR"
+    local use_deps=0
+    if [[ -d "${INSTALL_DIR}/.deps" ]]; then
+        case "$PYTHON_BIN" in
+            "${INSTALL_DIR}/.python/"*|"${INSTALL_DIR}/.venv/"*) ;;
+            *) use_deps=1 ;;
+        esac
+    fi
     for name in nodeseek nscli; do
-        cat > "${BIN_DIR}/${name}" <<EOF
-#!${PYTHON_BIN}
-import sys
-
-sys.path.insert(0, "${INSTALL_DIR}")
-
-from nodeseek_cli.cli import main
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-EOF
+        {
+            printf '#!%s\n' "${PYTHON_BIN}"
+            printf 'import sys\n\n'
+            printf 'sys.path.insert(0, "%s")\n' "${INSTALL_DIR}"
+            if [[ "$use_deps" -eq 1 ]]; then
+                printf 'sys.path.insert(1, "%s/.deps")\n' "${INSTALL_DIR}"
+            fi
+            printf '\nfrom nodeseek_cli.cli import main\n\n'
+            printf 'if __name__ == "__main__":\n'
+            printf '    raise SystemExit(main())\n'
+        } > "${BIN_DIR}/${name}"
         chmod +x "${BIN_DIR}/${name}"
     done
     ok "已安装命令入口: ${BIN_DIR}/nodeseek 与 ${BIN_DIR}/nscli"
@@ -483,6 +663,7 @@ main() {
     fi
 
     ensure_python
+    ensure_pillow
     write_tarball_meta
     write_launchers
 
