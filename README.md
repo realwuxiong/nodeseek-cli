@@ -10,10 +10,10 @@
   - 底部常驻 **输入框** + 输入 `/` 实时弹出 **斜杠命令补全菜单**
   - **方向键浏览**：`↑`/`↓`（及鼠标滚轮）选帖或滚动评论，`←`/`→` 首页切板块、帖子页翻评论页，`PgUp`/`PgDn` 或 `/next`、`/prev`、`/page` 跨页翻看，`Enter` 打开帖子或直接发表评论，`Tab` 自动补全命令或在帖子页选中楼层快速 `@回复`
 - **通知中心 & 实时未读提醒**：支持查看 `@我`、`主题回复`、`私信 / 系统通知`，支持一键跳转至通知对应帖子及精确楼层、查看并回复私信对话、单条/分类/全部标记已读；TUI 内默认每 60 秒后台静默轮询未读数，收到新通知时在顶部徽标与状态栏实时高亮并触发终端响铃提醒（可用 `/notify bell` 开关），也支持命令行 `nodeseek notify watch` 持续监听与桌面提醒
-- **看帖子 & 看评论 & 发评论**：支持查看主楼及全部评论楼层、多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）
+- **看帖子 & 发新帖 & 发评论**：支持查看主楼及全部评论楼层、多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）；支持发布新帖子（TUI `/new` 交互编辑器与命令行 `nodeseek new`，支持选板块、可见权限、Markdown 多行正文、文件/管道输入与 `$EDITOR` 外部编辑器）
 - **每日签到 & 后台定时自动签到**：支持 `/checkin`（随机鸡腿）与 `/checkin fixed`（固定 5 鸡腿）；支持基于 `systemd timer` 的零常驻后台定时自动签到（默认每天北京时间 `00:00` + `0~30` 分钟随机延迟），TUI 内支持 `/autocheckin` 快捷查看与一键开关，所有本地日志总大小严格限制在 20 MB 以内
 - **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
-- **命令行子命令模式**：同样保留 `list` / `post` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
+- **命令行子命令模式**：同样保留 `list` / `post` / `new` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
 
 ## 一键安装
 
@@ -61,6 +61,7 @@ nodeseek
 #### 内置斜杠命令（输入 `/` 弹出实时菜单）
 | 命令 | 说明 |
 | --- | --- |
+| `/new [板块]` | 打开发帖编辑器（选择板块与可见权限、多行 Markdown 或调用 `$EDITOR`、`/send` 发布） |
 | `/notify [at\|reply\|msg\|read\|bell]` | 打开通知中心（查看 `@我` / 主题回复 / 私信与系统通知、标记已读、开关响铃提醒） |
 | `/checkin [fixed]` | 每日签到领鸡腿（加 `fixed` 为固定 5 鸡腿） |
 | `/autocheckin [on\|off\|HH:MM]` | 后台定时自动签到快捷查看与开关（默认每天 00:00 + 0~30 分随机） |
@@ -93,6 +94,7 @@ nodeseek
 ```bash
 nodeseek list -c 交易 -s           # 查看交易区帖子及摘要
 nodeseek post 1147531 -p 1         # 查看帖子详情与评论
+nodeseek new -c tech -t "标题" "Markdown正文"  # 发布新帖子（支持 -f 文件.md / --editor / --rank 1）
 nodeseek comment 1147531 前排支持  # 发表评论
 nodeseek comment 1147531 同意 -f 2 # 回复 2 楼（自动 @作者 #2）
 nodeseek notify                    # 查看通知中心（@我 / 主题回复 / 私信与系统通知）

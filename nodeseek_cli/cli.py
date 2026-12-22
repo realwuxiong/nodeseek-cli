@@ -6,9 +6,11 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -55,13 +57,16 @@ from nodeseek_cli.config import (
 )
 from nodeseek_cli.parsers import (
     CATEGORY_LABELS,
+    POSTABLE_CATEGORIES,
     PostDetail,
     PostFloor,
     PostSummary,
     category_short,
     extract_post_id,
     normalize_category,
+    normalize_post_rank,
     normalize_sort_by,
+    post_rank_label,
     sort_label,
 )
 from nodeseek_cli.ui import (
@@ -819,6 +824,187 @@ def cmd_comment(args: argparse.Namespace) -> int:
     return 1
 
 
+def _launch_external_editor(initial_text: str = "") -> str | None:
+    """Open $VISUAL / $EDITOR / nano / vi on a temporary Markdown file and return edited text."""
+    editor_cmd = (
+        os.environ.get("VISUAL", "").strip()
+        or os.environ.get("EDITOR", "").strip()
+    )
+    if editor_cmd:
+        cmd_parts = shlex.split(editor_cmd)
+    else:
+        for candidate in ("nano", "vim", "vi"):
+            found = shutil.which(candidate)
+            if found:
+                cmd_parts = [found]
+                break
+        else:
+            return None
+
+    fd, tmp_path = tempfile.mkstemp(prefix="nodeseek-post-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(initial_text)
+        proc = subprocess.run(cmd_parts + [tmp_path], check=False)
+        if proc.returncode != 0:
+            return None
+        return Path(tmp_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def cmd_new(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    client = NodeSeekClient(cfg, timeout=args.timeout)
+    as_json = bool(getattr(args, "json", False))
+    valid_cats = {k for k, _ in POSTABLE_CATEGORIES}
+    cat_choices_text = " / ".join(f"{k}({cn})" for k, cn in POSTABLE_CATEGORIES)
+
+    # 1. Resolve category
+    raw_cat = (getattr(args, "category", None) or "").strip()
+    if not raw_cat:
+        if sys.stdin.isatty() and not as_json:
+            print(paint(f"可选板块: {cat_choices_text}", Style.DIM))
+            try:
+                raw_cat = input("请输入发帖板块（如 daily / tech / trade）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n已取消。")
+                return 1
+        if not raw_cat:
+            print(paint(f"错误: 请使用 -c/--category 指定发帖板块（可选: {', '.join(k for k, _ in POSTABLE_CATEGORIES)}）。", Style.RED), file=sys.stderr)
+            return 1
+    cat_slug = normalize_category(raw_cat)
+    if cat_slug not in valid_cats:
+        print(paint(f"错误: 不支持的板块 '{raw_cat}'，可选: {cat_choices_text}", Style.RED), file=sys.stderr)
+        return 1
+
+    # 2. Resolve visibility rank
+    raw_rank = getattr(args, "rank", None)
+    rank = 0
+    if raw_rank is not None:
+        parsed_rank = normalize_post_rank(raw_rank)
+        if parsed_rank is None:
+            print(paint(f"错误: 不支持的权限等级 '{raw_rank}'，可选: 0(公开) / 1~6(Lv1~Lv6) / 255(私有)。", Style.RED), file=sys.stderr)
+            return 1
+        rank = parsed_rank
+
+    # 3. Resolve title
+    title = (getattr(args, "title", None) or "").strip()
+    if not title and sys.stdin.isatty() and not as_json:
+        try:
+            title = input("帖子标题: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消。")
+            return 1
+    if not title:
+        print(paint("错误: 帖子标题不能为空，请使用 -t/--title 指定标题。", Style.RED), file=sys.stderr)
+        return 1
+
+    # 4. Resolve content (priority: -f file > --editor > positional args > piped stdin > interactive)
+    content = ""
+    file_arg = getattr(args, "file", None)
+    use_editor = bool(getattr(args, "editor", False))
+    pos_content = " ".join(getattr(args, "content", None) or []).strip()
+
+    if file_arg:
+        if file_arg == "-":
+            content = sys.stdin.read()
+        else:
+            try:
+                content = Path(file_arg).read_text(encoding="utf-8")
+            except OSError as exc:
+                print(paint(f"错误: 读取正文文件失败: {exc}", Style.RED), file=sys.stderr)
+                return 1
+    elif use_editor:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print(paint("错误: --editor 需要在交互终端中使用。", Style.RED), file=sys.stderr)
+            return 1
+        template = pos_content or ""
+        edited = _launch_external_editor(template)
+        if edited is None:
+            print(paint("错误: 未找到可用编辑器（请设置 $EDITOR）或已取消编辑。", Style.RED), file=sys.stderr)
+            return 1
+        content = edited
+    elif pos_content:
+        content = pos_content
+    elif not sys.stdin.isatty():
+        content = sys.stdin.read()
+    elif not as_json:
+        print(paint("请输入帖子正文（支持 Markdown，输入完成后按 Ctrl+D 提交，Ctrl+C 取消）：", Style.DIM))
+        try:
+            content = sys.stdin.read()
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return 1
+
+    content = content.strip()
+    if not content:
+        print(paint("错误: 帖子正文不能为空。", Style.RED), file=sys.stderr)
+        return 1
+
+    # 5. Inside category costs 5 drumsticks — confirm unless --yes
+    if cat_slug == "inside" and not getattr(args, "yes", False):
+        if sys.stdin.isatty() and not as_json:
+            try:
+                ans = input(paint("注意: 发「内版」帖子将扣除 5 鸡腿手续费，是否继续？[y/N]: ", Style.YELLOW)).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n已取消。")
+                return 1
+            if ans not in ("y", "yes"):
+                print("已取消发帖。")
+                return 0
+        else:
+            print(paint("错误: 发「内版」帖子需扣除 5 鸡腿手续费，非交互模式下请添加 --yes 确认。", Style.YELLOW), file=sys.stderr)
+            return 1
+
+    try:
+        res = client.create_post(title=title, content=content, category=cat_slug, rank=rank)
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError as exc:
+        if as_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    elif res.status == "success":
+        loc = f"{cfg.base_url}{res.redirect}{res.redirect_hash}" if res.redirect else (
+            f"{cfg.base_url}/post-{res.post_id}-1" if res.post_id else cfg.base_url
+        )
+        print(paint("✓ 帖子发布成功！", Style.GREEN, Style.BOLD))
+        print(f"  板块: [{category_short(cat_slug)}]  权限: {post_rank_label(rank)}")
+        print(f"  标题: {title}")
+        print(f"  链接: {paint(loc, Style.BLUE)}")
+    elif res.status == "unauthorized":
+        print(paint(f"✗ 发帖失败: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+    else:
+        print(paint(f"✗ 发帖失败（HTTP {res.http_status}）: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+
+    if res.status == "success":
+        return 0
+    if res.status == "unauthorized":
+        return 2
+    return 1
+
+
 def _send_desktop_alert(title: str, body: str) -> None:
     """Best-effort OS desktop notification (Linux notify-send / macOS osascript)."""
     try:
@@ -1360,6 +1546,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  nodeseek list                   # 查看最新帖子列表（走官方 RSS，免登录）\n"
             "  nodeseek list -c tech -k vps    # 筛选技术版包含 vps 的帖子\n"
             "  nodeseek post 1                 # 查看列表中第 1 篇帖子详情与评论\n"
+            "  nodeseek new -c tech -t 标题 正文 # 发布新帖子（支持 -f 文件 / --editor）\n"
             "  nodeseek comment 1147531 前排支持 # 对指定帖子发表评论\n"
             "  nodeseek notify                 # 查看未读通知（@我 / 主题回复 / 私信）\n"
             "  nodeseek notify watch           # 后台实时监听新通知并响铃提醒\n"
@@ -1476,6 +1663,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_comment.add_argument("--at", help="手动指定 @ 的用户名（配合 --floor 使用）")
     p_comment.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_comment.set_defaults(func=cmd_comment)
+
+    # new / publish
+    p_new = sub.add_parser("new", aliases=["publish", "create", "compose"], help="发布新帖子（支持 Markdown、文件或外部编辑器）")
+    p_new.add_argument("-c", "--category", help="发帖板块（如 daily/tech/trade/review/info 或 日常/技术/交易）")
+    p_new.add_argument("-t", "--title", help="帖子标题")
+    p_new.add_argument("content", nargs="*", help="帖子正文内容（留空则可配合 -f / --editor / 标准输入编写）")
+    p_new.add_argument("-f", "--file", help="从指定文件读取 Markdown 正文（传 - 表示从标准输入读取）")
+    p_new.add_argument("-e", "--editor", action="store_true", help="使用外部编辑器（$EDITOR / nano / vi）编写正文")
+    p_new.add_argument("-r", "--rank", default="0", help="可见权限等级：0/公开（默认）、1~6(Lv1~Lv6)、255/私有")
+    p_new.add_argument("-y", "--yes", action="store_true", help="跳过交互确认（如内版扣 5 鸡腿提示）")
+    p_new.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_new.set_defaults(func=cmd_new)
 
     # whoami / status
     p_whoami = sub.add_parser("whoami", aliases=["me", "status"], help="查看当前登录账号状态、等级与鸡腿")

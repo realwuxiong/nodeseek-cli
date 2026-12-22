@@ -20,7 +20,7 @@ from nodeseek_cli.autocheckin import (
     render_service_unit,
     render_timer_unit,
 )
-from nodeseek_cli.client import parse_checkin_response, parse_comment_response
+from nodeseek_cli.client import parse_checkin_response, parse_comment_response, parse_create_post_response
 from nodeseek_cli.config import (
     MAX_TOTAL_LOG_BYTES,
     Config,
@@ -51,7 +51,9 @@ from nodeseek_cli.parsers import (
     floor_to_page,
     html_to_plain_text,
     normalize_category,
+    normalize_post_rank,
     normalize_sort_by,
+    post_rank_label,
     parse_credit_entries,
     parse_message_conversations,
     parse_message_thread,
@@ -860,6 +862,93 @@ class TestNotificationsAndReminders(unittest.TestCase):
         th_body = "\n".join(app._render_message_thread_view(100, 14))
         self.assertIn("投喂鸡腿通知", th_body)
         self.assertNotIn("\x1b[97m", th_body)
+
+
+class TestCreatePost(unittest.TestCase):
+    def test_rank_and_response_parsing(self) -> None:
+        self.assertEqual(normalize_post_rank(0), 0)
+        self.assertEqual(normalize_post_rank("公开"), 0)
+        self.assertEqual(normalize_post_rank("Lv2"), 2)
+        self.assertEqual(normalize_post_rank("私有"), 255)
+        self.assertEqual(normalize_post_rank("private"), 255)
+        self.assertIsNone(normalize_post_rank("99"))
+        self.assertEqual(post_rank_label(0), "公开")
+        self.assertEqual(post_rank_label(2), "Lv2+")
+        self.assertEqual(post_rank_label(255), "私有")
+        self.assertEqual(normalize_category("生活"), "life")
+        self.assertEqual(normalize_category("内板"), "inside")
+
+        ok = parse_create_post_response(
+            200,
+            json.dumps({"success": True, "redirect": "/post-1149999-1", "redirectHash": ""}),
+        )
+        self.assertEqual(ok.status, "success")
+        self.assertEqual(ok.post_id, 1149999)
+        self.assertEqual(ok.redirect, "/post-1149999-1")
+
+        unauth = parse_create_post_response(401, json.dumps({"success": False, "message": "未登录"}))
+        self.assertEqual(unauth.status, "unauthorized")
+
+        err = parse_create_post_response(400, json.dumps({"success": False, "message": "发帖太频繁"}))
+        self.assertEqual(err.status, "error")
+        self.assertIn("频繁", err.message)
+
+    def test_cli_new_parser_and_tui_compose_view(self) -> None:
+        parser = build_parser()
+        ns = parser.parse_args(["new", "-c", "技术", "-t", "测试标题", "--rank", "Lv1", "第一段正文"])
+        self.assertEqual(ns.category, "技术")
+        self.assertEqual(ns.title, "测试标题")
+        self.assertEqual(ns.rank, "Lv1")
+        self.assertEqual(ns.content, ["第一段正文"])
+
+        cmds = match_slash_commands("/ne")
+        self.assertTrue(any(c.name == "/new" for c in cmds))
+
+        app = NodeSeekTUI(theme_override="light")
+        app.cfg.cookie = "session=test123"
+        app.open_compose_view("tech")
+        self.assertEqual(app.view, "compose")
+        self.assertEqual(app.compose_focus, "title")
+
+        # Enter title -> moves focus to body
+        app.input_text = "我的测试帖子"
+        app.cursor_pos = len(app.input_text)
+        app._execute_input()
+        self.assertEqual(app.compose_title, "我的测试帖子")
+        self.assertEqual(app.compose_focus, "body")
+
+        # Paste multi-line Markdown body
+        app._handle_event("paste", "第一行内容\n第二行 **加粗**")
+        self.assertEqual(app.compose_body_lines, ["第一行内容", "第二行 **加粗**"])
+
+        # Compose popup commands
+        app.input_text = "/s"
+        self.assertTrue(any(c.name == "/send" for c in app._popup_commands()))
+        app.input_text = ""
+
+        # Render header & body in light mode (no bright-white foreground)
+        app._hit_regions = []
+        hdr = app._render_header(100)
+        body = app._render_compose_view(100, 16)
+        self.assertEqual(len(hdr), 3)
+        self.assertEqual(len(body), 16)
+        joined = "\n".join(body)
+        self.assertIn("我的测试帖子", joined)
+        self.assertIn("第一行内容", joined)
+        self.assertNotIn("\x1b[97m", joined)
+        actions = {r[3] for r in app._hit_regions}
+        self.assertIn("compose_cat", actions)
+        self.assertIn("compose_rank", actions)
+        self.assertIn("compose_editor", actions)
+        self.assertIn("compose_publish", actions)
+
+        # Inside category requires confirmation on first publish attempt
+        app.open_compose_view("inside")
+        app.compose_title = "内版测试"
+        app.compose_body_lines = ["内容"]
+        app.do_publish_post_async()
+        self.assertTrue(app.compose_confirm_inside)
+        self.assertIn("5 鸡腿", app.status_msg)
 
 
 if __name__ == "__main__":

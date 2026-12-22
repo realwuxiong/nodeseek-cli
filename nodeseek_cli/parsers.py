@@ -20,6 +20,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "review": "测评",
     "trade": "交易",
     "carpool": "拼车",
+    "life": "生活",
     "dev": "开发",
     "photo-share": "贴图",
     "expose": "曝光",
@@ -29,9 +30,36 @@ CATEGORY_LABELS: dict[str, str] = {
     "inside": "内版",
 }
 
+POSTABLE_CATEGORIES: list[tuple[str, str]] = [
+    ("daily", "日常"),
+    ("tech", "技术"),
+    ("info", "情报"),
+    ("review", "测评"),
+    ("trade", "交易"),
+    ("carpool", "拼车"),
+    ("life", "生活"),
+    ("dev", "开发"),
+    ("photo-share", "贴图"),
+    ("expose", "曝光"),
+    ("promotion", "推广"),
+    ("sandbox", "沙盒"),
+    ("inside", "内版"),
+]
+
+POST_RANK_OPTIONS: list[tuple[int, str]] = [
+    (0, "公开"),
+    (1, "Lv1+"),
+    (2, "Lv2+"),
+    (3, "Lv3+"),
+    (4, "Lv4+"),
+    (5, "Lv5+"),
+    (6, "Lv6+"),
+    (255, "私有"),
+]
+
 CATEGORY_ALIASES: dict[str, str] = {v: k for k, v in CATEGORY_LABELS.items()}
 CATEGORY_ALIASES.update({k.lower(): k for k in CATEGORY_LABELS})
-CATEGORY_ALIASES.update({"photo": "photo-share", "图": "photo-share", "水": "meaningless"})
+CATEGORY_ALIASES.update({"photo": "photo-share", "图": "photo-share", "水": "meaningless", "内板": "inside"})
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -91,6 +119,32 @@ def normalize_category(value: str) -> str:
     if not raw:
         return ""
     return CATEGORY_ALIASES.get(raw.lower(), CATEGORY_ALIASES.get(raw, raw.lower()))
+
+
+def normalize_post_rank(value: str | int) -> int | None:
+    """Parse visibility rank ('0'/'public'/'公开', '1'..'6'/'lv2', '255'/'private'/'私有')."""
+    if isinstance(value, int):
+        return value if (0 <= value <= 6 or value == 255) else None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    if raw in ("0", "public", "all", "公开", "所有人"):
+        return 0
+    if raw in ("255", "private", "self", "私有", "仅自己"):
+        return 255
+    cleaned = raw.lstrip("lv").rstrip("+").strip()
+    if cleaned.isdigit():
+        num = int(cleaned)
+        if 0 <= num <= 6 or num == 255:
+            return num
+    return None
+
+
+def post_rank_label(rank: int) -> str:
+    for val, label in POST_RANK_OPTIONS:
+        if val == rank:
+            return label
+    return "私有" if rank == 255 else f"Lv{rank}+"
 
 
 def category_display(slug: str) -> str:

@@ -6,14 +6,18 @@ import codecs
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
+import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
 import tty
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from nodeseek_cli.autocheckin import (
@@ -49,6 +53,8 @@ from nodeseek_cli.config import (
 )
 from nodeseek_cli.parsers import (
     CATEGORY_LABELS,
+    POSTABLE_CATEGORIES,
+    POST_RANK_OPTIONS,
     AccountDashboard,
     MessageConversation,
     MessageThread,
@@ -63,7 +69,9 @@ from nodeseek_cli.parsers import (
     format_count,
     format_relative_time,
     normalize_category,
+    normalize_post_rank,
     normalize_sort_by,
+    post_rank_label,
     sort_label,
 )
 from nodeseek_cli.ui import char_width, display_width, pad_display, truncate_display
@@ -278,6 +286,7 @@ class SlashCommand:
 
 
 SLASH_COMMANDS: list[SlashCommand] = [
+    SlashCommand("/new", "/new [板块]", "发布新帖子（支持 Markdown、多行输入、选板块/权限与 $EDITOR）", aliases=("/post", "/compose", "/publish")),
     SlashCommand("/notify", "/notify [at|reply|msg|read|bell]", "查看通知中心（@我/回复/私信），支持未读实时提醒与标记已读", aliases=("/notif", "/inbox", "/msg", "/bell")),
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
     SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
@@ -303,19 +312,32 @@ SLASH_COMMANDS: list[SlashCommand] = [
 ]
 
 
-def match_slash_commands(text: str) -> list[SlashCommand]:
+COMPOSE_SLASH_COMMANDS: list[SlashCommand] = [
+    SlashCommand("/send", "/send", "立即发布当前帖子草稿", aliases=("/publish", "/submit")),
+    SlashCommand("/editor", "/editor", "打开外部编辑器（$EDITOR / nano / vi）编写长文", aliases=("/edit",)),
+    SlashCommand("/title", "/title [新标题]", "修改或聚焦帖子标题", aliases=("/t",)),
+    SlashCommand("/cat", "/cat <板块>", "切换发帖板块（如 /cat tech、/cat 交易、/cat inside）", needs_arg=True, aliases=("/c",)),
+    SlashCommand("/rank", "/rank [0|1..6|255]", "切换可见权限（公开 / Lv1~6 / 私有）", aliases=("/perm",)),
+    SlashCommand("/undo", "/undo", "删除正文最后一行", aliases=("/del",)),
+    SlashCommand("/clear", "/clear", "清空当前标题与正文草稿", aliases=("/reset",)),
+    SlashCommand("/back", "/back", "返回上一页面（草稿保留）", aliases=("/b",)),
+]
+
+
+def match_slash_commands(text: str, commands: list[SlashCommand] | None = None) -> list[SlashCommand]:
     """Return slash commands matching the current input buffer."""
     if not text.startswith("/"):
         return []
+    pool = commands if commands is not None else SLASH_COMMANDS
     head = text.split(" ", 1)[0].lower()
     if " " in text:
         # Already typing arguments; only show exact matching command as hint
-        exact = [c for c in SLASH_COMMANDS if c.name == head or head in c.aliases]
+        exact = [c for c in pool if c.name == head or head in c.aliases]
         return exact
     if head == "/":
-        return list(SLASH_COMMANDS)
+        return list(pool)
     matches = []
-    for cmd in SLASH_COMMANDS:
+    for cmd in pool:
         if cmd.name.startswith(head) or any(a.startswith(head) for a in cmd.aliases):
             matches.append(cmd)
     return matches
@@ -630,6 +652,16 @@ class NodeSeekTUI:
         self.thread_scroll: int = 0
         self.thread_rendered_lines: list[str] = []
         self.thread_render_width: int = 0
+
+        # New post composer state
+        self.compose_cat_idx: int = 0
+        self.compose_rank_idx: int = 0
+        self.compose_title: str = ""
+        self.compose_body_lines: list[str] = []
+        self.compose_focus: str = "title"  # "title" | "body"
+        self.compose_scroll: int = 0
+        self.compose_confirm_inside: bool = False
+        self._pending_editor_launch: bool = False
 
         # Input box state
         self.input_text: str = ""
@@ -1438,6 +1470,153 @@ class NodeSeekTUI:
         label = "正在执行每日签到（随机鸡腿）..." if mode else "正在执行每日签到（固定 5 鸡腿）..."
         self._run_async(label, task)
 
+    def open_compose_view(self, category_arg: str = "") -> None:
+        if not self.cfg.effective_cookie():
+            self._set_status("请先使用 /login 配置登录 Cookie 后再发帖。", "warn")
+            return
+        if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread", "compose"):
+            self.prev_view = self.view
+        target_cat = ""
+        if category_arg.strip():
+            target_cat = normalize_category(category_arg)
+        else:
+            cur_list_cat = CATEGORY_TABS[self.tab_index][0]
+            if cur_list_cat:
+                target_cat = cur_list_cat
+        if target_cat:
+            for idx, (slug, _) in enumerate(POSTABLE_CATEGORIES):
+                if slug == target_cat:
+                    self.compose_cat_idx = idx
+                    break
+        self.view = "compose"
+        self.compose_confirm_inside = False
+        self.compose_focus = "title" if not self.compose_title else "body"
+        self.input_text = ""
+        self.cursor_pos = 0
+        cat_label = POSTABLE_CATEGORIES[self.compose_cat_idx][1]
+        self._set_status(
+            f"发帖编辑器（板块: {cat_label}）· 输入标题回车 -> 写正文 -> /send 或点击 [立即发布]",
+            "info",
+        )
+
+    def do_publish_post_async(self) -> None:
+        if not self.cfg.effective_cookie():
+            self._set_status("请先使用 /login 配置登录 Cookie 后再发帖。", "warn")
+            return
+        title = self.compose_title.strip()
+        if not title:
+            self.compose_focus = "title"
+            self._set_status("请先输入帖子标题后按 Enter！", "warn")
+            return
+        content = "\n".join(self.compose_body_lines).strip()
+        if not content:
+            self.compose_focus = "body"
+            self._set_status("帖子正文不能为空，请在下方输入内容或点击 [打开 $EDITOR]！", "warn")
+            return
+        cat_slug, cat_label = POSTABLE_CATEGORIES[self.compose_cat_idx]
+        rank_val, _ = POST_RANK_OPTIONS[self.compose_rank_idx]
+
+        if cat_slug == "inside" and not self.compose_confirm_inside:
+            self.compose_confirm_inside = True
+            self._set_status(
+                "注意：发「内版」帖子将扣除 5 鸡腿手续费！再次输入 /send 或点击 [立即发布] 确认发送。",
+                "warn",
+            )
+            return
+        self.compose_confirm_inside = False
+
+        def task() -> None:
+            try:
+                res = self.client.create_post(
+                    title=title,
+                    content=content,
+                    category=cat_slug,
+                    rank=rank_val,
+                )
+                if res.status == "success":
+                    with self._lock:
+                        self.compose_title = ""
+                        self.compose_body_lines = []
+                        self.compose_focus = "title"
+                        self.compose_scroll = 0
+                        self.compose_confirm_inside = False
+                        self.status_msg = f"✓ 帖子发布成功！（[{cat_label}] {title}）正在打开新帖..."
+                        self.status_level = "ok"
+                        self._dirty = True
+                    if res.post_id:
+                        self._post_return_view = "list"
+                        self._pending_target_floor = None
+                        self.open_post_async(res.post_id, page=1)
+                    else:
+                        with self._lock:
+                            self.view = "list"
+                            self._dirty = True
+                        self.load_list_async(page=1, reset_cursor=True)
+                elif res.status == "unauthorized":
+                    with self._lock:
+                        self.login_status = LoginStatus(
+                            logged_in=False, state="expired", message="Cookie 已失效"
+                        )
+                        self.status_msg = f"发帖失败：{res.message}（请用 /login 更新 Cookie）"
+                        self.status_level = "err"
+                        self._dirty = True
+                else:
+                    self._set_status(f"发帖失败（HTTP {res.http_status}）：{res.message}", "err")
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"发帖失败: {exc}", "err")
+
+        self._run_async(f"正在发布帖子到「{cat_label}」...", task)
+
+    def _run_compose_external_editor(self, fd: int, old_term: list[Any]) -> None:
+        """Suspend TUI raw mode / alternate screen, launch external editor for post body, then resume."""
+        editor_cmd = os.environ.get("VISUAL", "").strip() or os.environ.get("EDITOR", "").strip()
+        if editor_cmd:
+            cmd_parts = shlex.split(editor_cmd)
+        else:
+            for candidate in ("nano", "vim", "vi"):
+                found = shutil.which(candidate)
+                if found:
+                    cmd_parts = [found]
+                    break
+            else:
+                self._set_status("未找到可用编辑器（请设置 $EDITOR 或安装 nano/vim）", "warn")
+                return
+
+        initial = "\n".join(self.compose_body_lines)
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix="nodeseek-post-", suffix=".md")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh.write(initial)
+            # Leave TUI cleanly
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+
+            proc = subprocess.run(cmd_parts + [tmp_path], check=False)
+            if proc.returncode == 0:
+                edited = Path(tmp_path).read_text(encoding="utf-8")
+                self.compose_body_lines = edited.splitlines()
+                self.compose_focus = "body"
+                self.compose_scroll = 999999
+                self._set_status(f"已从外部编辑器载入正文（共 {len(self.compose_body_lines)} 行），输入 /send 或点击 [立即发布]", "ok")
+            else:
+                self._set_status("外部编辑器异常退出，已保留原有草稿。", "warn")
+        except OSError as exc:
+            self._set_status(f"启动外部编辑器失败: {exc}", "err")
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            # Re-enter TUI raw mode & alternate screen
+            tty.setraw(fd)
+            mouse_seq = "\x1b[?1000h\x1b[?1006h" if self.mouse_enabled else ""
+            sys.stdout.write(f"\x1b[?1049h\x1b[?2004h{mouse_seq}\x1b[2J\x1b[H")
+            sys.stdout.flush()
+            self._dirty = True
+
     def do_comment_async(self, post_id: int, content: str) -> None:
         def task() -> None:
             try:
@@ -1526,6 +1705,101 @@ class NodeSeekTUI:
             self._save_login_input(raw)
             return
 
+        # Compose view input handling
+        if self.view == "compose":
+            if raw.startswith("/"):
+                head = raw.split(" ", 1)[0].lower()
+                arg_c = raw.split(" ", 1)[1].strip() if " " in raw else ""
+                self.input_text = ""
+                self.cursor_pos = 0
+                self.cmd_popup_idx = 0
+                if head in ("/send", "/publish", "/submit", "/发布"):
+                    self.do_publish_post_async()
+                    return
+                if head in ("/editor", "/edit", "/vim", "/nano"):
+                    self._pending_editor_launch = True
+                    return
+                if head in ("/title", "/t"):
+                    if arg_c:
+                        self.compose_title = arg_c
+                        self.compose_focus = "body"
+                        self._set_status("已更新帖子标题，现在可在下方输入正文行", "ok")
+                    else:
+                        self.compose_focus = "title"
+                        self.input_text = self.compose_title
+                        self.cursor_pos = len(self.input_text)
+                        self._set_status("已切换到标题编辑，修改后按 Enter 保存", "info")
+                    return
+                if head in ("/rank", "/perm"):
+                    if arg_c:
+                        rv = normalize_post_rank(arg_c)
+                        if rv is None:
+                            self._set_status("权限可选: 0(公开) / 1~6(Lv1~Lv6) / 255(私有)", "warn")
+                            return
+                        for idx, (val, _) in enumerate(POST_RANK_OPTIONS):
+                            if val == rv:
+                                self.compose_rank_idx = idx
+                                break
+                    else:
+                        self.compose_rank_idx = (self.compose_rank_idx + 1) % len(POST_RANK_OPTIONS)
+                    _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
+                    self._set_status(f"发帖可见权限已设为: {rlbl}", "ok")
+                    return
+                if head in ("/undo", "/del"):
+                    if self.compose_body_lines:
+                        self.compose_body_lines.pop()
+                        self._set_status(f"已撤销最后一行（剩余 {len(self.compose_body_lines)} 行）", "info")
+                    else:
+                        self._set_status("正文为空，无需撤销", "info")
+                    return
+                if head in ("/clear", "/reset"):
+                    self.compose_title = ""
+                    self.compose_body_lines = []
+                    self.compose_focus = "title"
+                    self.compose_confirm_inside = False
+                    self._set_status("已清空发帖草稿", "info")
+                    return
+                if head in ("/cat", "/c") and arg_c:
+                    norm = normalize_category(arg_c)
+                    for idx, (slug, lbl) in enumerate(POSTABLE_CATEGORIES):
+                        if slug == norm:
+                            self.compose_cat_idx = idx
+                            self.compose_confirm_inside = False
+                            self._set_status(f"发帖板块已切换为: {lbl} ({slug})", "ok")
+                            return
+                    self._set_status(f"未知发帖板块: {arg_c}", "warn")
+                    return
+                self._handle_slash_command(raw)
+                return
+
+            if not raw:
+                if self.compose_focus == "body" and self.compose_body_lines:
+                    # Blank Enter in body inserts a blank paragraph line
+                    self.compose_body_lines.append("")
+                    self.compose_scroll = 999999
+                    self._set_status("已插入空行（输入 /send 或点击 [立即发布] 提交）", "info")
+                elif self.compose_focus == "title" and self.compose_title:
+                    self.compose_focus = "body"
+                    self._set_status("已切到正文输入（每按一次 Enter 追加一行，/send 发布）", "info")
+                return
+
+            if self.compose_focus == "title":
+                self.compose_title = raw
+                self.input_text = ""
+                self.cursor_pos = 0
+                self.compose_focus = "body"
+                self._set_status("标题已设置！现在可直接输入正文（每按回车追加一行），输入 /send 发布", "ok")
+                return
+
+            # Focus == "body": append line
+            self.compose_body_lines.append(self.input_text)
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.compose_scroll = 999999
+            self.compose_confirm_inside = False
+            self._set_status(f"已添加第 {len(self.compose_body_lines)} 行正文（/send 发布 · /editor 外部编辑器 · /undo 撤销）", "info")
+            return
+
         # Empty Enter
         if not raw:
             if self.view == "list" and self.posts:
@@ -1611,6 +1885,10 @@ class NodeSeekTUI:
 
         if cmd in ("/quit", "/q", "/exit"):
             self._running = False
+            return
+
+        if cmd in ("/new", "/post", "/compose", "/publish"):
+            self.open_compose_view(arg)
             return
 
         if cmd in ("/notify", "/notif", "/inbox", "/msg", "/bell"):
@@ -1985,7 +2263,7 @@ class NodeSeekTUI:
             self._post_return_view = "list"
             self.view = dest
             self.selected_floor_idx = -1
-        elif self.view in ("help", "history", "login", "status", "autocheckin", "notifications"):
+        elif self.view in ("help", "history", "login", "status", "autocheckin", "notifications", "compose"):
             self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
             self.selected_floor_idx = -1
 
@@ -2021,6 +2299,37 @@ class NodeSeekTUI:
                     self.mark_notifications_read_async(kind=NOTIFY_TABS[self.notify_tab_idx][0])
                 elif action == "notify_read_all":
                     self.mark_notifications_read_async(kind="all")
+                elif action == "compose_cat":
+                    idx = int(data)
+                    if 0 <= idx < len(POSTABLE_CATEGORIES):
+                        self.compose_cat_idx = idx
+                        self.compose_confirm_inside = False
+                        slug, lbl = POSTABLE_CATEGORIES[idx]
+                        note = "（注意：内版发帖扣 5 鸡腿）" if slug == "inside" else ""
+                        self._set_status(f"已选发帖板块：{lbl}{note}", "warn" if slug == "inside" else "info")
+                elif action == "compose_rank":
+                    self.compose_rank_idx = (self.compose_rank_idx + 1) % len(POST_RANK_OPTIONS)
+                    _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
+                    self._set_status(f"可见权限已切换为：{rlbl}", "info")
+                elif action == "compose_focus_title":
+                    self.compose_focus = "title"
+                    if self.compose_title and not self.input_text:
+                        self.input_text = self.compose_title
+                        self.cursor_pos = len(self.input_text)
+                    self._set_status("正在编辑标题，完成后按 Enter 确认", "info")
+                elif action == "compose_focus_body":
+                    self.compose_focus = "body"
+                    self._set_status("正在编辑正文，输入一行后按 Enter 追加（或点击 [打开 $EDITOR]）", "info")
+                elif action == "compose_editor":
+                    self._pending_editor_launch = True
+                elif action == "compose_clear":
+                    self.compose_title = ""
+                    self.compose_body_lines = []
+                    self.compose_focus = "title"
+                    self.compose_confirm_inside = False
+                    self._set_status("已清空发帖草稿", "info")
+                elif action == "compose_publish":
+                    self.do_publish_post_async()
                 elif action == "notify_item":
                     idx = int(data)
                     items = self._active_notify_items()
@@ -2080,6 +2389,11 @@ class NodeSeekTUI:
                         self.input_text = cmd_obj.name + " "
                         self.cursor_pos = len(self.input_text)
                         self.cmd_popup_idx = 0
+                    elif self.view == "compose":
+                        self.input_text = cmd_obj.name
+                        self.cursor_pos = len(self.input_text)
+                        self.cmd_popup_idx = 0
+                        self._execute_input()
                     else:
                         self.input_text = ""
                         self.cursor_pos = 0
@@ -2112,6 +2426,12 @@ class NodeSeekTUI:
                 )
                 self.cursor_pos += len(cleaned)
                 self._set_status("已粘贴内容，按 Enter 确认保存（Esc 取消）", "info")
+            elif self.view == "compose" and self.compose_focus == "body" and ("\n" in pasted or "\r" in pasted):
+                pasted_lines = pasted.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                self.compose_body_lines.extend(pasted_lines)
+                self.compose_scroll = 999999
+                self.compose_confirm_inside = False
+                self._set_status(f"已粘贴 {len(pasted_lines)} 行到正文（当前共 {len(self.compose_body_lines)} 行，/send 发布）", "ok")
             else:
                 flat = pasted.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
                 self.input_text = (
@@ -2210,6 +2530,12 @@ class NodeSeekTUI:
                 self.cursor_pos -= 1
                 self.cmd_popup_idx = 0
                 self._dirty = True
+            elif self.view == "compose" and self.compose_focus == "body" and self.compose_body_lines:
+                # Pull last body line back into input box for easy editing!
+                last_line = self.compose_body_lines.pop()
+                self.input_text = last_line
+                self.cursor_pos = len(last_line)
+                self._dirty = True
             return
 
         if key == "DELETE":
@@ -2236,7 +2562,7 @@ class NodeSeekTUI:
             return
 
         # Slash command popup navigation
-        popup_cmds = match_slash_commands(self.input_text) if self.view != "login" else []
+        popup_cmds = self._popup_commands()
         if popup_cmds and " " not in self.input_text:
             if key == "UP":
                 self.cmd_popup_idx = (self.cmd_popup_idx - 1) % len(popup_cmds)
@@ -2253,6 +2579,19 @@ class NodeSeekTUI:
                 self.cmd_popup_idx = 0
                 self._dirty = True
                 return
+
+        # TAB in Compose View (when input empty): toggle title <-> body focus!
+        if key in ("TAB", "SHIFT_TAB") and self.view == "compose" and not self.input_text:
+            self.compose_focus = "body" if self.compose_focus == "title" else "title"
+            if self.compose_focus == "title" and self.compose_title:
+                self.input_text = self.compose_title
+                self.cursor_pos = len(self.input_text)
+            self._set_status(
+                "当前焦点：标题（输入后按 Enter 确认）" if self.compose_focus == "title" else "当前焦点：正文（每按 Enter 追加一行，/send 发布）",
+                "info",
+            )
+            self._dirty = True
+            return
 
         # TAB in Auto Check-in View (when input empty): toggle random <-> fixed mode!
         if key in ("TAB", "SHIFT_TAB") and self.view == "autocheckin" and not self.input_text:
@@ -2291,6 +2630,9 @@ class NodeSeekTUI:
             elif self.view == "list":
                 self.tab_index = (self.tab_index - 1) % len(CATEGORY_TABS)
                 self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "compose":
+                self.compose_cat_idx = (self.compose_cat_idx - 1) % len(POSTABLE_CATEGORIES)
+                self.compose_confirm_inside = False
             elif self.view == "notifications":
                 self.notify_tab_idx = (self.notify_tab_idx - 1) % len(NOTIFY_TABS)
                 self.notify_selected_idx = 0
@@ -2311,6 +2653,9 @@ class NodeSeekTUI:
             elif self.view == "list":
                 self.tab_index = (self.tab_index + 1) % len(CATEGORY_TABS)
                 self.load_list_async(page=1, reset_cursor=True)
+            elif self.view == "compose":
+                self.compose_cat_idx = (self.compose_cat_idx + 1) % len(POSTABLE_CATEGORIES)
+                self.compose_confirm_inside = False
             elif self.view == "notifications":
                 self.notify_tab_idx = (self.notify_tab_idx + 1) % len(NOTIFY_TABS)
                 self.notify_selected_idx = 0
@@ -2333,6 +2678,8 @@ class NodeSeekTUI:
                 self.notify_selected_idx = max(0, self.notify_selected_idx - step)
             elif self.view == "message_thread":
                 self.thread_scroll = max(0, self.thread_scroll - step)
+            elif self.view == "compose":
+                self.compose_scroll = max(0, self.compose_scroll - step)
             elif self.view == "post":
                 self.post_scroll = max(0, self.post_scroll - step)
             elif self.view == "status":
@@ -2348,6 +2695,8 @@ class NodeSeekTUI:
                 self.notify_selected_idx = min(len(self._active_notify_items()) - 1, self.notify_selected_idx + step)
             elif self.view == "message_thread":
                 self.thread_scroll += step
+            elif self.view == "compose":
+                self.compose_scroll += step
             elif self.view == "post":
                 self.post_scroll += step
             elif self.view == "status":
@@ -2396,6 +2745,8 @@ class NodeSeekTUI:
     def _popup_commands(self) -> list[SlashCommand]:
         if self.view == "login":
             return []
+        if self.view == "compose":
+            return match_slash_commands(self.input_text, COMPOSE_SLASH_COMMANDS)
         return match_slash_commands(self.input_text)
 
     def _viewport_height(self) -> int:
@@ -2514,6 +2865,8 @@ class NodeSeekTUI:
             left_plain = " ‹ 返回 │ 通知中心 "
         elif self.view == "message_thread" and self.current_thread is not None:
             left_plain = f" ‹ 通知 │ 对话：{truncate_display(self.current_thread.peer_name, 16)} "
+        elif self.view == "compose":
+            left_plain = " ‹ 返回 │ 发布新帖子 "
         elif self.view == "login":
             left_plain = " ‹ 返回 │ 登录配置 "
         elif self.view == "help":
@@ -2550,7 +2903,48 @@ class NodeSeekTUI:
         self._hit_regions.append((1, badge_col_start, badge_col_start + badge_w + 1, "header_login", None))
 
         # Second header row
-        if self.view == "notifications":
+        if self.view == "compose":
+            _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
+            rank_btn = f"[权限:{rlbl}]"
+            pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布]"
+            right_plain = f"{rank_btn} {pub_btn}"
+            right_w = display_width(right_plain)
+            tab_avail = max(14, inner_w - right_w - 3)
+            tab_chunks: list[str] = []
+            used_w = 0
+            cur_col = 3
+            # Keep active category always visible by sliding start if needed
+            start_cat = 0
+            if self.compose_cat_idx >= 7:
+                start_cat = max(0, self.compose_cat_idx - 5)
+            for idx in range(start_cat, len(POSTABLE_CATEGORIES)):
+                _, label = POSTABLE_CATEGORIES[idx]
+                cell_plain = f" {label} "
+                cw = display_width(cell_plain)
+                if used_w + cw + 1 > tab_avail:
+                    break
+                if idx == self.compose_cat_idx:
+                    tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
+                else:
+                    tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + cw - 1, "compose_cat", idx))
+                cur_col += cw + 1
+                used_w += cw + 1
+            tabs_str = " ".join(tab_chunks)
+            tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
+            pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
+            rk_col = 3 + tabs_plain_w + pad
+            rk_w = display_width(rank_btn)
+            pb_col = rk_col + rk_w + 1
+            pb_w = display_width(pub_btn)
+            self._hit_regions.append((2, rk_col, rk_col + rk_w - 1, "compose_rank", None))
+            self._hit_regions.append((2, pb_col, pb_col + pb_w - 1, "compose_publish", None))
+            pub_style = f"{t.red}{BOLD}" if self.compose_confirm_inside else f"{t.green}{BOLD}"
+            mid = (
+                f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
+                f"{t.accent}{rank_btn}{RESET} {pub_style}{pub_btn}{RESET} {t.accent}│{RESET}"
+            )
+        elif self.view == "notifications":
             uc = self.unread_counts
             tab_counts = [uc.at_me, uc.reply, uc.message]
             right_btn1 = "[本页已读]"
@@ -3233,6 +3627,95 @@ class NodeSeekTUI:
             chunk.append("")
         return chunk[:h]
 
+    def _render_compose_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        cat_slug, cat_label = POSTABLE_CATEGORIES[self.compose_cat_idx]
+        rank_val, rank_label = POST_RANK_OPTIONS[self.compose_rank_idx]
+        thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
+        lines: list[str] = []
+
+        fee_note = f"  {t.yellow}{BOLD}⚠ 内版发帖将扣除 5 鸡腿{RESET}" if cat_slug == "inside" else ""
+        lines.append(
+            f"  {t.accent}{BOLD}板块:{RESET} {t.yellow}{BOLD}[{cat_label} ({cat_slug})]{RESET}   "
+            f"{t.accent}{BOLD}可见权限:{RESET} {t.green}{rank_label}{RESET}"
+            f"{f' (Lv.{rank_val}+)' if 1 <= rank_val <= 6 else ''}{fee_note}"
+        )
+
+        # Clickable action bar (row 4 + 1 = 5)
+        btn_row = 4 + len(lines)
+        ed_btn = "[打开 $EDITOR 写长文]"
+        clr_btn = "[清空草稿]"
+        pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布 (/send)]"
+        lines.append(f"  {t.accent}{BOLD}{ed_btn}{RESET}   {t.muted}{clr_btn}{RESET}   {t.green}{BOLD}{pub_btn}{RESET}")
+        c1 = 3
+        e_w = display_width(ed_btn)
+        c2 = c1 + e_w + 3
+        cl_w = display_width(clr_btn)
+        c3 = c2 + cl_w + 3
+        p_w = display_width(pub_btn)
+        if btn_row < 4 + h:
+            self._hit_regions.append((btn_row, c1, c1 + e_w - 1, "compose_editor", None))
+            self._hit_regions.append((btn_row, c2, c2 + cl_w - 1, "compose_clear", None))
+            self._hit_regions.append((btn_row, c3, c3 + p_w - 1, "compose_publish", None))
+
+        lines.append(thin)
+
+        # Title section (clickable)
+        title_row = 4 + len(lines)
+        t_ptr = f"{t.accent}{BOLD}▸{RESET}" if self.compose_focus == "title" else " "
+        t_disp = (
+            f"{BOLD}{t.text}{truncate_display(self.compose_title, max(12, w - 16))}{RESET}"
+            if self.compose_title
+            else f"{t.muted}（未填写，请在下方输入标题后按 Enter）{RESET}"
+        )
+        lines.append(f"{t_ptr} {t.yellow}{BOLD}标题:{RESET} {t_disp}")
+        if title_row < 4 + h:
+            self._hit_regions.append((title_row, 1, w, "compose_focus_title", None))
+
+        lines.append(thin)
+
+        # Body header (clickable)
+        body_hdr_row = 4 + len(lines)
+        b_ptr = f"{t.accent}{BOLD}▸{RESET}" if self.compose_focus == "body" else " "
+        char_cnt = sum(len(x) for x in self.compose_body_lines)
+        lines.append(
+            f"{b_ptr} {t.accent}{BOLD}正文 (Markdown):{RESET} "
+            f"{t.muted}共 {len(self.compose_body_lines)} 行 · {char_cnt} 字  "
+            f"（每按 Enter 追加一行 · 支持多行粘贴 · /editor 调用外部编辑器 · /undo 撤销）{RESET}"
+        )
+        if body_hdr_row < 4 + h:
+            self._hit_regions.append((body_hdr_row, 1, w, "compose_focus_body", None))
+
+        # Body content viewport
+        body_slots = max(1, h - len(lines) - 1)
+        wrapped_body: list[str] = []
+        body_w = max(20, w - 10)
+        if not self.compose_body_lines:
+            wrapped_body.append(f"    {t.muted}（正文为空，输入内容后按 Enter 追加，或点击 [打开 $EDITOR 写长文]）{RESET}")
+        else:
+            for idx, raw_l in enumerate(self.compose_body_lines, start=1):
+                num_s = f"{idx:>3} │ "
+                chunks = _wrap_text_cjk(raw_l, body_w) if raw_l else [""]
+                for ci, ch_txt in enumerate(chunks):
+                    prefix = f"  {t.muted}{num_s}{RESET}" if ci == 0 else f"  {t.muted}    │ {RESET}"
+                    wrapped_body.append(f"{prefix}{t.text}{ch_txt}{RESET}" if t.text else f"{prefix}{ch_txt}")
+
+        max_sc = max(0, len(wrapped_body) - body_slots)
+        self.compose_scroll = max(0, min(self.compose_scroll, max_sc))
+        vis_body = wrapped_body[self.compose_scroll : self.compose_scroll + body_slots]
+        for ln in vis_body:
+            row_n = 4 + len(lines)
+            if row_n < 4 + h:
+                self._hit_regions.append((row_n, 1, w, "compose_focus_body", None))
+            lines.append(ln)
+
+        while len(lines) < h - 1:
+            lines.append("")
+        lines.append(
+            f"  {t.muted}命令: /send 发布 · /editor 外部编辑器 · /title 改标题 · /rank 切权限 · /undo 删末行 · /clear 清空{RESET}"
+        )
+        return lines[:h]
+
     def _render_login_view(self, w: int, h: int) -> list[str]:
         t = self.theme
         lines = [
@@ -3327,6 +3810,15 @@ class NodeSeekTUI:
             title = " 后台自动签到管理（按 Space 一键开关） "
             right_tag = " [Space 开关 · Tab 切模式 · Esc 返回] "
             placeholder = "按 Space 一键开关，或输入 /autocheckin on|off|00:00|delay 30..."
+        elif self.view == "compose":
+            if self.compose_focus == "title":
+                title = " 发帖：输入帖子标题后按 Enter "
+                right_tag = " [←→ 切板块 · Tab 切正文] "
+                placeholder = "输入帖子标题（或 /editor 打开编辑器、/rank 切权限）..."
+            else:
+                title = " 发帖：输入正文（Enter 追加行 · /send 发布） "
+                right_tag = " [Tab 改标题 · /editor 长文] "
+                placeholder = "输入 Markdown 正文行，支持多行粘贴；写完后输入 /send 发布..."
         elif self.view == "notifications":
             bell_s = "开" if self.cfg.effective_notify_bell() else "关"
             title = f" 通知中心（响铃提醒:{bell_s} · /notify bell 切换） "
@@ -3403,6 +3895,8 @@ class NodeSeekTUI:
         t = self.theme
         if self.view == "post":
             hint = " 点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→/点击 ‹› 翻页  Enter 发送评论  右键/Esc 返回"
+        elif self.view == "compose":
+            hint = " ←→/点击 选板块  Tab 切标题↔正文  Enter 确认/追加行  /editor 外部编辑器  /send 或点击 [立即发布]  Esc 返回"
         elif self.view == "notifications":
             hint = " 单击选中·双击/Enter 打开  ←→ 切分类(@我/回复/私信)  r 标当前已读  a 本页已读  Ctrl+R 刷新  Esc 返回"
         elif self.view == "message_thread":
@@ -3434,6 +3928,8 @@ class NodeSeekTUI:
                 body_lines = self._render_notifications_view(w, vh)
             elif self.view == "message_thread":
                 body_lines = self._render_message_thread_view(w, vh)
+            elif self.view == "compose":
+                body_lines = self._render_compose_view(w, vh)
             elif self.view == "help":
                 body_lines = self._render_help_view(w, vh)
             elif self.view == "history":
@@ -3542,6 +4038,10 @@ class NodeSeekTUI:
                 if ring_bell:
                     sys.stdout.write("\a")
                     sys.stdout.flush()
+
+                if self._pending_editor_launch:
+                    self._pending_editor_launch = False
+                    self._run_compose_external_editor(fd, old_term)
 
                 if self._dirty:
                     self._render_frame()

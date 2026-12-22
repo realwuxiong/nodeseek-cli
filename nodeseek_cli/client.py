@@ -19,13 +19,17 @@ from nodeseek_cli.parsers import (
     MessageConversation,
     MessageThread,
     NotificationItem,
+    POSTABLE_CATEGORIES,
     PostDetail,
     PostListPage,
     PostSummary,
     UnreadCounts,
     UserProfile,
     build_account_dashboard,
+    extract_post_id,
     extract_user_from_html,
+    normalize_category,
+    normalize_post_rank,
     parse_credit_entries,
     parse_message_conversations,
     parse_message_thread,
@@ -68,6 +72,20 @@ class CheckinResult:
 class CommentResult:
     status: str  # "success" | "unauthorized" | "error"
     message: str
+    redirect: str = ""
+    redirect_hash: str = ""
+    http_status: int = 200
+    raw: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CreatePostResult:
+    status: str  # "success" | "unauthorized" | "error"
+    message: str
+    post_id: int | None = None
     redirect: str = ""
     redirect_hash: str = ""
     http_status: int = 200
@@ -353,6 +371,70 @@ class NodeSeekClient:
                 "发表评论触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
             )
         return parse_comment_response(status, body)
+
+    def create_post(
+        self,
+        *,
+        title: str,
+        content: str,
+        category: str = "daily",
+        rank: int = 0,
+    ) -> CreatePostResult:
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "未配置 NodeSeek Cookie，无法发帖。请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
+            )
+        clean_title = title.strip()
+        if not clean_title:
+            raise NodeSeekError("帖子标题不能为空。")
+        clean_content = content.strip()
+        if not clean_content:
+            raise NodeSeekError("帖子正文不能为空。")
+
+        cat_slug = normalize_category(category)
+        valid_cats = {k for k, _ in POSTABLE_CATEGORIES}
+        if cat_slug not in valid_cats:
+            raise NodeSeekError(
+                f"不支持的发帖板块 '{category}'，可选: {', '.join(k for k, _ in POSTABLE_CATEGORIES)}"
+            )
+
+        norm_rank = normalize_post_rank(rank)
+        if norm_rank is None:
+            raise NodeSeekError("不支持的可见权限等级，可选: 0(公开) / 1~6(Lv1~Lv6) / 255(私有)。")
+
+        url = f"{self.config.base_url}/api/content/new-discussion"
+        payload = json.dumps(
+            {
+                "title": clean_title,
+                "content": clean_content,
+                "category": cat_slug,
+                "mode": "new-discussion",
+                "rank": norm_rank,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json",
+                "csrf-token": _random_csrf_token(16),
+                "Origin": self.config.base_url,
+                "Referer": f"{self.config.base_url}/new-discussion",
+            },
+        )
+        status, resp_headers, body = self._request(
+            url,
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "发帖触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        return parse_create_post_response(status, body)
 
     def fetch_login_status(self, sample_post_id: int | None = None) -> LoginStatus:
         cookie = self.config.effective_cookie()
@@ -760,6 +842,61 @@ def parse_comment_response(http_status: int, body: str) -> CommentResult:
         )
 
     return CommentResult(
+        status="error",
+        message=message,
+        http_status=http_status,
+        raw=payload,
+    )
+
+
+def parse_create_post_response(http_status: int, body: str) -> CreatePostResult:
+    """Parse NodeSeek /api/content/new-discussion JSON response."""
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        payload = None
+
+    message = ""
+    if payload is not None:
+        message = str(payload.get("message") or payload.get("msg") or "").strip()
+    if not message:
+        message = body.strip()[:200] or f"HTTP {http_status}"
+
+    low_msg = message.lower()
+    if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
+        return CreatePostResult(
+            status="unauthorized",
+            message=f"未登录或 Cookie 已过期（{message}）",
+            http_status=http_status,
+            raw=payload,
+        )
+
+    if payload is not None and payload.get("success") is True:
+        redirect = str(payload.get("redirect") or "")
+        redirect_hash = str(payload.get("redirectHash") or "")
+        post_id: int | None = None
+        raw_pid = payload.get("postId") or payload.get("post_id")
+        if isinstance(raw_pid, int):
+            post_id = raw_pid
+        elif isinstance(raw_pid, str) and raw_pid.isdigit():
+            post_id = int(raw_pid)
+        if post_id is None and redirect:
+            pid, _ = extract_post_id(redirect)
+            post_id = pid
+        return CreatePostResult(
+            status="success",
+            message=message if message != f"HTTP {http_status}" else "帖子发布成功",
+            post_id=post_id,
+            redirect=redirect,
+            redirect_hash=redirect_hash,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    return CreatePostResult(
         status="error",
         message=message,
         http_status=http_status,
