@@ -116,6 +116,7 @@ from nodeseek_cli.ui import (
 )
 from nodeseek_cli.updater import (
     UpdateInfo,
+    check_for_updates,
     extract_version_from_init,
     is_newer_version,
     parse_version_tuple,
@@ -704,6 +705,26 @@ class TestAutoCheckinAndLogs(unittest.TestCase):
 
 
 class TestUpdater(unittest.TestCase):
+    def test_update_check_reads_version_from_reported_commit(self) -> None:
+        sha = "a" * 40
+        repo = "realwuxiong/nodeseek-cli"
+        api_url = f"https://api.github.com/repos/{repo}/commits/master"
+        raw_url = f"https://raw.githubusercontent.com/{repo}/{sha}/nodeseek_cli/__init__.py"
+        responses = {
+            api_url: json.dumps({"sha": sha, "commit": {"message": "Version bump"}}).encode(),
+            raw_url: b'__version__ = "0.2.1"\n',
+            f"https://raw.githubusercontent.com/{repo}/master/nodeseek_cli/__init__.py": b'__version__ = "0.2.0"\n',
+        }
+        with (
+            patch("nodeseek_cli.updater._detect_local_install", return_value=("git", sha, repo, "master")),
+            patch("nodeseek_cli.updater._http_get_bytes", side_effect=lambda url, **kwargs: responses[url]),
+            patch("nodeseek_cli.updater._save_update_cache"),
+            patch("nodeseek_cli.updater.__version__", "0.2.1"),
+        ):
+            info = check_for_updates(cfg=Config())
+        self.assertEqual(info.latest_label(), "v0.2.1 (aaaaaaa)")
+        self.assertFalse(info.has_update)
+
     @unittest.skipUnless(shutil.which("git"), "Git is required for self-update")
     def test_git_update_replaces_installed_code_with_remote(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:

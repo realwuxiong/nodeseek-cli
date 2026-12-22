@@ -248,8 +248,9 @@ def check_for_updates(
     except Exception as exc:
         api_err = exc
 
-    # 2) Fetch remote __init__.py to read __version__
-    raw_init_url = f"https://raw.githubusercontent.com/{repo}/{branch}/nodeseek_cli/__init__.py"
+    # Branch URLs may be cached independently of the commit API.
+    version_ref = latest_commit or branch
+    raw_init_url = f"https://raw.githubusercontent.com/{repo}/{version_ref}/nodeseek_cli/__init__.py"
     try:
         raw_init = _http_get_bytes(raw_init_url, cfg=cfg, timeout=timeout, accept="text/plain")
         latest_ver = extract_version_from_init(raw_init.decode("utf-8", errors="replace"))
