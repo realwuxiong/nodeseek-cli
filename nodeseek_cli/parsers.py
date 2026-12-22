@@ -204,12 +204,13 @@ class PostListPage:
     page: int = 1
     total_pages: int = 1
     category: str = ""
-    source: str = "web"  # "web" | "rss"
+    source: str = "web"  # "web" | "search" | "rss"
     sort_by: str = "replyTime"
     current_user: UserProfile | None = None
+    keyword: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "page": self.page,
             "total_pages": self.total_pages,
             "category": self.category,
@@ -218,6 +219,9 @@ class PostListPage:
             "posts": [p.to_dict() for p in self.posts],
             "current_user": self.current_user.to_dict() if self.current_user else None,
         }
+        if self.keyword:
+            data["keyword"] = self.keyword
+        return data
 
 
 @dataclass
@@ -1234,13 +1238,15 @@ class _NodeSeekListParser(HTMLParser):
             self._in_temp_script = True
             return
 
-        # Pagination links: /page-100 or /categories/tech/page-100, and active sort tab
+        # Pagination links: /page-100, /categories/tech/page-100, or /search?q=...&page=100, and active sort tab
         if tag_l == "a" and self._item_depth is None:
             data_sort = attr_map.get("data-sort", "")
             if data_sort in ("postTime", "replyTime") and _has_class(attr_map, "selected"):
                 self.selected_sort = data_sort
             href = attr_map.get("href", "")
             pm = re.search(r"/page-(\d+)(?:\b|$)", href)
+            if not pm and "/search" in href:
+                pm = re.search(r"[?&]page=(\d+)(?:&|$)", href)
             if pm:
                 try:
                     self.max_page = max(self.max_page, int(pm.group(1)))
@@ -1405,6 +1411,8 @@ def parse_post_list_html(
     category: str = "",
     sort_by: str = "",
     base_url: str = "https://www.nodeseek.com",
+    source: str = "web",
+    keyword: str = "",
 ) -> PostListPage:
     """Parse a NodeSeek main-site post listing page into PostListPage."""
     parser = _NodeSeekListParser()
@@ -1448,9 +1456,10 @@ def parse_post_list_html(
         page=page,
         total_pages=max(page, parser.max_page),
         category=category,
-        source="web",
+        source=source,
         sort_by=parser.selected_sort or sort_by or "replyTime",
         current_user=current_user,
+        keyword=keyword,
     )
 
 

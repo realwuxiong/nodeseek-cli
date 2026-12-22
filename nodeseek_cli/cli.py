@@ -190,6 +190,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     cfg = load_config()
     client = NodeSeekClient(cfg, timeout=args.timeout)
     cat_norm = normalize_category(args.category) if args.category else ""
+    keyword = (args.keyword or "").strip()
     sort_req = normalize_sort_by(args.sort) if args.sort else None
     if args.sort and sort_req is None:
         print(
@@ -205,17 +206,61 @@ def cmd_list(args: argparse.Namespace) -> int:
     total_pages = 1
     source = "web"
     fallback_note = ""
+    current_user = None
 
     if args.rss or args.rss_url:
         source = "rss"
-        current_user = None
         try:
             posts = client.fetch_rss(rss_url=args.rss_url)
         except NodeSeekError as exc:
             print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
             return 1
+    elif keyword:
+        try:
+            page_data = client.search_posts(
+                keyword,
+                category=cat_norm,
+                page=page_num,
+                sort_by=sort_used,
+            )
+            posts = page_data.posts
+            total_pages = page_data.total_pages
+            sort_used = page_data.sort_by
+            current_user = page_data.current_user
+            source = "search"
+        except AuthRequiredError as exc:
+            # Graceful fallback to current-page local filtering when not logged in
+            try:
+                page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
+                posts = page_data.posts
+                total_pages = page_data.total_pages
+                sort_used = page_data.sort_by
+                current_user = page_data.current_user
+                source = "web"
+                fallback_note = f"{exc} 已回退为仅筛选当前页（登录后启用官方全站搜索）。"
+            except CloudflareChallengeError as cf_exc:
+                try:
+                    posts = client.fetch_rss()
+                    source = "rss"
+                    fallback_note = f"{cf_exc} 已自动回退至官方 RSS 本地筛选。"
+                except NodeSeekError:
+                    print(paint(f"错误: {cf_exc}", Style.YELLOW), file=sys.stderr)
+                    return 3
+            except NodeSeekError as exc2:
+                print(paint(f"错误: {exc2}", Style.RED), file=sys.stderr)
+                return 1
+        except CloudflareChallengeError as exc:
+            try:
+                posts = client.fetch_rss()
+                source = "rss"
+                fallback_note = f"{exc} 已自动回退至官方 RSS 本地筛选。"
+            except NodeSeekError:
+                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+                return 3
+        except NodeSeekError as exc:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
     else:
-        current_user = None
         try:
             page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
             posts = page_data.posts
@@ -238,7 +283,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     filtered = _filter_posts(
         posts,
         category=cat_norm if source == "rss" else "",
-        keyword=args.keyword or "",
+        keyword="" if source == "search" else keyword,
         author=args.author or "",
     )
     if args.limit and args.limit > 0:
@@ -247,28 +292,32 @@ def cmd_list(args: argparse.Namespace) -> int:
     save_list_cache([p.to_dict() for p in filtered])
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "source": source,
-                    "sort_by": sort_used,
-                    "page": page_num,
-                    "total_pages": total_pages,
-                    "count": len(filtered),
-                    "posts": [p.to_dict() for p in filtered],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "source": source,
+            "sort_by": sort_used,
+            "page": page_num,
+            "total_pages": total_pages,
+            "count": len(filtered),
+            "posts": [p.to_dict() for p in filtered],
+        }
+        if keyword:
+            payload["keyword"] = keyword
+        if fallback_note:
+            payload["note"] = fallback_note
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    src_label = f"主站第 {page_num}/{total_pages} 页 · {sort_label(sort_used)}" if source == "web" else "RSS"
+    if source == "search":
+        src_label = f"官方全站搜索第 {page_num}/{total_pages} 页 · {sort_label(sort_used)}"
+    elif source == "web":
+        src_label = f"主站第 {page_num}/{total_pages} 页 · {sort_label(sort_used)}"
+    else:
+        src_label = "RSS"
     title_parts = [f"NodeSeek 帖子列表（{src_label} · 共 {len(filtered)} 篇）"]
     if cat_norm:
         title_parts.append(f"分类: {category_short(cat_norm)}")
-    if args.keyword:
-        title_parts.append(f"关键词: {args.keyword}")
+    if keyword:
+        title_parts.append(f"关键词: {keyword}")
     if args.author:
         title_parts.append(f"作者: {args.author}")
 
@@ -291,10 +340,27 @@ def cmd_list(args: argparse.Namespace) -> int:
             header=" | ".join(title_parts),
         )
     )
-    if source == "web" and page_num < total_pages:
+    if source in ("web", "search") and page_num < total_pages:
         cat_arg = f" -c {cat_norm}" if cat_norm else ""
-        print(paint(f"下一页: nodeseek list{cat_arg} -p {page_num + 1}", Style.DIM))
+        if source == "search" and getattr(args, "_from_search_cmd", False):
+            print(paint(f"下一页: nodeseek search {shlex.quote(keyword)}{cat_arg} -p {page_num + 1}", Style.DIM))
+        elif keyword:
+            print(paint(f"下一页: nodeseek list{cat_arg} -k {shlex.quote(keyword)} -p {page_num + 1}", Style.DIM))
+        else:
+            print(paint(f"下一页: nodeseek list{cat_arg} -p {page_num + 1}", Style.DIM))
     return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    kw = " ".join(args.keyword).strip()
+    if not kw:
+        print(paint("错误: 请输入要搜索的关键词。", Style.RED), file=sys.stderr)
+        return 1
+    args.keyword = kw
+    args.rss = False
+    args.rss_url = None
+    args._from_search_cmd = True
+    return cmd_list(args)
 
 
 def cmd_post(args: argparse.Namespace) -> int:
@@ -1543,8 +1609,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "常用示例:\n"
             "  nodeseek                        # 启动全屏交互界面（输入框 + 上下左右浏览 + 斜杠命令）\n"
-            "  nodeseek list                   # 查看最新帖子列表（走官方 RSS，免登录）\n"
-            "  nodeseek list -c tech -k vps    # 筛选技术版包含 vps 的帖子\n"
+            "  nodeseek list                   # 查看主站最新帖子列表（支持 --rss 免登录）\n"
+            "  nodeseek search vps -c trade    # 官方全站搜索交易区包含 vps 的帖子（支持翻页）\n"
+            "  nodeseek list -c tech -k vps    # 按关键词搜索技术版帖子（已登录自动走官方全站搜索）\n"
             "  nodeseek post 1                 # 查看列表中第 1 篇帖子详情与评论\n"
             "  nodeseek new -c tech -t 标题 正文 # 发布新帖子（支持 -f 文件 / --editor）\n"
             "  nodeseek comment 1147531 前排支持 # 对指定帖子发表评论\n"
@@ -1575,7 +1642,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("-c", "--category", help="按板块筛选（如 daily/tech/trade/review 或 日常/技术/交易）")
     p_list.add_argument("-p", "--page", type=int, default=1, help="页码（默认第 1 页）")
     p_list.add_argument("--sort", help="排序方式：post(最新发布/新帖子) 或 reply(最新更新/新评论)")
-    p_list.add_argument("-k", "--keyword", help="按标题或摘要关键词过滤")
+    p_list.add_argument("-k", "--keyword", help="关键词搜索（已登录自动调用官方全站 /search，未登录回退当前页筛选）")
     p_list.add_argument("-a", "--author", help="按作者用户名过滤")
     p_list.add_argument("-n", "--limit", type=int, default=30, help="最多显示条数（默认 30，传 0 显示整页全部）")
     p_list.add_argument("-s", "--snippet", action="store_true", help="显示摘要、最后回复和帖子链接")
@@ -1583,6 +1650,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--rss-url", help="自定义 RSS 地址")
     p_list.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_list.set_defaults(func=cmd_list)
+
+    # search
+    p_search = sub.add_parser("search", aliases=["find", "s"], help="调用 NodeSeek 官方 /search 全站搜索帖子（支持板块、排序与翻页）")
+    p_search.add_argument("keyword", nargs="+", help="搜索关键词")
+    p_search.add_argument("-c", "--category", help="限定板块（如 daily/tech/trade/review 或 日常/技术/交易）")
+    p_search.add_argument("-p", "--page", type=int, default=1, help="页码（默认第 1 页）")
+    p_search.add_argument("--sort", help="排序方式：post(最新发布/新帖子) 或 reply(最新更新/新评论)")
+    p_search.add_argument("-a", "--author", help="在搜索结果中再按作者用户名过滤")
+    p_search.add_argument("-n", "--limit", type=int, default=30, help="最多显示条数（默认 30，传 0 显示整页全部）")
+    p_search.add_argument("-s", "--snippet", action="store_true", help="显示摘要、最后回复和帖子链接")
+    p_search.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_search.set_defaults(func=cmd_search)
 
     # post
     p_post = sub.add_parser("post", aliases=["show", "view", "read"], help="查看帖子详情与回复")

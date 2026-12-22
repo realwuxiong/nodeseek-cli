@@ -20,7 +20,13 @@ from nodeseek_cli.autocheckin import (
     render_service_unit,
     render_timer_unit,
 )
-from nodeseek_cli.client import parse_checkin_response, parse_comment_response, parse_create_post_response
+from nodeseek_cli.client import (
+    AuthRequiredError,
+    NodeSeekClient,
+    parse_checkin_response,
+    parse_comment_response,
+    parse_create_post_response,
+)
 from nodeseek_cli.config import (
     MAX_TOTAL_LOG_BYTES,
     Config,
@@ -979,6 +985,105 @@ class TestCreatePost(unittest.TestCase):
         app._handle_event("osc", "11;rgb:1a1a/1b1b/2626")
         self.assertIs(app.theme, DARK_THEME)
         self.assertEqual(app.input_text, "")
+
+    def test_official_search_parser_client_cli_and_tui(self) -> None:
+        # 1. Parser extracts /search?q=...&page=N pagination links and search metadata
+        u_b64 = base64.b64encode(
+            json.dumps({"user": {"member_id": 7, "member_name": "searcher", "rank": 2, "coin": 50}}).encode("utf-8")
+        ).decode("ascii")
+        search_html = f"""<!doctype html>
+        <html><body>
+          <a data-sort="postTime" class="selected">新帖子</a>
+          <div class="nsk-pager">
+            <a href="/search?q=vps&amp;category=trade&amp;page=2">2</a>
+            <a href="/search?q=vps&amp;category=trade&amp;page=42">..42</a>
+          </div>
+          <ul class="post-list">
+            <li class="post-list-item">
+              <div class="post-list-content">
+                <div class="post-title"><a href="/post-1148001-1">出一台特价机器（正文含关键配置）</a></div>
+                <div class="post-info">
+                  <span class="info-item info-author"><a href="/space/12">seller</a></span>
+                  <span class="info-item info-views"><span>88</span></span>
+                  <span class="info-item info-comments-count"><span>6</span></span>
+                  <time title="2026-12-22 18:00:00" datetime="2026-12-22T10:00:00.000Z">2m ago</time>
+                  <a href="/categories/trade" class="info-item post-category">Trade</a>
+                </div>
+              </div>
+            </li>
+          </ul>
+          <script id="temp-script" type="application/json">{u_b64}</script>
+        </body></html>
+        """
+        page = parse_post_list_html(search_html, page=1, category="trade", source="search", keyword="vps")
+        self.assertEqual(page.source, "search")
+        self.assertEqual(page.keyword, "vps")
+        self.assertEqual(page.total_pages, 42)
+        self.assertEqual(page.sort_by, "postTime")
+        self.assertEqual(len(page.posts), 1)
+        self.assertEqual(page.posts[0].post_id, 1148001)
+
+        # 2. Client search_posts: requires cookie, detects Google 302 redirect, handles empty 404
+        client_no_cookie = NodeSeekClient(Config(cookie=""))
+        with self.assertRaises(AuthRequiredError):
+            client_no_cookie.search_posts("vps")
+
+        client = NodeSeekClient(Config(cookie="session=abc123"))
+        recorded: list[tuple[str, bool, str]] = []
+
+        def fake_request_ok(url: str, *, method: str = "GET", data=None, headers=None, follow_redirects: bool = True):
+            recorded.append((url, follow_redirects, (headers or {}).get("Cookie", "")))
+            return 200, {}, search_html
+
+        client._request = fake_request_ok  # type: ignore[method-assign]
+        res = client.search_posts("vps 测试", category="交易", page=2, sort_by="postTime")
+        self.assertEqual(res.source, "search")
+        self.assertEqual(res.total_pages, 42)
+        self.assertEqual(len(recorded), 1)
+        req_url, follow_redir, req_cookie = recorded[0]
+        self.assertFalse(follow_redir)
+        self.assertIn("/search?q=vps+", req_url)
+        self.assertIn("category=trade", req_url)
+        self.assertIn("page=2", req_url)
+        self.assertIn("sortBy=postTime", req_cookie)
+
+        # Redirect to Google -> AuthRequiredError
+        client._request = lambda *a, **kw: (302, {"Location": "https://www.google.com/search?q=site:www.nodeseek.com&q=vps"}, "")  # type: ignore[method-assign]
+        with self.assertRaises(AuthRequiredError):
+            client.search_posts("vps")
+
+        # HTTP 404 with temp-script -> empty PostListPage (0 matches)
+        empty_html = f'<html><body><script id="temp-script" type="application/json">{u_b64}</script></body></html>'
+        client._request = lambda *a, **kw: (404, {}, empty_html)  # type: ignore[method-assign]
+        empty_res = client.search_posts("nonexistent_kw_xyz", page=1)
+        self.assertEqual(empty_res.posts, [])
+        self.assertEqual(empty_res.source, "search")
+        self.assertEqual(empty_res.total_pages, 1)
+
+        # 3. CLI search subcommand parser
+        parser = build_parser()
+        ns = parser.parse_args(["search", "vps", "绿云", "-c", "交易", "-p", "2", "--sort", "post"])
+        self.assertEqual(ns.keyword, ["vps", "绿云"])
+        self.assertEqual(ns.category, "交易")
+        self.assertEqual(ns.page, 2)
+        self.assertEqual(ns.sort, "post")
+
+        # 4. TUI preserves full-text server search hits (title need not contain keyword) and renders pager/sort
+        app = NodeSeekTUI(theme_override="dark")
+        app.list_source = "search"
+        app.search_keyword = "vps"
+        app.list_page = 1
+        app.list_total_pages = 42
+        app.all_posts = list(page.posts)
+        app._apply_filters()
+        self.assertEqual(len(app.posts), 1)  # Must NOT be dropped even though "vps" isn't in title
+        app._hit_regions = []
+        hdr = app._render_header(100)
+        self.assertIn("全站搜:vps", hdr[1])
+        self.assertIn("1/42页", hdr[1])
+        actions = {r[3] for r in app._hit_regions}
+        self.assertIn("toggle_sort", actions)
+        self.assertIn("page_next", actions)
 
 
 if __name__ == "__main__":

@@ -295,7 +295,7 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/status", "/status", "账号状态、今日发帖/评论数与鸡腿收益明细（同 /credit）", aliases=("/me", "/whoami", "/credit")),
     SlashCommand("/cat", "/cat <分类>", "按板块筛选（如 /cat tech、/cat 交易、/cat all）", needs_arg=True, aliases=("/c",)),
     SlashCommand("/sort", "/sort [post|reply]", "切换排序：最新发布(post/新帖子) 或 最新更新(reply/新评论)", aliases=("/so",)),
-    SlashCommand("/search", "/search [关键词]", "搜索帖子标题与摘要（留空清除搜索）", needs_arg=True, aliases=("/s",)),
+    SlashCommand("/search", "/search [关键词]", "官方全站搜索帖子（支持当前板块、排序与翻页；留空清除）", needs_arg=True, aliases=("/s",)),
     SlashCommand("/open", "/open <帖子ID> [页码]", "直接打开指定帖子 ID 或链接", needs_arg=True, aliases=("/o",)),
     SlashCommand("/page", "/page <页码>", "跳转到指定页（首页列表翻页 / 帖子评论翻页）", needs_arg=True, aliases=("/p",)),
     SlashCommand("/next", "/next", "下一页（首页列表下一页 / 帖子评论下一页）", aliases=("/n",)),
@@ -651,7 +651,7 @@ class NodeSeekTUI:
         self.list_scroll: int = 0
         self.list_page: int = 1
         self.list_total_pages: int = 1
-        self.list_source: str = "web"  # "web" | "rss"
+        self.list_source: str = "web"  # "web" | "search" | "rss"
         self._list_req_id: int = 0
 
         # Post detail view state
@@ -766,7 +766,8 @@ class NodeSeekTUI:
         for p in self.all_posts:
             if self.list_source == "rss" and cat_slug and p.category.lower() != cat_slug:
                 continue
-            if kw and kw not in f"{p.title}\n{p.description}\n{p.author}".lower():
+            # Official /search already matches full-text content + title + category on the server
+            if self.list_source != "search" and kw and kw not in f"{p.title}\n{p.description}\n{p.author}".lower():
                 continue
             filtered.append(p)
         self.posts = filtered
@@ -783,12 +784,122 @@ class NodeSeekTUI:
         with self._lock:
             self._list_req_id += 1
             req_id = self._list_req_id
+            kw = self.search_keyword.strip()
             self.list_page = target_page
             if reset_cursor:
                 self.selected_idx = 0
                 self.list_scroll = 0
 
+        def _fallback_rss_locked(req_id_local: int, warn_prefix: str) -> None:
+            fetched = self.client.fetch_rss()
+            with self._lock:
+                if req_id_local != self._list_req_id:
+                    return
+                self.all_posts = fetched
+                self.list_page = 1
+                self.list_total_pages = 1
+                self.list_source = "rss"
+                self._apply_filters()
+                if self.cfg.effective_cookie():
+                    self.login_status = LoginStatus(
+                        logged_in=False,
+                        state="cloudflare",
+                        message="触发 Cloudflare 验证，请用 /login 更新 Cookie",
+                    )
+                self.status_msg = f"{warn_prefix}（当前展示 {len(self.posts)} 篇）；输入 /login 更新 Cookie 恢复主站全量"
+                self.status_level = "warn"
+                self._dirty = True
+
         def task() -> None:
+            if kw:
+                try:
+                    page_data = self.client.search_posts(
+                        kw,
+                        category=cat_slug,
+                        page=target_page,
+                        sort_by=self.sort_by,
+                    )
+                    with self._lock:
+                        if req_id != self._list_req_id:
+                            return
+                        self.all_posts = page_data.posts
+                        self.list_page = page_data.page
+                        self.list_total_pages = page_data.total_pages
+                        self.list_source = "search"
+                        self.sort_by = page_data.sort_by
+                        self._apply_filters()
+                        alerted = False
+                        if page_data.current_user is not None:
+                            self.login_status = LoginStatus(
+                                logged_in=True,
+                                state="logged_in",
+                                user=page_data.current_user,
+                                message=f"已登录: {page_data.current_user.username}",
+                            )
+                            alerted = self._apply_unread_counts_locked(
+                                page_data.current_user.unread_counts,
+                                notify_user=True,
+                            )
+                        if not alerted:
+                            if self.posts:
+                                self.status_msg = (
+                                    f"官方全站搜索「{kw}」({cat_label}) · {sort_label(self.sort_by)} · "
+                                    f"第 {page_data.page}/{page_data.total_pages} 页（本页 {len(self.posts)} 篇，按 Esc 清除）"
+                                )
+                                self.status_level = "ok"
+                            else:
+                                self.status_msg = (
+                                    f"官方全站搜索「{kw}」({cat_label}) 未找到相关帖子（按 Esc 或 /search 清除）"
+                                )
+                                self.status_level = "info"
+                        self._dirty = True
+                    return
+                except AuthRequiredError:
+                    # Fall back to current-page local filtering when not logged in / cookie expired
+                    try:
+                        page_data = self.client.fetch_post_list(
+                            category=cat_slug,
+                            page=target_page,
+                            sort_by=self.sort_by,
+                        )
+                        with self._lock:
+                            if req_id != self._list_req_id:
+                                return
+                            self.all_posts = page_data.posts
+                            self.list_page = page_data.page
+                            self.list_total_pages = page_data.total_pages
+                            self.list_source = "web"
+                            self.sort_by = page_data.sort_by
+                            self._apply_filters()
+                            if self.cfg.effective_cookie():
+                                self.login_status = LoginStatus(
+                                    logged_in=False,
+                                    state="expired",
+                                    message="Cookie 已失效或未登录",
+                                )
+                            self.status_msg = (
+                                f"未登录无法调用官方全站搜索，已回退为仅筛选当前页「{kw}」（找到 {len(self.posts)} 篇）；/login 登录后可搜全站"
+                            )
+                            self.status_level = "warn"
+                            self._dirty = True
+                    except CloudflareChallengeError:
+                        try:
+                            _fallback_rss_locked(req_id, f"未登录且主站触发 Cloudflare，已回退 RSS 本地筛选「{kw}」")
+                        except NodeSeekError as exc2:
+                            self._set_status(f"拉取列表失败: {exc2}", "err")
+                    except NodeSeekError as exc2:
+                        self._set_status(f"回退拉取列表失败: {exc2}", "err")
+                    return
+                except CloudflareChallengeError:
+                    try:
+                        _fallback_rss_locked(req_id, f"官方搜索触发 Cloudflare 验证，已临时回退 RSS 本地筛选「{kw}」")
+                    except NodeSeekError as exc2:
+                        self._set_status(f"拉取列表失败: {exc2}", "err")
+                    return
+                except NodeSeekError as exc:
+                    self._set_status(f"官方全站搜索失败: {exc}", "err")
+                    return
+
             try:
                 page_data = self.client.fetch_post_list(
                     category=cat_slug,
@@ -832,32 +943,18 @@ class NodeSeekTUI:
             except CloudflareChallengeError:
                 # Graceful fallback to RSS if main site triggers Cloudflare verification
                 try:
-                    fetched = self.client.fetch_rss()
-                    with self._lock:
-                        if req_id != self._list_req_id:
-                            return
-                        self.all_posts = fetched
-                        self.list_page = 1
-                        self.list_total_pages = 1
-                        self.list_source = "rss"
-                        self._apply_filters()
-                        if self.cfg.effective_cookie():
-                            self.login_status = LoginStatus(
-                                logged_in=False,
-                                state="cloudflare",
-                                message="触发 Cloudflare 验证，请用 /login 更新 Cookie",
-                            )
-                        self.status_msg = (
-                            f"主站触发 Cloudflare 验证，已临时回退 RSS（{len(self.posts)} 篇）；输入 /login 更新 Cookie 恢复主站全量"
-                        )
-                        self.status_level = "warn"
-                        self._dirty = True
+                    _fallback_rss_locked(req_id, "主站触发 Cloudflare 验证，已临时回退 RSS")
                 except NodeSeekError as exc2:
                     self._set_status(f"拉取列表失败: {exc2}", "err")
             except NodeSeekError as exc:
                 self._set_status(f"拉取主站列表失败: {exc}", "err")
 
-        self._run_async(f"正在加载主站「{cat_label}」第 {target_page} 页...", task)
+        busy_msg = (
+            f"正在全站搜索「{kw}」({cat_label}) 第 {target_page} 页..."
+            if kw
+            else f"正在加载主站「{cat_label}」第 {target_page} 页..."
+        )
+        self._run_async(busy_msg, task)
 
     def _apply_unread_counts_locked(self, counts: UnreadCounts, *, notify_user: bool = True) -> bool:
         """Update cached unread counts (caller must hold self._lock). Returns True if a reminder toast was emitted."""
@@ -1908,14 +2005,11 @@ class NodeSeekTUI:
             return
 
         if self.view == "list":
-            # Plain text in list view performs instant keyword search!
+            # Plain text in list view triggers official full-site keyword search!
             self.search_keyword = raw
             self.input_text = ""
             self.cursor_pos = 0
-            self.selected_idx = 0
-            self.list_scroll = 0
-            self._apply_filters()
-            self._set_status(f"搜索「{raw}」找到 {len(self.posts)} 篇帖子（输入 /search 清除）", "info")
+            self.load_list_async(page=1, reset_cursor=True)
             return
 
         # In help/history views, go back
@@ -2184,15 +2278,16 @@ class NodeSeekTUI:
             return
 
         if cmd in ("/search", "/s"):
+            prev_kw = self.search_keyword
+            prev_src = self.list_source
             self.search_keyword = arg
             self.view = "list"
-            self.selected_idx = 0
-            self.list_scroll = 0
-            self._apply_filters()
             if arg:
-                self._set_status(f"在当前页搜索「{arg}」找到 {len(self.posts)} 篇帖子", "info")
+                self.load_list_async(page=1, reset_cursor=True)
+            elif prev_kw or prev_src == "search":
+                self.load_list_async(page=1, reset_cursor=True)
             else:
-                self._set_status("已清除搜索条件", "info")
+                self._set_status("当前未设置搜索条件", "info")
             return
 
         if cmd in ("/open", "/o"):
@@ -2573,9 +2668,13 @@ class NodeSeekTUI:
             elif self.view != "list":
                 self._navigate_back()
             elif self.search_keyword:
+                was_server_search = self.list_source == "search"
                 self.search_keyword = ""
-                self._apply_filters()
-                self._set_status("已清除搜索过滤", "info")
+                if was_server_search:
+                    self.load_list_async(page=1, reset_cursor=True)
+                else:
+                    self._apply_filters()
+                    self._set_status("已清除搜索过滤", "info")
             self._dirty = True
             return
 
@@ -3085,14 +3184,18 @@ class NodeSeekTUI:
         else:
             # Category tab strip + clickable sort pill + clickable page arrows
             sort_txt = sort_label(self.sort_by, short=True)
-            if self.list_source == "web":
+            is_paged_web = self.list_source in ("web", "search")
+            if is_paged_web:
                 page_mid = f"{self.list_page}/{self.list_total_pages}页"
                 right_plain = f"[{sort_txt}] ‹ {page_mid} ›"
             else:
                 page_mid = ""
                 right_plain = f"RSS · {len(self.posts)} 篇"
+            search_tag = ""
             if self.search_keyword:
-                right_plain = f"搜:{truncate_display(self.search_keyword, 8)} · {right_plain}"
+                tag_prefix = "全站搜" if self.list_source == "search" else "本页搜"
+                search_tag = f"{tag_prefix}:{truncate_display(self.search_keyword, 8)} · "
+                right_plain = f"{search_tag}{right_plain}"
             right_w = display_width(right_plain)
             tab_avail = max(16, inner_w - right_w - 3)
             tab_chunks: list[str] = []
@@ -3115,17 +3218,20 @@ class NodeSeekTUI:
             pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
 
             right_start_col = 3 + tabs_plain_w + pad
-            if self.list_source == "web":
-                prefix_s = f"搜:{truncate_display(self.search_keyword, 8)} · " if self.search_keyword else ""
-                sort_col = right_start_col + display_width(prefix_s)
+            if is_paged_web:
+                sort_col = right_start_col + display_width(search_tag)
                 sort_w = display_width(f"[{sort_txt}]")
                 self._hit_regions.append((2, sort_col, sort_col + sort_w - 1, "toggle_sort", None))
                 prev_col = sort_col + sort_w + 1
                 self._hit_regions.append((2, prev_col, prev_col + 1, "page_prev", None))
                 next_col = prev_col + 2 + display_width(page_mid) + 1
                 self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+                search_ansi = ""
+                if search_tag:
+                    scolor = f"{t.accent}{BOLD}" if self.list_source == "search" else t.yellow
+                    search_ansi = f"{scolor}{search_tag}{RESET}"
                 right_ansi = (
-                    f"{t.muted}{prefix_s}{RESET}"
+                    f"{search_ansi}"
                     f"{t.yellow}{BOLD}[{sort_txt}]{RESET} "
                     f"{t.accent}{BOLD}‹{RESET} {t.muted}{page_mid}{RESET} {t.accent}{BOLD}›{RESET}"
                 )
@@ -3167,7 +3273,12 @@ class NodeSeekTUI:
         # Reserve 2 rows at bottom of list viewport for selected post snippet preview
         rows_for_items = max(1, h - 4)
         if not self.posts:
-            msg = "正在拉取主站帖子..." if self.busy_count > 0 else "（当前筛选条件下没有帖子，可按 ←/→ 切换板块或输入 /refresh 刷新）"
+            if self.busy_count > 0:
+                msg = f"正在全站搜索「{self.search_keyword}」..." if self.search_keyword else "正在拉取主站帖子..."
+            elif self.search_keyword:
+                msg = f"（未找到与「{self.search_keyword}」相关的帖子，按 Esc 或输入 /search 清除搜索，或 ←/→ 切换板块）"
+            else:
+                msg = "（当前筛选条件下没有帖子，可按 ←/→ 切换板块或输入 /refresh 刷新）"
             lines.append(f"  {t.muted}{truncate_display(msg, w - 4)}{RESET}")
             while len(lines) < h:
                 lines.append("")

@@ -7,6 +7,7 @@ import json
 import secrets
 import string
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -145,19 +146,29 @@ def _decode_body(raw_bytes: bytes, content_encoding: str | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent urllib from automatically following HTTP redirects (e.g. /search -> Google)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class NodeSeekClient:
     """Standard urllib-based HTTP client for NodeSeek."""
 
     def __init__(self, config: Config, timeout: int = 15) -> None:
         self.config = config
         self.timeout = timeout
-        self._opener = self._build_opener()
+        self._opener = self._build_opener(follow_redirects=True)
+        self._no_redirect_opener = self._build_opener(follow_redirects=False)
 
-    def _build_opener(self) -> urllib.request.OpenerDirector:
+    def _build_opener(self, *, follow_redirects: bool = True) -> urllib.request.OpenerDirector:
         handlers: list[urllib.request.BaseHandler] = []
         proxy = self.config.effective_proxy()
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        if not follow_redirects:
+            handlers.append(_NoRedirectHandler())
         return urllib.request.build_opener(*handlers)
 
     def _base_headers(self, *, include_cookie: bool = True, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -181,10 +192,12 @@ class NodeSeekClient:
         method: str = "GET",
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
     ) -> tuple[int, Any, str]:
         req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+        opener = self._opener if follow_redirects else self._no_redirect_opener
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 status = resp.status
                 resp_headers = resp.headers
                 body = _decode_body(resp.read(), resp_headers.get("Content-Encoding"))
@@ -270,6 +283,102 @@ class NodeSeekClient:
             category=cat,
             sort_by=effective_sort,
             base_url=self.config.base_url,
+        )
+
+    def search_posts(
+        self,
+        keyword: str,
+        *,
+        category: str = "",
+        page: int = 1,
+        sort_by: str | None = None,
+    ) -> PostListPage:
+        """Search posts across the whole NodeSeek site via official /search endpoint (requires login)."""
+        kw = keyword.strip()
+        if not kw:
+            raise NodeSeekError("搜索关键词不能为空。")
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "NodeSeek 官方全站搜索需要登录。"
+                "请先通过 `/login` 或 `nodeseek config import-curl` 导入 Cookie。"
+            )
+
+        page_num = max(1, int(page))
+        cat = normalize_category(category) if category else ""
+        effective_sort = sort_by if sort_by in ("postTime", "replyTime") else self.config.effective_sort_by()
+
+        params: list[tuple[str, str]] = [("q", kw)]
+        if cat:
+            params.append(("category", cat))
+        params.append(("page", str(page_num)))
+        url = f"{self.config.base_url}/search?{urllib.parse.urlencode(params)}"
+
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Referer": f"{self.config.base_url}/",
+            },
+        )
+        raw_cookie = headers.get("Cookie", "")
+        cookie_parts = [
+            p.strip()
+            for p in raw_cookie.split(";")
+            if p.strip() and not p.strip().lower().startswith("sortby=")
+        ]
+        cookie_parts.append(f"sortBy={effective_sort}")
+        headers["Cookie"] = "; ".join(cookie_parts)
+
+        status, resp_headers, body = self._request(
+            url,
+            method="GET",
+            headers=headers,
+            follow_redirects=False,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "官方全站搜索触发了 Cloudflare 人机验证。"
+                "请先用 `/login` 或 `nodeseek config import-curl` 更新浏览器 Cookie。"
+            )
+        if status in (301, 302, 303, 307, 308):
+            location = (resp_headers.get("Location", "") if resp_headers else "").strip()
+            loc_low = location.lower()
+            if "google.com" in loc_low or "/signin" in loc_low or "/login" in loc_low:
+                raise AuthRequiredError(
+                    "Cookie 已失效或未登录，NodeSeek 官方全站搜索已跳转外部搜索。"
+                    "请重新登录并导入最新 Cookie。"
+                )
+            raise NodeSeekError(f"官方搜索返回重定向（HTTP {status} -> {location or '未知目标'}）。")
+        if status == 401:
+            raise AuthRequiredError("官方全站搜索需要登录，请先配置有效的 Cookie。")
+        if status == 404:
+            # NodeSeek returns HTTP 404 for /search when no posts match the query (or page exceeds results)
+            if "temp-script" in body:
+                parsed_empty = parse_post_list_html(
+                    body,
+                    page=page_num,
+                    category=cat,
+                    sort_by=effective_sort,
+                    base_url=self.config.base_url,
+                    source="search",
+                    keyword=kw,
+                )
+                if not parsed_empty.posts:
+                    parsed_empty.total_pages = 1 if page_num == 1 else max(1, page_num - 1)
+                return parsed_empty
+            raise NodeSeekError(f"搜索页不存在（HTTP 404: {url}）。")
+        if status != 200:
+            raise NodeSeekError(f"官方全站搜索失败（HTTP {status}）")
+
+        return parse_post_list_html(
+            body,
+            page=page_num,
+            category=cat,
+            sort_by=effective_sort,
+            base_url=self.config.base_url,
+            source="search",
+            keyword=kw,
         )
 
     def fetch_post(self, post_id: int, page: int = 1) -> PostDetail:

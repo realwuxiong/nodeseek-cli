@@ -13,7 +13,7 @@
 - **看帖子 & 发新帖 & 发评论**：支持查看主楼及全部评论楼层、多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）；支持发布新帖子（TUI `/new` 交互编辑器与命令行 `nodeseek new`，支持选板块、可见权限、Markdown 多行正文、文件/管道输入与 `$EDITOR` 外部编辑器）
 - **每日签到 & 后台定时自动签到**：支持 `/checkin`（随机鸡腿）与 `/checkin fixed`（固定 5 鸡腿）；支持基于 `systemd timer` 的零常驻后台定时自动签到（默认每天北京时间 `00:00` + `0~30` 分钟随机延迟），TUI 内支持 `/autocheckin` 快捷查看与一键开关，所有本地日志总大小严格限制在 20 MB 以内
 - **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
-- **命令行子命令模式**：同样保留 `list` / `post` / `new` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
+- **命令行子命令模式**：同样保留 `list` / `search` / `post` / `new` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
 
 ## 一键安装
 
@@ -69,7 +69,7 @@ nodeseek
 | `/login [Cookie或cURL]` | 导入登录凭证（支持直接粘贴浏览器 `Copy as cURL` 或 Cookie） |
 | `/status` | 刷新并查看当前账号登录状态、等级与鸡腿 |
 | `/cat <分类>` | 切换板块（如 `/cat tech`、`/cat 交易`、`/cat all`） |
-| `/search [关键词]` | 搜索帖子（不带参数清除搜索） |
+| `/search [关键词]` | 调用官方 `/search` 全站搜索帖子（支持当前板块、排序与翻页；未登录回退本页筛选，留空清除） |
 | `/open <ID或编号> [页码]` | 直接打开指定帖子 ID |
 | `/page <页码>` | 跳转到指定页（首页列表翻页 / 帖子评论翻页） |
 | `/next` / `/prev` | 下一页 / 上一页（首页列表或帖子评论均可） |
@@ -93,6 +93,7 @@ nodeseek
 
 ```bash
 nodeseek list -c 交易 -s           # 查看交易区帖子及摘要
+nodeseek search vps -c 交易        # 调用官方 /search 全站搜索交易区帖子（支持 -p 翻页与 --sort）
 nodeseek post 1147531 -p 1         # 查看帖子详情与评论
 nodeseek new -c tech -t "标题" "Markdown正文"  # 发布新帖子（支持 -f 文件.md / --editor / --rank 1）
 nodeseek comment 1147531 前排支持  # 发表评论
