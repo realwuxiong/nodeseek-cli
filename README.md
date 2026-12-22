@@ -39,6 +39,8 @@ curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/ins
 ## 快速开始
 
 ### 1. 直接启动全屏交互界面（推荐）
+<img width="1838" height="1042" alt="image" src="https://github.com/user-attachments/assets/905e8e35-660e-41b6-a0f2-c3eeb8ff7f9f" />
+
 
 ```bash
 nodeseek
