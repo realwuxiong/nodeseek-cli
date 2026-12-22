@@ -376,6 +376,9 @@ class KeyReader:
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._in_paste = False
         self._paste_buf: list[str] = []
+        self._in_osc = False
+        self._osc_buf = bytearray()
+        self._osc_started_at = 0.0
 
     def read_events(self, timeout: float = 0.06) -> list[tuple[str, Any]]:
         ready, _, _ = select.select([self.fd], [], [], timeout)
@@ -391,6 +394,41 @@ class KeyReader:
     def _drain(self) -> list[tuple[str, Any]]:
         events: list[tuple[str, Any]] = []
         while self._buf:
+            # Handle OSC sequence (e.g. terminal OSC 11 background color reply: ESC ] 11;rgb:... BEL/ST)
+            if self._in_osc:
+                term_idx = -1
+                term_len = 0
+                for i in range(len(self._buf)):
+                    if self._buf[i] == 0x07:  # BEL
+                        term_idx = i
+                        term_len = 1
+                        break
+                    if self._buf[i] == 0x1B and i + 1 < len(self._buf) and self._buf[i + 1] == ord("\\"):  # ST
+                        term_idx = i
+                        term_len = 2
+                        break
+                if term_idx != -1:
+                    self._osc_buf.extend(self._buf[:term_idx])
+                    del self._buf[: term_idx + term_len]
+                    body = self._osc_buf.decode("ascii", errors="ignore")
+                    self._osc_buf.clear()
+                    self._in_osc = False
+                    events.append(("osc", body))
+                    continue
+                # Hold trailing ESC in case ST (`ESC \`) is split across reads
+                if self._buf.endswith(b"\x1b"):
+                    if len(self._buf) > 1:
+                        self._osc_buf.extend(self._buf[:-1])
+                        del self._buf[:-1]
+                else:
+                    self._osc_buf.extend(self._buf)
+                    self._buf.clear()
+                # Safety cap so a malformed unterminated OSC can never stall input
+                if len(self._osc_buf) > 512 or (time.monotonic() - self._osc_started_at) > 1.0:
+                    self._osc_buf.clear()
+                    self._in_osc = False
+                break
+
             # Handle bracketed paste buffer
             if self._in_paste:
                 end_idx = self._buf.find(b"\x1b[201~")
@@ -432,6 +470,13 @@ class KeyReader:
                     del self._buf[:6]
                     self._in_paste = True
                     self._paste_buf.clear()
+                    continue
+
+                if len(self._buf) >= 2 and self._buf[1] in (ord("]"), ord("P"), ord("_"), ord("^"), ord("X")):
+                    del self._buf[:2]
+                    self._in_osc = True
+                    self._osc_buf.clear()
+                    self._osc_started_at = time.monotonic()
                     continue
 
                 if len(self._buf) >= 2 and self._buf[1] in (ord("["), ord("O")):
@@ -2405,6 +2450,18 @@ class NodeSeekTUI:
     # ── Event Loop Key Dispatch ──────────────────────────────────
 
     def _handle_event(self, kind: str, payload: Any) -> None:
+        if kind == "osc":
+            probed = parse_osc11_theme(str(payload))
+            if probed and self.theme_mode == "auto":
+                self._detected_bg = probed
+                new_theme = resolve_theme("auto", probed)
+                if new_theme is not self.theme:
+                    self.theme = new_theme
+                    self.post_render_width = 0
+                    self.thread_render_width = 0
+                    self._dirty = True
+            return
+
         if kind == "mouse_click":
             col, row = payload
             self._handle_mouse_click(col, row)
@@ -3994,13 +4051,11 @@ class NodeSeekTUI:
 
         try:
             tty.setraw(fd)
-            if self.theme_mode == "auto" and self._detected_bg is None:
-                probed = query_osc11_theme(fd, timeout=0.06)
-                if probed:
-                    self._detected_bg = probed
-                    self.theme = resolve_theme("auto", probed)
             # Enter alternate screen, enable bracketed paste & SGR mouse wheel
             sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
+            # Probe terminal background asynchronously via KeyReader (never blocks or leaks over slow SSH)
+            if self.theme_mode == "auto" and self._detected_bg is None:
+                sys.stdout.write("\x1b]11;?\x07")
             sys.stdout.flush()
 
             self.load_list_async(page=1)

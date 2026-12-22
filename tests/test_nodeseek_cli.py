@@ -950,6 +950,36 @@ class TestCreatePost(unittest.TestCase):
         self.assertTrue(app.compose_confirm_inside)
         self.assertIn("5 鸡腿", app.status_msg)
 
+    def test_keyreader_consumes_osc11_reply_even_when_split(self) -> None:
+        reader = KeyReader(-1)
+        # Split OSC 11 reply arriving across multiple SSH packets followed by normal char 'a'
+        reader._buf.extend(b"\x1b]11;rgb:ffed/")
+        ev1 = reader._drain()
+        self.assertEqual(ev1, [])
+
+        reader._buf.extend(b"ff9d/ff99\x1b")
+        ev2 = reader._drain()
+        self.assertEqual(ev2, [])
+
+        reader._buf.extend(b"\\a")
+        ev3 = reader._drain()
+        self.assertEqual(ev3, [("osc", "11;rgb:ffed/ff9d/ff99"), ("char", "a")])
+
+        # Also test BEL-terminated dark reply and verify theme updates dynamically
+        reader._buf.extend(b"\x1b]11;rgb:1a1a/1b1b/2626\x07")
+        ev4 = reader._drain()
+        self.assertEqual(ev4, [("osc", "11;rgb:1a1a/1b1b/2626")])
+
+        app = NodeSeekTUI(theme_override="auto")
+        app._detected_bg = None
+        app.theme = ADAPTIVE_THEME
+        app._handle_event("osc", "11;rgb:ffed/ff9d/ff99")
+        self.assertIs(app.theme, LIGHT_THEME)
+        self.assertEqual(app.input_text, "")
+        app._handle_event("osc", "11;rgb:1a1a/1b1b/2626")
+        self.assertIs(app.theme, DARK_THEME)
+        self.assertEqual(app.input_text, "")
+
 
 if __name__ == "__main__":
     unittest.main()
