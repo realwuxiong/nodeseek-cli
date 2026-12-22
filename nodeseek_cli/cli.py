@@ -1392,7 +1392,13 @@ def cmd_user(args: argparse.Namespace) -> int:
     page = max(1, int(getattr(args, "page", 1) or 1))
 
     try:
-        uid = client.resolve_user_uid(target)
+        if target.lower() in ("me", "self", "my", "我", "自己"):
+            uid = _resolve_my_uid(client)
+            if uid is None:
+                print(paint("错误: 无法识别当前登录账号，请先配置 Cookie（nodeseek config import-curl）。", Style.RED), file=sys.stderr)
+                return 2
+        else:
+            uid = client.resolve_user_uid(target)
         if uid is None:
             print(paint(f"错误: 未找到用户 '{target}'（可传入 UID 或准确用户名）。", Style.RED), file=sys.stderr)
             return 1

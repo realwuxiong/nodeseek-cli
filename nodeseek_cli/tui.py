@@ -1339,7 +1339,7 @@ class NodeSeekTUI:
         open_view: bool = True,
     ) -> None:
         if open_view:
-            if self.view not in ("user_space", "help", "history", "login", "status", "autocheckin", "compose"):
+            if self.view not in ("user_space", "help", "history", "login", "autocheckin", "compose"):
                 self.user_space_return_view = self.view
             self.view = "user_space"
             self._clear_graphics_next_frame = True
@@ -2547,6 +2547,17 @@ class NodeSeekTUI:
 
         if cmd in ("/user", "/u", "/space", "/profile"):
             target_u = arg.strip().lstrip("@")
+            if target_u.lower() in ("me", "self", "my", "我", "自己"):
+                me_user = (
+                    self.login_status.user
+                    if (self.login_status.logged_in and self.login_status.user and self.login_status.user.member_id)
+                    else (self.dashboard.user if (self.dashboard and self.dashboard.user.member_id) else None)
+                )
+                if me_user is not None:
+                    self.open_user_space_async(uid=me_user.member_id, username=me_user.username, open_view=True)
+                else:
+                    self._set_status("请先使用 /login 登录后再查看自己的发帖与评论。", "warn")
+                return
             if target_u:
                 if target_u.isdigit():
                     self.open_user_space_async(uid=int(target_u), open_view=True)
@@ -3234,7 +3245,7 @@ class NodeSeekTUI:
             self.view = "notifications"
             self.selected_floor_idx = -1
         elif self.view == "user_space":
-            dest = self.user_space_return_view if self.user_space_return_view in ("list", "post", "notifications") else "list"
+            dest = self.user_space_return_view if self.user_space_return_view in ("list", "post", "notifications", "status") else "list"
             self.view = dest
             self.selected_floor_idx = -1
         elif self.view == "post":
@@ -3372,6 +3383,12 @@ class NodeSeekTUI:
                 elif action == "open_user":
                     u_uid, u_name = data
                     self.open_user_space_async(uid=u_uid, username=u_name or "", open_view=True)
+                elif action == "open_my_posts":
+                    u_uid, u_name = data
+                    self.open_user_space_async(uid=u_uid, username=u_name or "", tab="posts", page=1, open_view=True)
+                elif action == "open_my_comments":
+                    u_uid, u_name = data
+                    self.open_user_space_async(uid=u_uid, username=u_name or "", tab="comments", page=1, open_view=True)
                 elif action == "user_space_tab":
                     new_tab = str(data)
                     if new_tab in ("posts", "comments") and self.user_space_uid is not None:
@@ -4813,6 +4830,20 @@ class NodeSeekTUI:
             if self.status_scroll == 0 and 4 + len(lines) < 4 + h:
                 self._hit_regions.append((4 + len(lines), 5, w - 2, "header_notify", None))
         lines.append("    " + ("    ".join(cum_parts) if cum_parts else f"{t.muted}（无更多概览信息）{RESET}"))
+        if u.member_id:
+            btn_row = 4 + len(lines) - self.status_scroll
+            post_cnt_s = f" ({u.n_post})" if u.n_post is not None else ""
+            cmt_cnt_s = f" ({u.n_comment})" if u.n_comment is not None else ""
+            btn_posts = f"[查看我的发帖{post_cnt_s}]"
+            btn_cmts = f"[查看我的评论{cmt_cnt_s}]"
+            lines.append(f"    {t.accent}{BOLD}{btn_posts}{RESET}   {t.blue}{BOLD}{btn_cmts}{RESET}")
+            if 4 <= btn_row < 4 + h:
+                c1 = 5
+                w1 = display_width(btn_posts)
+                c2 = c1 + w1 + 3
+                w2 = display_width(btn_cmts)
+                self._hit_regions.append((btn_row, c1, c1 + w1 - 1, "open_my_posts", (u.member_id, u.username)))
+                self._hit_regions.append((btn_row, c2, c2 + w2 - 1, "open_my_comments", (u.member_id, u.username)))
         lines.append("")
 
         # Today's summary (UTC+8)

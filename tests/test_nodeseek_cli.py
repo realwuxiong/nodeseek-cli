@@ -557,6 +557,10 @@ class TestCommentUserAndTUI(unittest.TestCase):
         app.view = "status"
         rendered = "\n".join(app._render_status_view(96, 20))
         self.assertIn("+15 鸡腿", rendered)
+        self.assertIn("查看我的发帖 (12)", rendered)
+        self.assertIn("查看我的评论 (34)", rendered)
+        self.assertTrue(any(r[3] == "open_my_posts" for r in app._hit_regions))
+        self.assertTrue(any(r[3] == "open_my_comments" for r in app._hit_regions))
         self.assertIn("1/4 篇", rendered)
         self.assertIn("+5/20 鸡腿", rendered)
         self.assertIn("2/20 条", rendered)
