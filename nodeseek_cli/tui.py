@@ -51,6 +51,23 @@ from nodeseek_cli.config import (
     save_config,
     save_list_cache,
 )
+from nodeseek_cli.images import (
+    EncodedImage,
+    ImageRenderError,
+    SUPPORTED_PROTOCOLS,
+    clear_kitty_images,
+    detect_image_protocol,
+    encode_image_for_protocol,
+    encode_image_with_metrics,
+    fetch_image,
+    parse_image_probe_reply,
+    protocol_display_name,
+    terminal_probe_sequences,
+)
+from nodeseek_cli.markdown_render import (
+    MarkdownPalette,
+    render_markdown_lines,
+)
 from nodeseek_cli.parsers import (
     CATEGORY_LABELS,
     POSTABLE_CATEGORIES,
@@ -61,6 +78,7 @@ from nodeseek_cli.parsers import (
     NotificationItem,
     PostDetail,
     PostFloor,
+    PostImage,
     PostSummary,
     UnreadCounts,
     UserProfile,
@@ -254,6 +272,33 @@ def resolve_theme(mode: str, detected: str | None = None) -> ThemePalette:
     return ADAPTIVE_THEME
 
 
+def theme_to_markdown_palette(t: ThemePalette) -> MarkdownPalette:
+    """Build a MarkdownPalette harmonized with the active light/dark/adaptive TUI theme."""
+    return MarkdownPalette(
+        enabled=True,
+        text=t.text,
+        muted=t.muted,
+        divider=t.divider,
+        heading1=f"{BOLD}{t.accent}",
+        heading2=f"{BOLD}{t.accent}",
+        heading3=f"{BOLD}{t.blue}",
+        heading4=f"{BOLD}{t.magenta}",
+        link=t.blue,
+        code_inline=t.yellow,
+        code_block=t.accent,
+        code_border=t.divider,
+        quote_bar=t.accent,
+        quote_text=t.muted,
+        list_bullet=t.accent,
+        table_border=t.divider,
+        table_header=f"{BOLD}{t.accent}",
+        mention=t.green,
+        sticker=t.yellow,
+        image_badge=f"{BOLD}{t.magenta}",
+        image_hint=t.accent,
+    )
+
+
 CATEGORY_TABS: list[tuple[str, str]] = [
     ("", "全部"),
     ("daily", "日常"),
@@ -291,6 +336,7 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
     SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
     SlashCommand("/reply", "/reply [#楼层] <内容>", "在当前帖子发表评论（帖子页也可直接输入发送）", needs_arg=True, aliases=("/r", "/comment")),
+    SlashCommand("/image", "/image [编号|kitty|iterm2|sixel|auto|off]", "原生协议高清查看帖子图片（或切换图片协议）", aliases=("/img",)),
     SlashCommand("/login", "/login [Cookie或cURL]", "登录配置：粘贴 Cookie 或浏览器 Copy as cURL", aliases=("/auth",)),
     SlashCommand("/status", "/status", "账号状态、今日发帖/评论数与鸡腿收益明细（同 /credit）", aliases=("/me", "/whoami", "/credit")),
     SlashCommand("/cat", "/cat <分类>", "按板块筛选（如 /cat tech、/cat 交易、/cat all）", needs_arg=True, aliases=("/c",)),
@@ -566,6 +612,10 @@ class KeyReader:
 
     @staticmethod
     def _map_escape_seq(seq: bytes) -> tuple[str, Any] | None:
+        # Primary Device Attributes (DA1) reply: \x1b[?...c (used to detect Sixel support)
+        if seq.startswith(b"\x1b[?") and seq.endswith(b"c"):
+            return ("da1", seq.decode("ascii", errors="ignore"))
+
         # SGR mouse events: \x1b[<btn;col;rowM (press/wheel) / \x1b[<btn;col;rowm (release)
         if seq.startswith(b"\x1b[<"):
             try:
@@ -660,8 +710,29 @@ class NodeSeekTUI:
         self.post_rendered_lines: list[str] = []
         self.post_floor_line_starts: list[tuple[int, PostFloor]] = []
         self.post_line_floor_map: list[int] = []
+        self.post_line_image_map: list[PostImage | None] = []
         self.post_render_width: int = 0
         self.selected_floor_idx: int = -1  # -1 means no specific floor selected
+
+        # Native terminal image viewer & inline post image state
+        self.image_protocol_mode: str = self.cfg.effective_image_protocol()
+        self._probed_image_protocol: str | None = None
+        self._inline_images: dict[tuple[str, str, int, int], EncodedImage] = {}
+        self._inline_image_errors: dict[tuple[str, str], str] = {}
+        self._inline_image_loading: set[tuple[str, str, int, int]] = set()
+        self._inline_img_sem = threading.Semaphore(3)
+        self._post_inline_placements: list[tuple[int, int, PostImage, EncodedImage]] = []
+        self._post_inline_box: tuple[int, int] = (0, 0)
+        self._frame_graphics: list[tuple[int, int, str, str]] = []  # (row, col, key, payload)
+        self._last_body_signature: tuple[Any, ...] | None = None
+        self._had_graphics_last_frame: bool = False
+        self.image_viewer_list: list[PostImage] = []
+        self.image_viewer_idx: int = 0
+        self.image_viewer_payload: str = ""
+        self.image_viewer_payload_key: tuple[str, str, int, int] | None = None
+        self.image_viewer_error: str = ""
+        self._image_req_id: int = 0
+        self._clear_graphics_next_frame: bool = False
 
         # Mouse click hit-regions (rebuilt on every frame render)
         self.mouse_enabled: bool = True
@@ -1342,10 +1413,13 @@ class NodeSeekTUI:
                             message="Cookie 已失效或未登录",
                         )
                     self.status_msg = (
-                        f"已打开 #{post_id}（第 {detail.page}/{detail.total_pages} 页，共 {len(detail.floors)} 条楼层）"
+                        f"已打开 #{post_id}（第 {detail.page}/{detail.total_pages} 页，共 {len(detail.floors)} 条楼层"
+                        f"{f' · {len(detail.all_images())} 张图片' if detail.all_images() else ''}）"
                     )
                     self.status_level = "ok"
+                    self._last_body_signature = None
                     self._dirty = True
+                self._prefetch_post_inline_images(detail)
             except (CloudflareChallengeError, AuthRequiredError) as exc:
                 if summary_fallback is not None:
                     detail = PostDetail(
@@ -1951,6 +2025,8 @@ class NodeSeekTUI:
                 self.open_post_async(post.post_id, page=1, summary_fallback=post)
             elif self.view == "notifications":
                 self.open_notification_item(self.notify_selected_idx)
+            elif self.view == "image_viewer":
+                self._navigate_back()
             elif self.view in ("help", "history", "autocheckin"):
                 self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
             return
@@ -2228,7 +2304,12 @@ class NodeSeekTUI:
             return
 
         if cmd in ("/refresh", "/rf"):
-            if self.view == "post" and self.current_post is not None:
+            if self.view == "image_viewer":
+                self.image_viewer_payload = ""
+                self.image_viewer_payload_key = None
+                self._clear_graphics_next_frame = True
+                self._load_viewer_image_async()
+            elif self.view == "post" and self.current_post is not None:
                 self.open_post_async(self.current_post.post_id, page=self.current_post.page)
             elif self.view == "notifications":
                 self.open_notifications_async(open_view=False, auto_pick_unread=False)
@@ -2328,7 +2409,14 @@ class NodeSeekTUI:
             return
 
         if cmd in ("/next", "/n"):
-            if self.view == "post" and self.current_post is not None:
+            if self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx + 1 < len(self.image_viewer_list):
+                    self.image_viewer_idx += 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
+                else:
+                    self._set_status("已经是最后一张图片", "info")
+            elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page < self.current_post.total_pages:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
                 else:
@@ -2342,7 +2430,14 @@ class NodeSeekTUI:
             return
 
         if cmd in ("/prev", "/pr"):
-            if self.view == "post" and self.current_post is not None:
+            if self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx > 0:
+                    self.image_viewer_idx -= 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
+                else:
+                    self._set_status("已经是第 1 张图片", "info")
+            elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page > 1:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
                 else:
@@ -2353,6 +2448,48 @@ class NodeSeekTUI:
                     self.load_list_async(page=self.list_page - 1, reset_cursor=True)
                 else:
                     self._set_status("已经是第 1 页", "info")
+            return
+
+        if cmd in ("/image", "/img"):
+            low = arg.lower().strip()
+            if low in SUPPORTED_PROTOCOLS:
+                self.image_protocol_mode = low
+                self.cfg.image_protocol = low
+                save_config(self.cfg)
+                self.image_viewer_payload = ""
+                self.image_viewer_payload_key = None
+                self.post_render_width = 0
+                self._last_body_signature = None
+                eff = self._effective_image_protocol()
+                self._set_status(
+                    f"图片协议已设为 {low}（当前生效: {protocol_display_name(eff)}）",
+                    "ok",
+                )
+                if self.view == "image_viewer":
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
+                elif self.view == "post" and self.current_post is not None:
+                    self._clear_graphics_next_frame = True
+                    self._prefetch_post_inline_images(self.current_post)
+                return
+            if self.view in ("post", "image_viewer") and self.current_post is not None:
+                imgs = self.current_post.all_images()
+                if not imgs:
+                    self._set_status("当前帖子页面没有可预览的图片。", "info")
+                    return
+                if not low:
+                    self.open_image_viewer(imgs[0].index)
+                    return
+                cleaned_idx = low.lstrip("#")
+                if cleaned_idx.isdigit():
+                    self.open_image_viewer(int(cleaned_idx))
+                    return
+            eff = self._effective_image_protocol()
+            self._set_status(
+                f"当前图片协议: {self.image_protocol_mode}（生效: {protocol_display_name(eff)}）· "
+                "用法: /img <编号> 或 /img auto|kitty|iterm2|sixel|off",
+                "info",
+            )
             return
 
         if cmd in ("/reply", "/r", "/comment"):
@@ -2394,7 +2531,182 @@ class NodeSeekTUI:
             self.post_scroll = max(0, line_start - 1)
         self._set_status(f"已选中 {floor.floor} ({floor.author})，输入内容后回车即可回复（Esc 取消）", "info")
 
+    def _effective_image_protocol(self) -> str:
+        return detect_image_protocol(
+            self.image_protocol_mode,
+            probed=self._probed_image_protocol,
+        )
+
+    def _inline_image_box(self, width: int | None = None) -> tuple[int, int]:
+        w = width if width is not None else self.cols
+        base_vh = max(6, self.rows - 8)
+        max_cols = max(24, min(68, w - 8))
+        max_rows = max(4, min(14, base_vh - 4))
+        return max_cols, max_rows
+
+    def _prefetch_post_inline_images(self, detail: PostDetail | None = None) -> None:
+        target = detail or self.current_post
+        if target is None:
+            return
+        proto = self._effective_image_protocol()
+        if proto == "none":
+            return
+        imgs = target.all_images()[:12]
+        if not imgs:
+            return
+        max_cols, max_rows = self._inline_image_box()
+
+        for img in imgs:
+            key = (img.url, proto, max_cols, max_rows)
+            err_key = (img.url, proto)
+            with self._lock:
+                if key in self._inline_images or key in self._inline_image_loading or err_key in self._inline_image_errors:
+                    continue
+                self._inline_image_loading.add(key)
+
+            def _worker(
+                im: PostImage = img,
+                k: tuple[str, str, int, int] = key,
+                ek: tuple[str, str] = err_key,
+                pr: str = proto,
+                mc: int = max_cols,
+                mr: int = max_rows,
+            ) -> None:
+                with self._inline_img_sem:
+                    try:
+                        fetched = fetch_image(im.url, self.cfg, timeout=self.timeout)
+                        enc = encode_image_with_metrics(
+                            fetched,
+                            pr,
+                            max_cols=mc,
+                            max_rows=mr,
+                            filename=im.label(),
+                        )
+                        with self._lock:
+                            self._inline_images[k] = enc
+                            self._inline_image_errors.pop(ek, None)
+                            self.post_render_width = 0
+                            self._last_body_signature = None
+                            self._dirty = True
+                    except ImageRenderError as exc:
+                        with self._lock:
+                            self._inline_image_errors[ek] = str(exc)
+                            self.post_render_width = 0
+                            self._last_body_signature = None
+                            self._dirty = True
+                    finally:
+                        with self._lock:
+                            self._inline_image_loading.discard(k)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+    def _image_canvas_size(self) -> tuple[int, int]:
+        vh = self._viewport_height()
+        return max(20, self.cols - 6), max(6, vh - 3)
+
+    def open_image_viewer(self, target_index: int = 1) -> None:
+        if self.current_post is None:
+            self._set_status("请先打开包含图片的帖子。", "warn")
+            return
+        imgs = self.current_post.all_images()
+        if not imgs:
+            self._set_status("当前帖子页面没有图片。", "info")
+            return
+        pos = 0
+        for i, im in enumerate(imgs):
+            if im.index == target_index:
+                pos = i
+                break
+        else:
+            if 1 <= target_index <= len(imgs):
+                pos = target_index - 1
+            else:
+                self._set_status(f"图片编号超出范围（当前页共 {len(imgs)} 张图片）", "warn")
+                return
+
+        self.image_viewer_list = imgs
+        self.image_viewer_idx = pos
+        self.image_viewer_payload = ""
+        self.image_viewer_payload_key = None
+        self.image_viewer_error = ""
+        self.view = "image_viewer"
+        self._clear_graphics_next_frame = True
+        self._load_viewer_image_async()
+
+    def _load_viewer_image_async(self) -> None:
+        if not self.image_viewer_list or not (0 <= self.image_viewer_idx < len(self.image_viewer_list)):
+            return
+        img = self.image_viewer_list[self.image_viewer_idx]
+        proto = self._effective_image_protocol()
+        canvas_cols, canvas_rows = self._image_canvas_size()
+        cache_key = (img.url, proto, canvas_cols, canvas_rows)
+
+        if proto == "none":
+            self.image_viewer_payload = ""
+            self.image_viewer_payload_key = None
+            self.image_viewer_error = (
+                "当前终端未检测到原生图片协议（iTerm2 / Kitty / Sixel），已回退为链接展示。"
+            )
+            self._set_status(
+                f"图片 #{img.index} 回退链接模式（如终端支持，可输入 /img kitty|iterm2|sixel 手动开启）",
+                "warn",
+            )
+            return
+
+        if self.image_viewer_payload_key == cache_key and self.image_viewer_payload:
+            self.image_viewer_error = ""
+            self._dirty = True
+            return
+
+        with self._lock:
+            self._image_req_id += 1
+            req_id = self._image_req_id
+            self.image_viewer_payload = ""
+            self.image_viewer_payload_key = None
+            self.image_viewer_error = ""
+
+        def task() -> None:
+            try:
+                fetched = fetch_image(img.url, self.cfg, timeout=self.timeout)
+                payload = encode_image_for_protocol(
+                    fetched,
+                    proto,
+                    max_cols=canvas_cols,
+                    max_rows=canvas_rows,
+                    filename=img.label(),
+                )
+                with self._lock:
+                    if req_id != self._image_req_id:
+                        return
+                    self.image_viewer_payload = payload
+                    self.image_viewer_payload_key = cache_key
+                    self.image_viewer_error = ""
+                    self._clear_graphics_next_frame = True
+                    cache_tag = "缓存" if fetched.cached else f"{len(fetched.data) // 1024}KB"
+                    self.status_msg = (
+                        f"已渲染图片 #{img.index}（{protocol_display_name(proto)} · {fetched.fmt.upper()} · {cache_tag}）"
+                    )
+                    self.status_level = "ok"
+                    self._dirty = True
+            except ImageRenderError as exc:
+                with self._lock:
+                    if req_id != self._image_req_id:
+                        return
+                    self.image_viewer_payload = ""
+                    self.image_viewer_payload_key = None
+                    self.image_viewer_error = str(exc)
+                    self.status_msg = f"图片 #{img.index} 渲染失败，已回退链接：{exc}"
+                    self.status_level = "warn"
+                    self._dirty = True
+
+        self._run_async(f"正在加载图片 #{img.index} ({img.label()})...", task)
+
     def _navigate_back(self) -> None:
+        if self.view == "image_viewer":
+            self.view = "post" if self.current_post is not None else "list"
+            self.image_viewer_payload = ""
+            self._clear_graphics_next_frame = True
+            return
         if self.view == "message_thread":
             self.view = "notifications"
             self.selected_floor_idx = -1
@@ -2510,6 +2822,19 @@ class NodeSeekTUI:
                         else:
                             post = self.posts[idx]
                             self._set_status(f"已选中 #{idx + 1}《{truncate_display(post.title, 28)}》再次点击或按 Enter 打开", "info")
+                elif action == "post_image":
+                    img_obj: PostImage = data
+                    self.open_image_viewer(img_obj.index)
+                elif action == "img_prev":
+                    if self.image_viewer_list and self.image_viewer_idx > 0:
+                        self.image_viewer_idx -= 1
+                        self._clear_graphics_next_frame = True
+                        self._load_viewer_image_async()
+                elif action == "img_next":
+                    if self.image_viewer_list and self.image_viewer_idx + 1 < len(self.image_viewer_list):
+                        self.image_viewer_idx += 1
+                        self._clear_graphics_next_frame = True
+                        self._load_viewer_image_async()
                 elif action == "post_floor":
                     self._select_post_floor(int(data), scroll_to_floor=False)
                 elif action == "autocheckin_toggle":
@@ -2546,14 +2871,41 @@ class NodeSeekTUI:
 
     def _handle_event(self, kind: str, payload: Any) -> None:
         if kind == "osc":
-            probed = parse_osc11_theme(str(payload))
-            if probed and self.theme_mode == "auto":
-                self._detected_bg = probed
-                new_theme = resolve_theme("auto", probed)
+            text_payload = str(payload)
+            probed_bg = parse_osc11_theme(text_payload)
+            if probed_bg and self.theme_mode == "auto":
+                self._detected_bg = probed_bg
+                new_theme = resolve_theme("auto", probed_bg)
                 if new_theme is not self.theme:
                     self.theme = new_theme
                     self.post_render_width = 0
                     self.thread_render_width = 0
+                    self._dirty = True
+            probed_img = parse_image_probe_reply(text_payload)
+            if probed_img:
+                rank = {"kitty": 3, "iterm2": 2, "sixel": 1}
+                cur_rank = rank.get(self._probed_image_protocol or "", 0)
+                if rank.get(probed_img, 0) > cur_rank:
+                    self._probed_image_protocol = probed_img
+                    if self.view == "image_viewer" and not self.image_viewer_payload:
+                        self._load_viewer_image_async()
+                    elif self.view == "post" and self.current_post is not None:
+                        self.post_render_width = 0
+                        self._last_body_signature = None
+                        self._prefetch_post_inline_images(self.current_post)
+                        self._dirty = True
+            return
+
+        if kind == "da1":
+            probed_img = parse_image_probe_reply(str(payload))
+            if probed_img and not self._probed_image_protocol:
+                self._probed_image_protocol = probed_img
+                if self.view == "image_viewer" and not self.image_viewer_payload:
+                    self._load_viewer_image_async()
+                elif self.view == "post" and self.current_post is not None:
+                    self.post_render_width = 0
+                    self._last_body_signature = None
+                    self._prefetch_post_inline_images(self.current_post)
                     self._dirty = True
             return
 
@@ -2595,6 +2947,16 @@ class NodeSeekTUI:
 
         if kind == "char":
             ch = str(payload)
+            if not self.input_text and self.view == "image_viewer":
+                if ch.lower() == "q":
+                    self._navigate_back()
+                    self._dirty = True
+                    return
+            if not self.input_text and self.view == "post" and ch.lower() == "i":
+                if self.current_post is not None and self.current_post.all_images():
+                    self.open_image_viewer(self.current_post.all_images()[0].index)
+                    self._dirty = True
+                    return
             if ch == " " and not self.input_text and self.view == "autocheckin":
                 self.toggle_auto_checkin_async()
                 self._dirty = True
@@ -2794,6 +3156,13 @@ class NodeSeekTUI:
                 self.notify_selected_idx = 0
                 self.notify_scroll = 0
                 self._clamp_notify_selection()
+            elif self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx > 0:
+                    self.image_viewer_idx -= 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
+                else:
+                    self._set_status("已经是第 1 张图片了", "info")
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page > 1:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page - 1)
@@ -2817,6 +3186,13 @@ class NodeSeekTUI:
                 self.notify_selected_idx = 0
                 self.notify_scroll = 0
                 self._clamp_notify_selection()
+            elif self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx + 1 < len(self.image_viewer_list):
+                    self.image_viewer_idx += 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
+                else:
+                    self._set_status(f"已经是最后一张图片（共 {len(self.image_viewer_list)} 张）", "info")
             elif self.view == "post" and self.current_post is not None:
                 if self.current_post.page < self.current_post.total_pages:
                     self.open_post_async(self.current_post.post_id, page=self.current_post.page + 1)
@@ -2836,6 +3212,11 @@ class NodeSeekTUI:
                 self.thread_scroll = max(0, self.thread_scroll - step)
             elif self.view == "compose":
                 self.compose_scroll = max(0, self.compose_scroll - step)
+            elif self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx > 0:
+                    self.image_viewer_idx -= 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
             elif self.view == "post":
                 self.post_scroll = max(0, self.post_scroll - step)
             elif self.view == "status":
@@ -2853,6 +3234,11 @@ class NodeSeekTUI:
                 self.thread_scroll += step
             elif self.view == "compose":
                 self.compose_scroll += step
+            elif self.view == "image_viewer":
+                if self.image_viewer_list and self.image_viewer_idx + 1 < len(self.image_viewer_list):
+                    self.image_viewer_idx += 1
+                    self._clear_graphics_next_frame = True
+                    self._load_viewer_image_async()
             elif self.view == "post":
                 self.post_scroll += step
             elif self.view == "status":
@@ -2916,24 +3302,34 @@ class NodeSeekTUI:
             self.post_rendered_lines = []
             self.post_floor_line_starts = []
             self.post_line_floor_map = []
+            self.post_line_image_map = []
+            self._post_inline_placements = []
             self.post_render_width = width
             return
 
         t = self.theme
+        md_palette = theme_to_markdown_palette(t)
         detail = self.current_post
+        proto = self._effective_image_protocol()
+        max_cols, max_rows = self._inline_image_box(width)
         lines: list[str] = []
         floor_starts: list[tuple[int, PostFloor]] = []
         line_map: list[int] = []
-        body_w = max(24, width - 6)
+        img_map: list[PostImage | None] = []
+        placements: list[tuple[int, int, PostImage, EncodedImage]] = []
+        placed_img_ids: set[int] = set()
+        needs_prefetch = False
         thin = f"  {t.divider}{'─' * max(10, width - 4)}{RESET}"
 
-        def add_line(text: str, fidx: int) -> None:
+        def add_line(text: str, fidx: int, img: PostImage | None = None) -> None:
             lines.append(text)
             line_map.append(fidx)
+            img_map.append(img)
 
         if not detail.floors:
             add_line(f"  {t.yellow}（未能解析到正文内容）{RESET}", -1)
         else:
+            img_hint = "[点击大图]" if proto != "none" else ""
             for idx, floor in enumerate(detail.floors):
                 if idx > 0:
                     add_line(thin, -1)
@@ -2950,15 +3346,44 @@ class NodeSeekTUI:
                 )
                 add_line("", idx)
                 if floor.content:
-                    in_code = False
-                    for raw_l in floor.content.splitlines():
-                        if raw_l.strip().startswith("```"):
-                            in_code = not in_code
-                            add_line(f"    {t.muted}{truncate_display(raw_l, body_w)}{RESET}", idx)
-                            continue
-                        color = t.accent if in_code else t.text
-                        for wrapped in _wrap_text_cjk(raw_l, body_w):
-                            add_line(f"    {color}{wrapped}{RESET}" if color else f"    {wrapped}", idx)
+                    rendered = render_markdown_lines(
+                        floor.content,
+                        width,
+                        palette=md_palette,
+                        indent="    ",
+                        base_url=self.cfg.base_url,
+                        images=floor.images,
+                        image_action_hint=img_hint,
+                    )
+                    for m_i, rl in enumerate(rendered):
+                        add_line(rl.text, idx, rl.image)
+                        if rl.image is not None and proto != "none":
+                            is_last_card = (
+                                m_i + 1 >= len(rendered) or rendered[m_i + 1].image is not rl.image
+                            )
+                            if is_last_card and rl.image.index not in placed_img_ids:
+                                placed_img_ids.add(rl.image.index)
+                                key = (rl.image.url, proto, max_cols, max_rows)
+                                err_key = (rl.image.url, proto)
+                                enc = self._inline_images.get(key)
+                                if enc is not None:
+                                    start_idx = len(lines)
+                                    for _ in range(enc.rows):
+                                        add_line("", idx, rl.image)
+                                    placements.append((start_idx, enc.rows, rl.image, enc))
+                                elif err_key in self._inline_image_errors:
+                                    add_line(
+                                        f"       {t.muted}({truncate_display(self._inline_image_errors[err_key], max(20, width - 12))}){RESET}",
+                                        idx,
+                                        rl.image,
+                                    )
+                                elif rl.image.index <= 12:
+                                    add_line(
+                                        f"       {t.muted}◌ 正在加载内联图片 #{rl.image.index}...{RESET}",
+                                        idx,
+                                        rl.image,
+                                    )
+                                    needs_prefetch = True
                 else:
                     add_line(f"    {t.muted}（无文字内容）{RESET}", idx)
                 add_line("", idx)
@@ -2966,6 +3391,9 @@ class NodeSeekTUI:
         self.post_rendered_lines = lines
         self.post_floor_line_starts = floor_starts
         self.post_line_floor_map = line_map
+        self.post_line_image_map = img_map
+        self._post_inline_placements = placements
+        self._post_inline_box = (max_cols, max_rows)
         self.post_render_width = width
         if self._pending_target_floor is not None:
             target_tag = f"#{self._pending_target_floor}"
@@ -2974,6 +3402,8 @@ class NodeSeekTUI:
                     self.post_scroll = max(0, line_start - 1)
                     break
             self._pending_target_floor = None
+        if needs_prefetch:
+            self._prefetch_post_inline_images(detail)
 
     def _notify_badge(self) -> tuple[str, int]:
         t = self.theme
@@ -3015,7 +3445,10 @@ class NodeSeekTUI:
         t = self.theme
         notify_ansi, notify_w = self._notify_badge()
         badge_ansi, badge_w = self._login_badge()
-        if self.view == "post" and self.current_post is not None:
+        if self.view == "image_viewer" and self.image_viewer_list:
+            cur_im = self.image_viewer_list[min(self.image_viewer_idx, len(self.image_viewer_list) - 1)]
+            left_plain = f" ‹ 返回帖子 │ 图片 #{cur_im.index} ({self.image_viewer_idx + 1}/{len(self.image_viewer_list)}) "
+        elif self.view == "post" and self.current_post is not None:
             left_plain = f" ‹ 返回 │ 帖子 #{self.current_post.post_id} (第 {self.current_post.page}/{self.current_post.total_pages} 页) "
         elif self.view == "notifications":
             left_plain = " ‹ 返回 │ 通知中心 "
@@ -3146,6 +3579,34 @@ class NodeSeekTUI:
             )
             pad = max(1, inner_w - 2 - display_width(summary_txt))
             mid = f"{t.accent}│{RESET} {BOLD}{t.text}{summary_txt}{RESET}{' ' * pad} {t.accent}│{RESET}"
+        elif self.view == "image_viewer" and self.image_viewer_list:
+            cur_im = self.image_viewer_list[min(self.image_viewer_idx, len(self.image_viewer_list) - 1)]
+            eff_proto = self._effective_image_protocol()
+            proto_tag = f"协议: {protocol_display_name(eff_proto)}"
+            pager_txt = (
+                f" ‹ {self.image_viewer_idx + 1}/{len(self.image_viewer_list)} ›"
+                if len(self.image_viewer_list) > 1
+                else ""
+            )
+            right_plain_w = display_width(proto_tag) + display_width(pager_txt)
+            title_avail = max(12, inner_w - right_plain_w - 4)
+            floor_tag = f"[{cur_im.floor}] " if cur_im.floor else ""
+            title_txt = truncate_display(f"🖼 {floor_tag}{cur_im.label()}", title_avail)
+            pad = max(1, inner_w - 2 - display_width(title_txt) - right_plain_w)
+            pager_ansi = (
+                f" {t.accent}{BOLD}‹{RESET} {t.muted}{self.image_viewer_idx + 1}/{len(self.image_viewer_list)}{RESET} {t.accent}{BOLD}›{RESET}"
+                if len(self.image_viewer_list) > 1
+                else ""
+            )
+            mid = (
+                f"{t.accent}│{RESET} {BOLD}{t.text}{title_txt}{RESET}"
+                f"{' ' * pad}{t.muted}{proto_tag}{RESET}{pager_ansi} {t.accent}│{RESET}"
+            )
+            if len(self.image_viewer_list) > 1:
+                pager_col = 3 + display_width(title_txt) + pad + display_width(proto_tag) + 1
+                self._hit_regions.append((2, pager_col, pager_col + 1, "img_prev", None))
+                next_col = pager_col + display_width(pager_txt) - 2
+                self._hit_regions.append((2, next_col, next_col + 1, "img_next", None))
         elif self.view == "post" and self.current_post is not None:
             d = self.current_post
             cat_badge = f"[{category_short(d.category)}]" if d.category else ""
@@ -3365,22 +3826,96 @@ class NodeSeekTUI:
         return lines[:h]
 
     def _render_post_view(self, w: int, h: int) -> list[str]:
-        if self.post_render_width != w:
+        if self.post_render_width != w or self._post_inline_box != self._inline_image_box(w):
             self._build_post_lines(w)
 
+        t = self.theme
         total = len(self.post_rendered_lines)
         max_scroll = max(0, total - h)
         self.post_scroll = max(0, min(self.post_scroll, max_scroll))
-        chunk = self.post_rendered_lines[self.post_scroll : self.post_scroll + h]
+        chunk = list(self.post_rendered_lines[self.post_scroll : self.post_scroll + h])
         for offset in range(len(chunk)):
             line_idx = self.post_scroll + offset
             if line_idx < len(self.post_line_floor_map):
                 fidx = self.post_line_floor_map[line_idx]
                 if fidx >= 0:
                     self._hit_regions.append((4 + offset, 1, w, "post_floor", fidx))
+            if line_idx < len(self.post_line_image_map):
+                img_obj = self.post_line_image_map[line_idx]
+                if img_obj is not None:
+                    self._hit_regions.append((4 + offset, 1, w, "post_image", img_obj))
+
+        # Place fully-visible inline native images, and show a clean scroll hint if partially clipped
+        for start_idx, num_rows, img_obj, enc in self._post_inline_placements:
+            rel_top = start_idx - self.post_scroll
+            rel_bot = rel_top + num_rows - 1
+            if 0 <= rel_top and rel_bot < h:
+                self._frame_graphics.append(
+                    (4 + rel_top, 5, f"post:{img_obj.url}:{rel_top}:{enc.cols}x{enc.rows}", enc.payload)
+                )
+            elif rel_bot >= 0 and rel_top < h:
+                hint_row = max(0, rel_top)
+                if 0 <= hint_row < len(chunk):
+                    chunk[hint_row] = (
+                        f"    {t.muted}[🖼 图片 #{img_obj.index} · 继续上下滚动完整显示，或点击查看大图]{RESET}"
+                    )
+
         while len(chunk) < h:
             chunk.append("")
         return chunk[:h]
+
+    def _render_image_viewer_view(self, w: int, h: int) -> list[str]:
+        t = self.theme
+        if not self.image_viewer_list:
+            lines = [f"  {t.muted}（当前没有可预览的图片）{RESET}"]
+            while len(lines) < h:
+                lines.append("")
+            return lines[:h]
+
+        cur_im = self.image_viewer_list[min(self.image_viewer_idx, len(self.image_viewer_list) - 1)]
+        # Re-encode if terminal was resized while viewing
+        eff_proto = self._effective_image_protocol()
+        canvas_cols, canvas_rows = self._image_canvas_size()
+        expected_key = (cur_im.url, eff_proto, canvas_cols, canvas_rows)
+        if (
+            eff_proto != "none"
+            and self.image_viewer_payload
+            and self.image_viewer_payload_key != expected_key
+            and self.busy_count == 0
+        ):
+            self._load_viewer_image_async()
+
+        # When native graphic payload is ready, leave clean canvas lines for the protocol overlay
+        if self.image_viewer_payload and not self.image_viewer_error:
+            url_line = f"  {t.muted}原图链接:{RESET} \x1b]8;;{cur_im.url}\x1b\\{t.blue}\x1b[4m{truncate_display(cur_im.url, max(20, w - 14))}{RESET}\x1b]8;;\x1b\\"
+            lines = [url_line] + [""] * max(0, h - 1)
+            return lines[:h]
+
+        # Fallback card (loading / unsupported terminal protocol / SVG / download error)
+        lines: list[str] = [
+            f"  {t.accent}{BOLD}🖼 图片 #{cur_im.index} · {cur_im.label()}{RESET}",
+            f"  {t.divider}{'─' * max(10, w - 4)}{RESET}",
+            f"  {t.muted}来源楼层 :{RESET} {cur_im.floor or '#0'}",
+            f"  {t.muted}原图链接 :{RESET} \x1b]8;;{cur_im.url}\x1b\\{t.blue}\x1b[4m{cur_im.url}{RESET}\x1b]8;;\x1b\\",
+            "",
+        ]
+        if self.busy_count > 0 and not self.image_viewer_error:
+            lines.append(f"  {t.accent}正在下载并按 {protocol_display_name(eff_proto)} 协议编码高清图...{RESET}")
+        elif self.image_viewer_error:
+            lines.append(f"  {t.yellow}{BOLD}回退说明 :{RESET} {self.image_viewer_error}")
+            lines.append("")
+            lines.append(
+                f"  {t.muted}提示: 若你使用 iTerm2 / Kitty / Ghostty / WezTerm / Foot（含 SSH 远程连接），{RESET}"
+            )
+            lines.append(
+                f"  {t.muted}可输入 {t.yellow}/img kitty{t.muted}、{t.yellow}/img iterm2{t.muted} 或 {t.yellow}/img sixel{t.muted} 手动指定协议；"
+                f"如需解码 WebP/JPEG 可选安装 `pip install Pillow`。{RESET}"
+            )
+        lines.append("")
+        lines.append(f"  {t.muted}按 ← / → 切换帖子内图片 · 按 Esc / q / Enter / 右键 返回帖子正文{RESET}")
+        while len(lines) < h:
+            lines.append("")
+        return lines[:h]
 
     def _render_help_view(self, w: int, h: int) -> list[str]:
         t = self.theme
@@ -3760,6 +4295,7 @@ class NodeSeekTUI:
             return
 
         t = self.theme
+        md_palette = theme_to_markdown_palette(t)
         th = self.current_thread
         my_uid = self.login_status.user.member_id if self.login_status.user else None
         body_w = max(24, width - 6)
@@ -3777,8 +4313,18 @@ class NodeSeekTUI:
                 unread_s = f" {t.yellow}{BOLD}[未读]{RESET}" if (not msg.viewed and not is_me) else ""
                 time_s = f"  {t.muted}{msg.time_local or msg.created_at}{RESET}"
                 lines.append(f"  {who_s}{unread_s}{time_s}")
-                for wrapped in _wrap_text_cjk(msg.content or "（空消息）", body_w):
-                    lines.append(f"    {t.text}{wrapped}{RESET}" if t.text else f"    {wrapped}")
+                if msg.is_markdown and msg.content:
+                    for rl in render_markdown_lines(
+                        msg.content,
+                        width,
+                        palette=md_palette,
+                        indent="    ",
+                        base_url=self.cfg.base_url,
+                    ):
+                        lines.append(rl.text)
+                else:
+                    for wrapped in _wrap_text_cjk(msg.content or "（空消息）", body_w):
+                        lines.append(f"    {t.text}{wrapped}{RESET}" if t.text else f"    {wrapped}")
                 lines.append("")
 
         self.thread_rendered_lines = lines
@@ -4001,10 +4547,15 @@ class NodeSeekTUI:
                 title = " 输入私信内容直接回车发送，或输入 / 命令 "
                 right_tag = " [↑↓ 滚动 · Esc 返回通知中心] "
                 placeholder = "输入要发送的私信内容..."
+        elif self.view == "image_viewer":
+            title = " 原生高清图片预览 "
+            right_tag = " [←→ 切图 · Esc/Enter 返回] "
+            placeholder = "按 ←/→ 切换图片，输入 /img kitty|iterm2|sixel 切换协议，按 Esc 返回帖子..."
         elif self.view == "post":
+            has_imgs = self.current_post is not None and bool(self.current_post.all_images())
             title = " 输入评论直接回车发送，或输入 / 命令 "
-            right_tag = " [Tab 选楼层 · ←→ 翻页] "
-            placeholder = "说点什么...（或输入 /checkin /page /back）"
+            right_tag = " [Tab 选楼层 · i 看图 · ←→ 翻页] " if has_imgs else " [Tab 选楼层 · ←→ 翻页] "
+            placeholder = "说点什么...（或输入 /img /checkin /page /back）" if has_imgs else "说点什么...（或输入 /checkin /page /back）"
         else:
             title = " 输入 / 命令，或直接输入关键词搜索 "
             right_tag = " [↑↓ 选帖 · ←→ 切分类] "
@@ -4061,8 +4612,10 @@ class NodeSeekTUI:
 
     def _render_footer(self, w: int) -> str:
         t = self.theme
-        if self.view == "post":
-            hint = " 点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→/点击 ‹› 翻页  Enter 发送评论  右键/Esc 返回"
+        if self.view == "image_viewer":
+            hint = " ←→/滚轮 切换图片  /img kitty|iterm2|sixel|auto|off 切协议  Esc/q/Enter/右键 返回帖子"
+        elif self.view == "post":
+            hint = " 点击图片/按i 预览  点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→ 翻页  Enter 发评论  Esc 返回"
         elif self.view == "compose":
             hint = " ←→/点击 选板块  Tab 切标题↔正文  Enter 确认/追加行  /editor 外部编辑器  /send 或点击 [立即发布]  Esc 返回"
         elif self.view == "notifications":
@@ -4084,13 +4637,21 @@ class NodeSeekTUI:
             self.cols, self.rows = self._get_size()
             w, h = self.cols, self.rows
             self._hit_regions = []
+            self._frame_graphics = []
 
             popup_cmds = self._popup_commands()
             popup_h = (min(len(popup_cmds), 7) + 2) if popup_cmds else 0
             vh = max(4, h - 8 - popup_h)
 
             header_lines = self._render_header(w)
-            if self.view == "post":
+            if self.view == "image_viewer":
+                body_lines = self._render_image_viewer_view(w, vh)
+                if self.image_viewer_payload and not self.image_viewer_error and not popup_cmds:
+                    cur_im = self.image_viewer_list[min(self.image_viewer_idx, len(self.image_viewer_list) - 1)]
+                    self._frame_graphics.append(
+                        (5, 3, f"viewer:{cur_im.url}:{self.image_viewer_payload_key}", self.image_viewer_payload)
+                    )
+            elif self.view == "post":
                 body_lines = self._render_post_view(w, vh)
             elif self.view == "notifications":
                 body_lines = self._render_notifications_view(w, vh)
@@ -4111,6 +4672,10 @@ class NodeSeekTUI:
             else:
                 body_lines = self._render_list_view(w, vh)
 
+            if popup_cmds:
+                # Hide overlapping graphics while slash command popup is open
+                self._frame_graphics = []
+
             popup_start_row = len(header_lines) + len(body_lines) + 1  # 1-indexed
             popup_lines = self._render_popup(w, popup_cmds, start_row=popup_start_row)
 
@@ -4123,23 +4688,77 @@ class NodeSeekTUI:
             input_row = len(header_lines) + len(body_lines) + len(popup_lines) + 1 + 2  # 1-indexed middle of input box
             input_row = min(h, max(1, input_row))
 
-            buf: list[str] = [
-                "\x1b[?2026h",  # Begin synchronized update
+            gfx_keys = tuple((r, c, k) for r, c, k, _ in self._frame_graphics)
+            body_sig = (
+                self.view,
+                w,
+                h,
+                popup_h,
+                self.post_scroll if self.view == "post" else 0,
+                self.selected_floor_idx if self.view == "post" else -1,
+                id(self.current_post) if self.view == "post" else 0,
+                len(self.post_rendered_lines) if self.view == "post" else 0,
+                self.theme.name,
+                gfx_keys,
+            )
+
+            # Fast partial update: when only typing in the input box / status spinner while images are displayed,
+            # redraw ONLY status + input + footer so inline iTerm2/Kitty/Sixel images never flicker or retransmit!
+            can_keep_graphics = (
+                self.view in ("post", "image_viewer")
+                and bool(self._frame_graphics)
+                and not self._clear_graphics_next_frame
+                and body_sig == self._last_body_signature
+            )
+
+            if can_keep_graphics:
+                bottom_start_idx = len(header_lines) + len(body_lines) + len(popup_lines)
+                bottom_lines = all_lines[bottom_start_idx:]
+                buf: list[str] = ["\x1b[?2026h", "\x1b[?25l"]
+                for off, line in enumerate(bottom_lines):
+                    row_1 = bottom_start_idx + 1 + off
+                    buf.append(f"\x1b[{row_1};1H")
+                    buf.append(line)
+                    buf.append("\x1b[K")
+                buf.append(f"\x1b[{input_row};{cursor_col}H")
+                buf.append("\x1b[?25h")
+                buf.append("\x1b[?2026l")
+                sys.stdout.write("".join(buf))
+                sys.stdout.flush()
+                self._dirty = False
+                return
+
+            buf = [
+                "\x1b[?2026h",  # Begin synchronized update for text chrome
                 "\x1b[?25l",    # Hide cursor during draw
-                "\x1b[H",       # Move to top-left
             ]
+            if self._clear_graphics_next_frame or self._had_graphics_last_frame:
+                if self._effective_image_protocol() == "kitty":
+                    buf.append(clear_kitty_images())
+                if self._clear_graphics_next_frame:
+                    buf.append("\x1b[2J")
+                self._clear_graphics_next_frame = False
+            buf.append("\x1b[H")  # Move to top-left
             for i, line in enumerate(all_lines):
                 if i > 0:
                     buf.append("\r\n")
                 buf.append(line)
                 buf.append("\x1b[K")  # Clear to end of line
             buf.append("\x1b[J")  # Clear any leftover lines below
+            buf.append("\x1b[?2026l")  # End synchronized update BEFORE emitting native graphics (required by iTerm2!)
+
+            # Emit native terminal images outside DECSET 2026 so iTerm2/Kitty/Sixel render cleanly
+            for g_row, g_col, _, g_payload in self._frame_graphics:
+                buf.append(f"\x1b[{g_row};{g_col}H")
+                buf.append(g_payload)
+
             buf.append(f"\x1b[{input_row};{cursor_col}H")
             buf.append("\x1b[?25h")     # Show cursor inside input box
-            buf.append("\x1b[?2026l")   # End synchronized update
 
             sys.stdout.write("".join(buf))
             sys.stdout.flush()
+            self._last_body_signature = body_sig
+            self._had_graphics_last_frame = bool(self._frame_graphics)
             self._dirty = False
 
     # ── Lifecycle ────────────────────────────────────────────────
@@ -4164,9 +4783,11 @@ class NodeSeekTUI:
             tty.setraw(fd)
             # Enter alternate screen, enable bracketed paste & SGR mouse wheel
             sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
-            # Probe terminal background asynchronously via KeyReader (never blocks or leaks over slow SSH)
+            # Probe terminal background & graphics capabilities asynchronously via KeyReader (never blocks)
             if self.theme_mode == "auto" and self._detected_bg is None:
                 sys.stdout.write("\x1b]11;?\x07")
+            if self.image_protocol_mode == "auto" and detect_image_protocol("auto") == "none":
+                sys.stdout.write(terminal_probe_sequences().decode("ascii"))
             sys.stdout.flush()
 
             self.load_list_async(page=1)

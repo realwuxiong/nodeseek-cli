@@ -7,15 +7,21 @@ import shutil
 import sys
 import textwrap
 import unicodedata
-from typing import Iterable
+from typing import Callable, Iterable
 
 from nodeseek_cli.client import CheckinResult
+from nodeseek_cli.markdown_render import (
+    CLI_PALETTE_COLOR,
+    CLI_PALETTE_PLAIN,
+    render_markdown_lines,
+)
 from nodeseek_cli.parsers import (
     AccountDashboard,
     MessageConversation,
     MessageThread,
     NotificationItem,
     PostDetail,
+    PostImage,
     PostSummary,
     UnreadCounts,
     category_short,
@@ -191,36 +197,16 @@ def render_post_list(
     return "\n".join(lines)
 
 
-def _wrap_body(text: str, width: int, indent: str = "  ") -> list[str]:
-    out: list[str] = []
-    avail = max(30, width - len(indent))
-    in_code = False
-    for raw_line in text.splitlines():
-        if raw_line.strip().startswith("```"):
-            in_code = not in_code
-            out.append(indent + paint(raw_line, Style.GRAY))
-            continue
-        if in_code:
-            out.append(indent + paint(raw_line, Style.CYAN))
-            continue
-        if not raw_line.strip():
-            out.append("")
-            continue
-        # Simple CJK-safe wrapping
-        cur = ""
-        cur_w = 0
-        for ch in raw_line:
-            cw = char_width(ch)
-            if cur_w + cw > avail and cur:
-                out.append(indent + cur)
-                cur = ch
-                cur_w = cw
-            else:
-                cur += ch
-                cur_w += cw
-        if cur:
-            out.append(indent + cur)
-    return out
+def _wrap_body(
+    text: str,
+    width: int,
+    indent: str = "  ",
+    *,
+    images: list[PostImage] | None = None,
+) -> list[str]:
+    palette = CLI_PALETTE_COLOR if use_color() else CLI_PALETTE_PLAIN
+    rendered = render_markdown_lines(text, width, palette=palette, indent=indent, images=images)
+    return [rl.text for rl in rendered]
 
 
 def render_post_detail(
@@ -228,10 +214,12 @@ def render_post_detail(
     *,
     show_comments: bool = True,
     fallback_note: str | None = None,
+    image_renderer: Callable[[PostImage, int], tuple[str | None, str | None]] | None = None,
 ) -> str:
     width = term_width()
     sep = paint("═" * width, Style.CYAN)
     thin = paint("─" * width, Style.GRAY)
+    palette = CLI_PALETTE_COLOR if use_color() else CLI_PALETTE_PLAIN
     lines: list[str] = [sep]
 
     cat_badge = f"[{category_short(detail.category)}]" if detail.category else ""
@@ -242,6 +230,9 @@ def render_post_detail(
         meta_parts.append(f"时间: {detail.pub_date}")
     if detail.total_pages > 1:
         meta_parts.append(f"页码: {detail.page}/{detail.total_pages}")
+    all_imgs = detail.all_images()
+    if all_imgs:
+        meta_parts.append(f"图片: {len(all_imgs)} 张")
     lines.append(paint("  ".join(meta_parts), Style.DIM))
     lines.append(paint(f"链接: {detail.link}", Style.BLUE))
     lines.append(sep)
@@ -254,6 +245,7 @@ def render_post_detail(
         lines.append(paint("（未能解析到正文内容，可能是页面结构变化或需要登录权限）", Style.YELLOW))
         return "\n".join(lines)
 
+    rendered_img_ids: set[int] = set()
     floors_to_show = detail.floors if show_comments else detail.floors[:1]
     for idx, floor in enumerate(floors_to_show):
         if idx > 0:
@@ -268,7 +260,27 @@ def render_post_detail(
         lines.append(floor_header)
         lines.append("")
         if floor.content:
-            lines.extend(_wrap_body(floor.content, width))
+            md_lines = render_markdown_lines(
+                floor.content,
+                width,
+                palette=palette,
+                indent="  ",
+                images=floor.images,
+            )
+            for m_i, rl in enumerate(md_lines):
+                lines.append(rl.text)
+                if rl.image is not None and image_renderer is not None:
+                    # Emit native terminal image right after the last line of this image's card
+                    is_last_card_line = (
+                        m_i + 1 >= len(md_lines) or md_lines[m_i + 1].image is not rl.image
+                    )
+                    if is_last_card_line and rl.image.index not in rendered_img_ids:
+                        rendered_img_ids.add(rl.image.index)
+                        seq, err_note = image_renderer(rl.image, max(24, width - 4))
+                        if seq:
+                            lines.append("  " + seq)
+                        elif err_note:
+                            lines.append("     " + paint(f"({err_note})", Style.DIM))
         else:
             lines.append("  " + paint("（无文字内容）", Style.DIM))
         lines.append("")

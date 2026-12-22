@@ -65,6 +65,7 @@ class Config:
     auto_checkin_mode: str = ""  # "" (follow random_checkin) | "random" | "fixed"
     notify_bell: bool = True  # Ring terminal bell (\a) when new notifications arrive
     notify_interval: int = 60  # Background unread poll interval in seconds (0 disables)
+    image_protocol: str = "auto"  # "auto" | "kitty" | "iterm2" | "sixel" | "off"
 
     def effective_cookie(self) -> str:
         return os.environ.get("NODESEEK_COOKIE", "").strip() or self.cookie.strip()
@@ -111,6 +112,14 @@ class Config:
             return 0
         return max(15, min(3600, int(val)))
 
+    def effective_image_protocol(self) -> str:
+        val = (
+            os.environ.get("NODESEEK_IMAGE_PROTOCOL", "").strip()
+            or self.image_protocol
+            or "auto"
+        ).lower()
+        return val if val in ("auto", "kitty", "iterm2", "sixel", "off") else "auto"
+
 
 def load_config(path: Path | None = None) -> Config:
     cfg_path = path or get_config_path()
@@ -132,6 +141,7 @@ def load_config(path: Path | None = None) -> Config:
     raw_auto_delay = max(0, min(1440, raw_auto_delay))
     raw_auto_mode = str(data.get("auto_checkin_mode", "") or "").lower().strip()
     raw_notify_bell = bool(data.get("notify_bell", True))
+    raw_img_proto = str(data.get("image_protocol", "auto") or "auto").lower().strip()
     try:
         raw_notify_interval = int(data.get("notify_interval", 60))
     except (TypeError, ValueError):
@@ -154,6 +164,7 @@ def load_config(path: Path | None = None) -> Config:
         auto_checkin_mode=raw_auto_mode if raw_auto_mode in ("", "random", "fixed") else "",
         notify_bell=raw_notify_bell,
         notify_interval=raw_notify_interval,
+        image_protocol=raw_img_proto if raw_img_proto in ("auto", "kitty", "iterm2", "sixel", "off") else "auto",
     )
 
 

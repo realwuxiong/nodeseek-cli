@@ -40,21 +40,44 @@ from nodeseek_cli.config import (
     save_config,
 )
 from nodeseek_cli.cli import build_parser
+from nodeseek_cli.images import (
+    EncodedImage,
+    FetchedImage,
+    detect_image_format,
+    detect_image_protocol,
+    encode_image_for_protocol,
+    encode_image_with_metrics,
+    encode_iterm2_image,
+    encode_kitty_png,
+    encode_png_rgba,
+    encode_sixel_rgba,
+    get_image_dimensions,
+    parse_image_probe_reply,
+)
+from nodeseek_cli.markdown_render import (
+    CLI_PALETTE_COLOR,
+    CLI_PALETTE_PLAIN,
+    render_markdown_lines,
+    strip_ansi,
+)
 from nodeseek_cli.parsers import (
     MessageConversation,
     MessageThread,
     NotificationItem,
     PostDetail,
     PostFloor,
+    PostImage,
     PostSummary,
     PrivateMessage,
     UnreadCounts,
     UserProfile,
     build_account_dashboard,
     clean_markdown_preview,
+    extract_images_from_markdown,
     extract_post_id,
     extract_user_from_html,
     floor_to_page,
+    html_to_markdown,
     html_to_plain_text,
     normalize_category,
     normalize_post_rank,
@@ -68,6 +91,7 @@ from nodeseek_cli.parsers import (
     parse_post_list_html,
     parse_rss_feed,
     parse_unread_counts,
+    unwrap_nodeseek_url,
 )
 from nodeseek_cli.tui import (
     ADAPTIVE_THEME,
@@ -1084,6 +1108,221 @@ class TestCreatePost(unittest.TestCase):
         actions = {r[3] for r in app._hit_regions}
         self.assertIn("toggle_sort", actions)
         self.assertIn("page_next", actions)
+
+
+class TestMarkdownAndNativeImages(unittest.TestCase):
+    def test_html_to_markdown_and_url_unwrap(self) -> None:
+        self.assertEqual(
+            unwrap_nodeseek_url("/jump?to=https%3A%2F%2Fgithub.com%2Ffoo%2Fbar"),
+            "https://github.com/foo/bar",
+        )
+        self.assertEqual(
+            unwrap_nodeseek_url("/post-123-1"),
+            "https://www.nodeseek.com/post-123-1",
+        )
+
+        frag = (
+            '<h2>安装指南</h2>'
+            '<p>使用 <strong>粗体</strong>、<em>斜体</em>、<s>旧方案</s> 和 <code>apt update</code>。</p>'
+            '<p>详见 <a href="/jump?to=https%3A%2F%2Fexample.com%2Fdoc">官方文档</a> '
+            '<img class="sticker" src="/static/image/sticker/ac/1023.png" alt="ac1023"></p>'
+            '<ul><li>第一项</li><li>第二项</li></ul>'
+            '<pre><code class="language-bash">echo "hello"</code></pre>'
+            '<table><thead><tr><th>项目</th><th>数值</th></tr></thead>'
+            '<tbody><tr><td>内存</td><td>4GB</td></tr></tbody></table>'
+            '<p><img src="https://cdn.nodeimage.com/i/demo.webp" alt="demo.webp"></p>'
+        )
+        md = html_to_markdown(frag)
+        self.assertIn("## 安装指南", md)
+        self.assertIn("**粗体**", md)
+        self.assertIn("*斜体*", md)
+        self.assertIn("~~旧方案~~", md)
+        self.assertIn("`apt update`", md)
+        self.assertIn("[官方文档](https://example.com/doc)", md)
+        self.assertIn("[表情:ac1023]", md)
+        self.assertIn("- 第一项\n- 第二项", md)
+        self.assertIn("```bash\necho \"hello\"\n```", md)
+        self.assertIn("| 项目 | 数值 |", md)
+        self.assertIn("![demo.webp](https://cdn.nodeimage.com/i/demo.webp)", md)
+
+        imgs = extract_images_from_markdown(md, floor="#0")
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0].url, "https://cdn.nodeimage.com/i/demo.webp")
+        self.assertEqual(imgs[0].index, 1)
+
+    def test_markdown_terminal_rendering(self) -> None:
+        md = (
+            "# 一级标题\n\n"
+            "正文含 **加粗**、*斜体*、~~删除~~、`code` 和 [示例链接](https://example.com) @alice\n\n"
+            "> 这是一段引用内容\n\n"
+            "- [x] 已完成任务\n"
+            "- [ ] 待办任务\n"
+            "1. 有序一\n"
+            "2. 有序二\n\n"
+            "```python\nprint('hi')\n```\n\n"
+            "| 节点 | 延迟 |\n"
+            "| --- | ---: |\n"
+            "| 香港 | 25ms |\n\n"
+            "![截图](https://cdn.nodeimage.com/i/shot.png)\n"
+        )
+        imgs = extract_images_from_markdown(md, floor="#0")
+        colored = render_markdown_lines(md, 80, palette=CLI_PALETTE_COLOR, indent="  ", images=imgs)
+        joined_color = "\n".join(r.text for r in colored)
+        # ANSI styles + OSC 8 hyperlink present
+        self.assertIn("\x1b[1m", joined_color)
+        self.assertIn("\x1b[3m", joined_color)
+        self.assertIn("\x1b[9m", joined_color)
+        self.assertIn("\x1b]8;;https://example.com\x1b\\", joined_color)
+        self.assertIn("╭─ python", strip_ansi(joined_color))
+        self.assertIn("┌", strip_ansi(joined_color))
+        self.assertIn("☑", strip_ansi(joined_color))
+        self.assertIn("☐", strip_ansi(joined_color))
+        self.assertIn("┃", strip_ansi(joined_color))
+        # Image card bound to PostImage
+        img_lines = [r for r in colored if r.image is not None]
+        self.assertTrue(img_lines)
+        self.assertEqual(img_lines[0].image.url, "https://cdn.nodeimage.com/i/shot.png")
+
+        # Plain mode emits zero ANSI escapes
+        plain = render_markdown_lines(md, 80, palette=CLI_PALETTE_PLAIN, indent="  ", images=imgs)
+        self.assertNotIn("\x1b", "\n".join(r.text for r in plain))
+
+    def test_native_image_protocol_detection_and_encoding(self) -> None:
+        self.assertEqual(detect_image_protocol("auto", env={"KITTY_WINDOW_ID": "1"}, is_tty=True), "kitty")
+        self.assertEqual(detect_image_protocol("auto", env={"TERM_PROGRAM": "ghostty"}, is_tty=True), "kitty")
+        self.assertEqual(detect_image_protocol("auto", env={"TERM_PROGRAM": "iTerm.app"}, is_tty=True), "iterm2")
+        self.assertEqual(detect_image_protocol("auto", env={"TERM_PROGRAM": "WezTerm"}, is_tty=True), "iterm2")
+        self.assertEqual(detect_image_protocol("auto", env={"TERM": "foot"}, is_tty=True), "sixel")
+        self.assertEqual(detect_image_protocol("auto", env={"TERM": "xterm-256color"}, is_tty=True), "none")
+        self.assertEqual(detect_image_protocol("off", env={"KITTY_WINDOW_ID": "1"}, is_tty=True), "none")
+        self.assertEqual(detect_image_protocol("kitty", env={}, is_tty=False), "none")
+
+        self.assertEqual(parse_image_probe_reply("Gi=31;OK"), "kitty")
+        self.assertEqual(parse_image_probe_reply("1337;ReportCellSize=18.0;9.0"), "iterm2")
+        self.assertEqual(parse_image_probe_reply("\x1b[?62;1;2;4;6;22c"), "sixel")
+        self.assertIsNone(parse_image_probe_reply("\x1b[?62;1;2;6;22c"))
+
+        # Encode tiny 4x4 RGBA image to PNG, Kitty, iTerm2, and Sixel
+        rgba = bytes([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255] * 4)
+        png = encode_png_rgba(4, 4, rgba)
+        self.assertEqual(detect_image_format(png), "png")
+
+        kitty_seq = encode_kitty_png(png, cols=10, rows=5, env={})
+        self.assertTrue(kitty_seq.startswith("\x1b_Ga=T,f=100,q=2,c=10,r=5,m=0;"))
+        self.assertTrue(kitty_seq.endswith("\x1b\\"))
+
+        iterm_seq = encode_iterm2_image(png, filename="test.png", cols=10, env={})
+        self.assertTrue(iterm_seq.startswith("\x1b]1337;File="))
+        self.assertTrue(iterm_seq.endswith("\x07"))
+
+        sixel_seq = encode_sixel_rgba(4, 4, rgba, env={})
+        self.assertTrue(sixel_seq.startswith('\x1bP0;1q"1;1;4;4'))
+        self.assertTrue(sixel_seq.endswith("\x1b\\"))
+
+        # Tmux passthrough wrapping
+        tmux_seq = encode_kitty_png(png, cols=10, env={"TMUX": "/tmp/tmux-0/default,1,0"})
+        self.assertTrue(tmux_seq.startswith("\x1bPtmux;"))
+
+        # Full encode_image_for_protocol on FetchedImage (kitty & iterm2)
+        fetched = FetchedImage(url="https://example.com/a.png", data=png, content_type="image/png", fmt="png")
+        self.assertEqual(get_image_dimensions(png, fmt="png"), (4, 4))
+        enc_k = encode_image_with_metrics(fetched, "kitty", max_cols=40, max_rows=20, env={})
+        self.assertIn("a=T,f=100", enc_k.payload)
+        self.assertGreaterEqual(enc_k.rows, 1)
+        self.assertLessEqual(enc_k.rows, 20)
+        enc_i = encode_image_with_metrics(fetched, "iterm2", max_cols=40, max_rows=20, env={})
+        self.assertIn("1337;File=", enc_i.payload)
+        self.assertIn(f"width={enc_i.cols};height={enc_i.rows}", enc_i.payload)
+        out_k = encode_image_for_protocol(fetched, "kitty", max_cols=40, max_rows=20, env={})
+        self.assertEqual(out_k, enc_k.payload)
+
+    def test_tui_and_cli_image_hooks(self) -> None:
+        # KeyReader DA1 event
+        reader = KeyReader(0)
+        reader._buf.extend(b"\x1b[?62;4;22c")
+        events = reader._drain()
+        self.assertEqual(events, [("da1", "\x1b[?62;4;22c")])
+
+        # /image slash command matching
+        cmds = match_slash_commands("/img")
+        self.assertTrue(any(c.name == "/image" for c in cmds))
+
+        # CLI parser flags
+        parser = build_parser()
+        ns = parser.parse_args(["post", "123", "--image-protocol", "kitty", "--max-images", "5"])
+        self.assertEqual(ns.image_protocol, "kitty")
+        self.assertEqual(ns.max_images, 5)
+        ns_off = parser.parse_args(["post", "123", "--no-images"])
+        self.assertTrue(ns_off.no_images)
+
+        # Config persistence for image_protocol
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = Config(image_protocol="iterm2")
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded.image_protocol, "iterm2")
+            self.assertEqual(loaded.effective_image_protocol(), "iterm2")
+
+        # TUI post view binds post_image hit-region for image cards
+        app = NodeSeekTUI(theme_override="dark")
+        img = PostImage(index=1, url="https://cdn.nodeimage.com/i/a.png", alt="a.png", floor="#0")
+        app.current_post = PostDetail(
+            post_id=100,
+            page=1,
+            title="图片帖",
+            author="alice",
+            category="photo-share",
+            link="https://www.nodeseek.com/post-100-1",
+            floors=[
+                PostFloor(
+                    floor="#0",
+                    author="alice",
+                    time_str="刚刚",
+                    content="## 看图\n\n![a.png](https://cdn.nodeimage.com/i/a.png)",
+                    is_op=True,
+                    images=[img],
+                )
+            ],
+        )
+        app.view = "post"
+        app._hit_regions = []
+        app._render_post_view(100, 20)
+        img_hits = [r for r in app._hit_regions if r[3] == "post_image"]
+        self.assertTrue(img_hits)
+        self.assertEqual(img_hits[0][4].url, "https://cdn.nodeimage.com/i/a.png")
+
+        # TUI inline native image placement directly in post body (no click needed)
+        app.cols, app.rows = 100, 32
+        app._probed_image_protocol = "iterm2"
+        app.image_protocol_mode = "auto"
+        mc, mr = app._inline_image_box(100)
+        fake_enc = EncodedImage(
+            protocol="iterm2",
+            payload="\x1b]1337;File=inline=1:AAAA\x07",
+            cols=40,
+            rows=8,
+            fmt="png",
+            size_bytes=1234,
+        )
+        app._inline_images[(img.url, "iterm2", mc, mr)] = fake_enc
+        app.post_render_width = 0
+        app._frame_graphics = []
+        app._effective_image_protocol = lambda: "iterm2"  # type: ignore[method-assign]
+        app._render_post_view(100, 24)
+        self.assertEqual(len(app._post_inline_placements), 1)
+        self.assertEqual(len(app._frame_graphics), 1)
+        g_row, g_col, _, g_payload = app._frame_graphics[0]
+        self.assertGreaterEqual(g_row, 4)
+        self.assertEqual(g_col, 5)
+        self.assertEqual(g_payload, fake_enc.payload)
+
+        # Partially scrolled image shows scroll hint instead of overflowing viewport
+        app.post_scroll = app._post_inline_placements[0][0] + 2
+        app._frame_graphics = []
+        clipped_lines = app._render_post_view(100, 6)
+        self.assertEqual(app._frame_graphics, [])
+        self.assertIn("继续上下滚动完整显示", clipped_lines[0])
 
 
 if __name__ == "__main__":

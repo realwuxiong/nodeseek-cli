@@ -55,11 +55,20 @@ from nodeseek_cli.config import (
     save_config,
     save_list_cache,
 )
+from nodeseek_cli.images import (
+    ImageRenderError,
+    SUPPORTED_PROTOCOLS,
+    detect_image_protocol,
+    encode_image_for_protocol,
+    fetch_image,
+    probe_terminal_image_protocol,
+)
 from nodeseek_cli.parsers import (
     CATEGORY_LABELS,
     POSTABLE_CATEGORIES,
     PostDetail,
     PostFloor,
+    PostImage,
     PostSummary,
     category_short,
     extract_post_id,
@@ -428,7 +437,48 @@ def cmd_post(args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
-    print(render_post_detail(detail, show_comments=not args.no_comments, fallback_note=fallback_note))
+    img_renderer = None
+    proto_mode = "off" if getattr(args, "no_images", False) else (
+        getattr(args, "image_protocol", None) or cfg.effective_image_protocol()
+    )
+    if detail.all_images() and proto_mode != "off":
+        proto = detect_image_protocol(proto_mode)
+        if proto == "none" and proto_mode == "auto":
+            probed = probe_terminal_image_protocol()
+            if probed:
+                proto = probed
+        if proto != "none":
+            max_imgs = max(0, int(getattr(args, "max_images", 8)))
+            shown_count = 0
+
+            def _render_cli_image(img: PostImage, avail_cols: int) -> tuple[str | None, str | None]:
+                nonlocal shown_count
+                if max_imgs > 0 and shown_count >= max_imgs:
+                    return None, f"已达单页内联图片上限 {max_imgs} 张，可用 --max-images 调整"
+                shown_count += 1
+                try:
+                    fetched = fetch_image(img.url, cfg, timeout=args.timeout)
+                    seq = encode_image_for_protocol(
+                        fetched,
+                        proto,
+                        max_cols=min(76, avail_cols),
+                        max_rows=22,
+                        filename=img.label(),
+                    )
+                    return seq, None
+                except ImageRenderError as exc:
+                    return None, str(exc)
+
+            img_renderer = _render_cli_image
+
+    print(
+        render_post_detail(
+            detail,
+            show_comments=not args.no_comments,
+            fallback_note=fallback_note,
+            image_renderer=img_renderer,
+        )
+    )
     return 0
 
 
@@ -1483,6 +1533,9 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             val = int(args.notify_interval)
             cfg.notify_interval = 0 if val <= 0 else max(15, min(3600, val))
             changed = True
+        if getattr(args, "image_protocol", None) is not None:
+            cfg.image_protocol = args.image_protocol
+            changed = True
 
     if not changed:
         print(paint("未做任何修改。", Style.DIM))
@@ -1562,6 +1615,7 @@ def cmd_config_show(args: argparse.Namespace) -> int:
         "random_checkin": cfg.random_checkin,
         "sort_by": cfg.effective_sort_by(),
         "theme": cfg.effective_theme(),
+        "image_protocol": cfg.effective_image_protocol(),
         "notify_bell": cfg.effective_notify_bell(),
         "notify_interval": cfg.effective_notify_interval(),
         "rss_url": cfg.rss_url,
@@ -1580,6 +1634,7 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     print(f"  默认签到  : {'随机鸡腿 (?random=true)' if cfg.random_checkin else '固定 5 鸡腿 (?random=false)'}")
     print(f"  默认排序  : {sort_label(data['sort_by'])} ({data['sort_by']})")
     print(f"  界面主题  : {data['theme']}")
+    print(f"  图片协议  : {data['image_protocol']}")
     ni = data["notify_interval"]
     ni_txt = f"每 {ni} 秒" if ni > 0 else "已关闭"
     print(f"  通知提醒  : 响铃={'开' if data['notify_bell'] else '关'} · 自动检测={ni_txt}")
@@ -1669,6 +1724,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("-p", "--page", type=int, help="页码（默认第 1 页）")
     p_post.add_argument("--rss-only", action="store_true", help="仅查看 RSS 摘要，不请求主站页面")
     p_post.add_argument("--no-comments", action="store_true", help="只看主楼，隐藏回复")
+    p_post.add_argument(
+        "--image-protocol",
+        choices=SUPPORTED_PROTOCOLS,
+        help="原生终端图片协议：auto（自动检测）/ kitty / iterm2 / sixel / off（关闭）",
+    )
+    p_post.add_argument("--no-images", action="store_true", help="不渲染原生图片，仅展示图片链接")
+    p_post.add_argument("--max-images", type=int, default=8, help="单页最多内联渲染图片数量（默认 8，0 为不限）")
     p_post.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_post.set_defaults(func=cmd_post)
 
@@ -1851,6 +1913,11 @@ def build_parser() -> argparse.ArgumentParser:
     bell_cfg.add_argument("--bell", action="store_true", help="开启新通知终端响铃提醒")
     bell_cfg.add_argument("--no-bell", action="store_true", help="关闭新通知终端响铃提醒")
     p_cfg_set.add_argument("--notify-interval", type=int, help="TUI 后台检测未读通知间隔秒数（0 关闭，最小 15）")
+    p_cfg_set.add_argument(
+        "--image-protocol",
+        choices=SUPPORTED_PROTOCOLS,
+        help="默认终端原生图片协议：auto / kitty / iterm2 / sixel / off",
+    )
     p_cfg_set.set_defaults(func=cmd_config_set)
 
     p_cfg_curl = cfg_sub.add_parser("import-curl", help="从浏览器「复制为 cURL」一键导入 Cookie 和 UA")

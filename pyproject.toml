@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+images = ["Pillow>=10.0"]
+
 [project.scripts]
 nodeseek = "nodeseek_cli.cli:main"
 nscli = "nodeseek_cli.cli:main"

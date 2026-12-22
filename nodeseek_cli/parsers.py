@@ -6,6 +6,7 @@ import base64
 import html
 import json
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -455,6 +456,51 @@ class AccountDashboard:
         }
 
 
+def unwrap_nodeseek_url(href: str, base_url: str = "https://www.nodeseek.com") -> str:
+    """Resolve NodeSeek /jump?to=... redirects and relative paths into real URLs."""
+    raw = (href or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/jump?") or raw.startswith("jump?"):
+        parsed = urllib.parse.urlparse(raw)
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("to") or [""])[0].strip()
+        if target:
+            return target
+    if raw.startswith("//"):
+        return "https:" + raw
+    if raw.startswith("/"):
+        return f"{base_url.rstrip('/')}{raw}"
+    return raw
+
+
+def is_sticker_image(src: str, classes: str = "") -> bool:
+    """Return True if an <img> tag represents a NodeSeek emoji/sticker rather than a post photo."""
+    cls_set = set((classes or "").split())
+    if "sticker" in cls_set:
+        return True
+    low = (src or "").lower()
+    return "/static/image/sticker/" in low
+
+
+@dataclass
+class PostImage:
+    index: int
+    url: str
+    alt: str = ""
+    floor: str = ""
+
+    def label(self) -> str:
+        if self.alt and self.alt.lower() not in ("image", "img", "图片"):
+            return self.alt
+        path = urllib.parse.urlparse(self.url).path
+        name = path.rsplit("/", 1)[-1].strip() if "/" in path else ""
+        return name or f"image-{self.index}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class PostFloor:
     floor: str
@@ -463,9 +509,20 @@ class PostFloor:
     content: str
     is_op: bool = False
     comment_id: int | None = None
+    images: list[PostImage] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data: dict[str, Any] = {
+            "floor": self.floor,
+            "author": self.author,
+            "time_str": self.time_str,
+            "content": self.content,
+            "is_op": self.is_op,
+            "comment_id": self.comment_id,
+        }
+        if self.images:
+            data["images"] = [img.to_dict() for img in self.images]
+        return data
 
 
 @dataclass
@@ -483,6 +540,12 @@ class PostDetail:
     floors: list[PostFloor] = field(default_factory=list)
     source: str = "web"
     current_user: UserProfile | None = None
+
+    def all_images(self) -> list[PostImage]:
+        out: list[PostImage] = []
+        for fl in self.floors:
+            out.extend(fl.images)
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -611,11 +674,13 @@ class _HtmlToTextParser(HTMLParser):
         elif tag == "img":
             src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
             alt = (attr_map.get("alt") or "").strip()
+            cls = (attr_map.get("class") or "").strip()
             if src:
-                if "/static/image/sticker/" in src:
+                if is_sticker_image(src, cls):
                     self._emit(f"[表情:{alt or 'sticker'}]")
                 else:
-                    label = f"[图片: {alt} ({src})]" if alt else f"[图片: {src}]"
+                    resolved = unwrap_nodeseek_url(src)
+                    label = f"[图片: {alt} ({resolved})]" if alt else f"[图片: {resolved}]"
                     self._emit(label)
 
     def handle_endtag(self, tag: str) -> None:
@@ -637,15 +702,16 @@ class _HtmlToTextParser(HTMLParser):
             self._emit("\n")
         elif tag == "a" and self._link_href is not None:
             text = "".join(self._link_buf).strip()
-            href = self._link_href
+            raw_href = self._link_href
             self._link_href = None
             self._link_buf = []
-            if not text or text == href:
-                self._emit(href)
-            elif href.startswith("#") or href.startswith("/member?") or _POST_ID_RE.match(href) and "#" in href:
+            resolved_href = unwrap_nodeseek_url(raw_href) if raw_href.startswith("/jump?") else raw_href
+            if not text or text == raw_href or text == resolved_href:
+                self._emit(resolved_href)
+            elif raw_href.startswith("#") or raw_href.startswith("/member?") or _POST_ID_RE.match(raw_href) and "#" in raw_href:
                 self._emit(text)
             else:
-                self._emit(f"{text} ({href})")
+                self._emit(f"{text} ({resolved_href})")
         elif tag in self.BLOCK_TAGS or tag in ("ul", "ol"):
             self._emit("\n")
 
@@ -681,6 +747,345 @@ def html_to_plain_text(fragment: str) -> str:
     parser.feed(fragment)
     parser.close()
     return parser.get_text()
+
+
+class _HtmlToMarkdownParser(HTMLParser):
+    """Convert NodeSeek rendered post HTML back into clean standard Markdown."""
+
+    SKIP_TAGS = {"script", "style", "svg", "noscript"}
+
+    def __init__(self, *, base_url: str = "https://www.nodeseek.com") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url.rstrip("/")
+        self._buf_stack: list[list[str]] = [[]]
+        self._skip_depth = 0
+        self._in_pre = 0
+        self._pre_lang = ""
+        self._quote_depth = 0
+        self._list_stack: list[tuple[str, int]] = []  # ("ul"|"ol", counter)
+        self._in_li = 0
+        self._link_stack: list[tuple[str, list[str]]] = []
+        self._in_table = False
+        self._table_rows: list[tuple[bool, list[str]]] = []  # (is_header_row, cells)
+        self._cur_row_cells: list[str] | None = None
+        self._cur_row_is_header = False
+        self._in_cell = False
+        self._in_thead = False
+        self._in_details = False
+        self._in_summary = False
+
+    def _emit(self, text: str) -> None:
+        if not text:
+            return
+        if self._link_stack:
+            self._link_stack[-1][1].append(text)
+        else:
+            self._buf_stack[-1].append(text)
+
+    def _emit_newline(self) -> None:
+        if self._in_cell:
+            self._emit(" ")
+            return
+        prefix = "> " * self._quote_depth if self._quote_depth > 0 else ""
+        self._emit("\n" + prefix)
+
+    def _ensure_blank_line(self) -> None:
+        if self._in_cell:
+            return
+        cur = "".join(self._buf_stack[-1][-4:])
+        if not cur.strip():
+            if self._quote_depth > 0:
+                self._emit("> " * self._quote_depth)
+            return
+        if not cur.endswith("\n\n"):
+            if cur.endswith("\n"):
+                self._emit_newline()
+            else:
+                self._emit_newline()
+                self._emit_newline()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if tag == "br":
+            self._emit_newline()
+        elif tag == "hr":
+            self._ensure_blank_line()
+            self._emit("---\n\n")
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._ensure_blank_line()
+            self._emit("#" * int(tag[1]) + " ")
+        elif tag == "p":
+            if not self._list_stack and not self._in_cell:
+                self._ensure_blank_line()
+        elif tag == "blockquote":
+            self._ensure_blank_line()
+            self._quote_depth += 1
+            self._emit("> " * self._quote_depth)
+        elif tag == "pre":
+            self._ensure_blank_line()
+            self._in_pre += 1
+            self._pre_lang = ""
+            # Will emit opening fence when <code> arrives or on first text
+            self._buf_stack.append([])
+        elif tag == "code":
+            if self._in_pre > 0:
+                cls = amap.get("class", "")
+                m = re.search(r"(?:language|lang)-([a-zA-Z0-9_+#.-]+)", cls)
+                if m:
+                    self._pre_lang = m.group(1)
+            else:
+                self._emit("`")
+        elif tag in ("strong", "b"):
+            self._emit("**")
+        elif tag in ("em", "i"):
+            self._emit("*")
+        elif tag in ("s", "del", "strike"):
+            self._emit("~~")
+        elif tag == "ul":
+            if not self._list_stack:
+                self._ensure_blank_line()
+            self._list_stack.append(("ul", 0))
+        elif tag == "ol":
+            if not self._list_stack:
+                self._ensure_blank_line()
+            start = int(amap["start"]) - 1 if amap.get("start", "").isdigit() else 0
+            self._list_stack.append(("ol", start))
+        elif tag == "li":
+            if not self._list_stack:
+                self._list_stack.append(("ul", 0))
+            self._in_li += 1
+            kind, cnt = self._list_stack[-1]
+            cnt += 1
+            self._list_stack[-1] = (kind, cnt)
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            marker = f"{cnt}. " if kind == "ol" else "- "
+            cur = "".join(self._buf_stack[-1][-3:])
+            if cur and not cur.endswith("\n"):
+                self._emit_newline()
+            self._emit(f"{indent}{marker}")
+        elif tag == "input" and amap.get("type", "").lower() == "checkbox":
+            checked = "checked" in amap
+            self._emit("[x] " if checked else "[ ] ")
+        elif tag == "a":
+            href = amap.get("href", "").strip()
+            if href and not href.startswith("javascript:"):
+                self._link_stack.append((href, []))
+        elif tag == "img":
+            src = (amap.get("src") or amap.get("data-src") or "").strip()
+            alt = amap.get("alt", "").strip()
+            cls = amap.get("class", "")
+            if src:
+                if is_sticker_image(src, cls):
+                    self._emit(f"[表情:{alt or 'sticker'}]")
+                else:
+                    url = unwrap_nodeseek_url(src, base_url=self.base_url)
+                    clean_alt = alt.replace("[", "(").replace("]", ")")
+                    self._emit(f"![{clean_alt}]({url})")
+        elif tag == "table":
+            self._ensure_blank_line()
+            self._in_table = True
+            self._table_rows = []
+            self._in_thead = False
+        elif tag == "thead" and self._in_table:
+            self._in_thead = True
+        elif tag == "tr" and self._in_table:
+            self._cur_row_cells = []
+            self._cur_row_is_header = self._in_thead
+        elif tag in ("th", "td") and self._in_table and self._cur_row_cells is not None:
+            if tag == "th":
+                self._cur_row_is_header = True
+            self._in_cell = True
+            self._buf_stack.append([])
+        elif tag == "details":
+            self._ensure_blank_line()
+            self._in_details = True
+        elif tag == "summary":
+            self._in_summary = True
+            self._emit("> **")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
+            if not self._in_cell:
+                self._emit("\n\n" if not self._list_stack else "\n")
+        elif tag == "blockquote":
+            self._quote_depth = max(0, self._quote_depth - 1)
+            self._emit("\n\n")
+        elif tag == "pre":
+            if self._in_pre > 0:
+                self._in_pre -= 1
+                code_text = "".join(self._buf_stack.pop()).rstrip("\n")
+                lang = self._pre_lang
+                self._pre_lang = ""
+                fence = "````" if "```" in code_text else "```"
+                self._emit(f"{fence}{lang}\n{code_text}\n{fence}\n\n")
+        elif tag == "code":
+            if self._in_pre == 0:
+                self._emit("`")
+        elif tag in ("strong", "b"):
+            self._emit("**")
+        elif tag in ("em", "i"):
+            self._emit("*")
+        elif tag in ("s", "del", "strike"):
+            self._emit("~~")
+        elif tag in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            if not self._list_stack:
+                self._emit("\n\n")
+        elif tag == "li":
+            self._in_li = max(0, self._in_li - 1)
+            cur = "".join(self._buf_stack[-1][-2:])
+            if cur and not cur.endswith("\n"):
+                self._emit("\n")
+        elif tag == "a" and self._link_stack:
+            raw_href, buf = self._link_stack.pop()
+            text = "".join(buf).strip()
+            resolved = unwrap_nodeseek_url(raw_href, base_url=self.base_url)
+            if raw_href.startswith("#") or raw_href.startswith("/member?") or (_POST_ID_RE.match(raw_href) and "#" in raw_href):
+                self._emit(text or resolved)
+            elif not text or text == raw_href or text == resolved:
+                self._emit(resolved)
+            else:
+                self._emit(f"[{text}]({resolved})")
+        elif tag == "thead" and self._in_table:
+            self._in_thead = False
+        elif tag in ("th", "td") and self._in_table and self._in_cell:
+            cell_raw = "".join(self._buf_stack.pop())
+            cell_clean = re.sub(r"\s+", " ", cell_raw).strip().replace("|", "\\|")
+            if self._cur_row_cells is not None:
+                self._cur_row_cells.append(cell_clean)
+            self._in_cell = False
+        elif tag == "tr" and self._in_table and self._cur_row_cells is not None:
+            if any(c for c in self._cur_row_cells):
+                self._table_rows.append((self._cur_row_is_header, self._cur_row_cells))
+            self._cur_row_cells = None
+        elif tag == "table" and self._in_table:
+            self._in_table = False
+            if self._table_rows:
+                ncols = max(len(r[1]) for r in self._table_rows)
+                norm_rows = [r[1] + [""] * (ncols - len(r[1])) for r in self._table_rows]
+                md_lines = [
+                    "| " + " | ".join(norm_rows[0]) + " |",
+                    "| " + " | ".join(["---"] * ncols) + " |",
+                ]
+                for row_cells in norm_rows[1:]:
+                    md_lines.append("| " + " | ".join(row_cells) + " |")
+                self._emit("\n".join(md_lines) + "\n\n")
+            self._table_rows = []
+        elif tag == "summary":
+            self._in_summary = False
+            self._emit("**\n")
+        elif tag == "details":
+            self._in_details = False
+            self._emit("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_pre > 0:
+            self._emit(data)
+        else:
+            # Ignore inter-element whitespace directly inside <ul>/<ol> outside <li> or inside <table> outside cells
+            if (self._list_stack and self._in_li == 0 and not data.strip()) or (
+                self._in_table and not self._in_cell and not data.strip()
+            ):
+                return
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            if collapsed:
+                self._emit(collapsed)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self._buf_stack[0])
+        raw = _ANSI_RE.sub("", raw)
+        out_lines: list[str] = []
+        in_fence = False
+        fence_char = ""
+        blank_count = 0
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if not in_fence:
+                    in_fence = True
+                    fence_char = stripped[:4] if stripped.startswith("````") else "```"
+                elif stripped.startswith(fence_char):
+                    in_fence = False
+                blank_count = 0
+                out_lines.append(line.rstrip())
+                continue
+            if in_fence:
+                out_lines.append(line.rstrip())
+                continue
+            if not stripped:
+                blank_count += 1
+                if blank_count <= 1 and out_lines:
+                    out_lines.append("")
+                continue
+            blank_count = 0
+            # Keep list indentation (2+ leading spaces before list marker), trim accidental single leading space
+            if re.match(r"^\s{2,}(?:[-*+] |\d+\. )", line):
+                out_lines.append(line.rstrip())
+            else:
+                out_lines.append(line.lstrip().rstrip())
+        return "\n".join(out_lines).strip()
+
+
+def html_to_markdown(fragment: str, *, base_url: str = "https://www.nodeseek.com") -> str:
+    """Convert rendered post HTML into clean Markdown text."""
+    parser = _HtmlToMarkdownParser(base_url=base_url)
+    parser.feed(fragment)
+    parser.close()
+    return parser.get_markdown()
+
+
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+
+def extract_images_from_markdown(
+    md_text: str,
+    *,
+    base_url: str = "https://www.nodeseek.com",
+    floor: str = "",
+    start_index: int = 1,
+) -> list[PostImage]:
+    """Extract non-sticker PostImage entries from Markdown image syntax ![alt](url)."""
+    if not md_text or "![" not in md_text:
+        return []
+    images: list[PostImage] = []
+    idx = start_index
+    in_fence = False
+    for line in md_text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for m in _MD_IMAGE_RE.finditer(line):
+            alt = m.group(1).strip()
+            raw_url = m.group(2).strip()
+            if not raw_url or raw_url.startswith("data:") or is_sticker_image(raw_url):
+                continue
+            url = unwrap_nodeseek_url(raw_url, base_url=base_url)
+            images.append(PostImage(index=idx, url=url, alt=alt, floor=floor))
+            idx += 1
+    return images
 
 
 def _has_class(attrs: dict[str, str], target: str) -> bool:
@@ -1099,10 +1504,12 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     category = parser.category or str(post_data.get("category", "") or "")
     embedded_comments = post_data.get("comments") if isinstance(post_data.get("comments"), list) else []
     floors: list[PostFloor] = []
+    next_img_idx = 1
 
     if parser.items:
         for idx, item in enumerate(parser.items):
-            content = html_to_plain_text(item["html"]) if item["html"] else ""
+            raw_html = item["html"] or ""
+            content = html_to_markdown(raw_html, base_url=base_url) if raw_html else ""
             floor_label = item["floor"] or (f"#{idx}" if page == 1 else f"#{(page - 1) * 10 + idx}")
             is_op = bool(item["is_op"] or (page == 1 and idx == 0) or floor_label == "#0")
             cid = None
@@ -1110,6 +1517,13 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                 raw_cid = embedded_comments[idx].get("commentId")
                 if isinstance(raw_cid, int):
                     cid = raw_cid
+            imgs = extract_images_from_markdown(
+                content,
+                base_url=base_url,
+                floor=floor_label,
+                start_index=next_img_idx,
+            )
+            next_img_idx += len(imgs)
             floors.append(
                 PostFloor(
                     floor=floor_label,
@@ -1118,17 +1532,28 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                     content=content,
                     is_op=is_op,
                     comment_id=cid,
+                    images=imgs,
                 )
             )
     elif parser.standalone_articles:
         for idx, frag in enumerate(parser.standalone_articles):
+            floor_label = f"#{idx}"
+            content = html_to_markdown(frag, base_url=base_url)
+            imgs = extract_images_from_markdown(
+                content,
+                base_url=base_url,
+                floor=floor_label,
+                start_index=next_img_idx,
+            )
+            next_img_idx += len(imgs)
             floors.append(
                 PostFloor(
-                    floor=f"#{idx}",
+                    floor=floor_label,
                     author="未知用户",
                     time_str="",
-                    content=html_to_plain_text(frag),
+                    content=content,
                     is_op=(page == 1 and idx == 0),
+                    images=imgs,
                 )
             )
 
