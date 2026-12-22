@@ -115,6 +115,7 @@ from nodeseek_cli.ui import (
     truncate_display,
 )
 from nodeseek_cli.updater import (
+    UpdateError,
     UpdateInfo,
     check_for_updates,
     extract_version_from_init,
@@ -708,22 +709,38 @@ class TestUpdater(unittest.TestCase):
     def test_update_check_reads_version_from_reported_commit(self) -> None:
         sha = "a" * 40
         repo = "realwuxiong/nodeseek-cli"
-        api_url = f"https://api.github.com/repos/{repo}/commits/master"
+        api_base = f"https://api.github.com/repos/{repo}"
+        api_url = f"{api_base}/commits/master?_=123"
         raw_url = f"https://raw.githubusercontent.com/{repo}/{sha}/nodeseek_cli/__init__.py"
+        contents_url = f"{api_base}/contents/nodeseek_cli/__init__.py?ref={sha}"
         responses = {
             api_url: json.dumps({"sha": sha, "commit": {"message": "Version bump"}}).encode(),
-            raw_url: b'__version__ = "0.2.1"\n',
-            f"https://raw.githubusercontent.com/{repo}/master/nodeseek_cli/__init__.py": b'__version__ = "0.2.0"\n',
+            raw_url: b'__version__ = "0.2.2"\n',
+            contents_url: b'__version__ = "0.2.2"\n',
         }
+
+        def read(url: str, **kwargs) -> bytes:
+            if url not in responses:
+                raise UpdateError("URL unavailable")
+            return responses[url]
+
         with (
             patch("nodeseek_cli.updater._detect_local_install", return_value=("git", sha, repo, "master")),
-            patch("nodeseek_cli.updater._http_get_bytes", side_effect=lambda url, **kwargs: responses[url]),
+            patch("nodeseek_cli.updater._http_get_bytes", side_effect=read),
             patch("nodeseek_cli.updater._save_update_cache"),
-            patch("nodeseek_cli.updater.__version__", "0.2.1"),
+            patch("nodeseek_cli.updater.time.time_ns", return_value=123),
+            patch("nodeseek_cli.updater.__version__", "0.2.2"),
         ):
             info = check_for_updates(cfg=Config())
-        self.assertEqual(info.latest_label(), "v0.2.1 (aaaaaaa)")
-        self.assertFalse(info.has_update)
+            self.assertEqual(info.latest_label(), "v0.2.2 (aaaaaaa)")
+            self.assertFalse(info.has_update)
+
+            del responses[raw_url]
+            self.assertEqual(check_for_updates(cfg=Config()).latest_version, "0.2.2")
+
+            del responses[contents_url]
+            with self.assertRaisesRegex(UpdateError, "无法读取远端提交"):
+                check_for_updates(cfg=Config())
 
     @unittest.skipUnless(shutil.which("git"), "Git is required for self-update")
     def test_git_update_replaces_installed_code_with_remote(self) -> None:

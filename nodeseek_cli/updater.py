@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -225,11 +226,12 @@ def check_for_updates(
     latest_commit = ""
     latest_msg = ""
     latest_date = ""
-    latest_ver = ""
     api_err: Exception | None = None
 
-    # 1) Query GitHub latest commit API
-    api_url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    # Resolve the moving branch without reusing a cached HTTP response.
+    freshness = f"_={time.time_ns()}"
+    api_base = f"https://api.github.com/repos/{repo}"
+    api_url = f"{api_base}/commits/{branch}?{freshness}"
     try:
         raw_api = _http_get_bytes(
             api_url,
@@ -251,22 +253,35 @@ def check_for_updates(
     # Branch URLs may be cached independently of the commit API.
     version_ref = latest_commit or branch
     raw_init_url = f"https://raw.githubusercontent.com/{repo}/{version_ref}/nodeseek_cli/__init__.py"
+    if not latest_commit:
+        raw_init_url += f"?{freshness}"
     try:
         raw_init = _http_get_bytes(raw_init_url, cfg=cfg, timeout=timeout, accept="text/plain")
-        latest_ver = extract_version_from_init(raw_init.decode("utf-8", errors="replace"))
-    except Exception as exc:
+    except UpdateError as exc:
         if not latest_commit:
             raise UpdateError(f"无法连接 GitHub 检查更新：{api_err or exc}") from exc
+        contents_ref = urllib.parse.urlencode({"ref": latest_commit})
+        contents_url = f"{api_base}/contents/nodeseek_cli/__init__.py?{contents_ref}"
+        try:
+            raw_init = _http_get_bytes(
+                contents_url, cfg=cfg, timeout=timeout, accept="application/vnd.github.raw+json"
+            )
+        except UpdateError as contents_err:
+            raise UpdateError(f"无法读取远端提交 {latest_commit[:7]} 的版本号：{contents_err}") from contents_err
+
+    latest_ver = extract_version_from_init(raw_init.decode("utf-8", errors="replace"))
+    if not latest_ver:
+        raise UpdateError("无法从远端 nodeseek_cli/__init__.py 读取版本号。")
 
     has_update = False
-    if latest_ver and is_newer_version(latest_ver, __version__):
+    if is_newer_version(latest_ver, __version__):
         has_update = True
     elif latest_commit and local_commit and latest_commit != local_commit:
         has_update = True
 
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     if has_update:
-        msg = f"发现新版本 {latest_ver or __version__}"
+        msg = f"发现新版本 {latest_ver}"
         if latest_commit:
             msg += f" ({latest_commit[:7]})"
         if latest_msg:
@@ -276,7 +291,7 @@ def check_for_updates(
 
     info = UpdateInfo(
         current_version=__version__,
-        latest_version=latest_ver or __version__,
+        latest_version=latest_ver,
         current_commit=local_commit,
         latest_commit=latest_commit,
         latest_commit_message=latest_msg,
