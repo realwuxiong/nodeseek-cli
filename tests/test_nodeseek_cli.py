@@ -421,6 +421,26 @@ class TestCommentUserAndTUI(unittest.TestCase):
         self.assertIn("alice", hdr[0])
         self.assertIn("328", hdr[0])
 
+        # Regression: rank-gated post H1 with lock badge & CRLF must never inject newlines into header
+        rank_html = (
+            '<html><body>'
+            '<h1><a href="/post-1148293-1" class="post-title-link">收-ZgoCloud 9.9/年</a> '
+            '<span><svg><use href="#lock"></use></svg> <span>\r\n  1\r\n</span></span></h1>'
+            '<div class="content-item op-item"><a class="author-name">spiritnet</a>'
+            '<article class="post-content"><p>收一台</p></article></div>'
+            '</body></html>'
+        )
+        parsed_rank = parse_post_html(rank_html, post_id=1148293, page=1)
+        self.assertEqual(parsed_rank.title, "收-ZgoCloud 9.9/年")
+        app.view = "post"
+        app.current_post = parsed_rank
+        post_hdr = app._render_header(90)
+        self.assertIn("‹ 返回", post_hdr[0])
+        for row in post_hdr:
+            self.assertNotIn("\n", row)
+            self.assertNotIn("\r", row)
+        app.view = "list"
+
         list_lines = app._render_list_view(90, 14)
         self.assertEqual(len(list_lines), 14)
 

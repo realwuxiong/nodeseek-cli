@@ -3466,8 +3466,11 @@ class NodeSeekTUI:
         if self.view == "image_viewer" and self.image_viewer_list:
             cur_im = self.image_viewer_list[min(self.image_viewer_idx, len(self.image_viewer_list) - 1)]
             left_plain = f" ‹ 返回帖子 │ 图片 #{cur_im.index} ({self.image_viewer_idx + 1}/{len(self.image_viewer_list)}) "
-        elif self.view == "post" and self.current_post is not None:
-            left_plain = f" ‹ 返回 │ 帖子 #{self.current_post.post_id} (第 {self.current_post.page}/{self.current_post.total_pages} 页) "
+        elif self.view == "post":
+            if self.current_post is not None:
+                left_plain = f" ‹ 返回 │ 帖子 #{self.current_post.post_id} (第 {self.current_post.page}/{self.current_post.total_pages} 页) "
+            else:
+                left_plain = " ‹ 返回 │ 正在加载帖子... "
         elif self.view == "notifications":
             left_plain = " ‹ 返回 │ 通知中心 "
         elif self.view == "message_thread" and self.current_thread is not None:
@@ -3487,9 +3490,12 @@ class NodeSeekTUI:
         else:
             left_plain = " ✦ NodeSeek CLI "
 
-        left_w = display_width(left_plain)
         inner_w = max(10, w - 2)
         right_block_w = badge_w + (notify_w + 3 if notify_w > 0 else 0)
+        max_left_w = max(10, inner_w - right_block_w - 3)
+        if display_width(left_plain) > max_left_w:
+            left_plain = truncate_display(left_plain, max_left_w)
+        left_w = display_width(left_plain)
         dash_len = max(1, inner_w - left_w - right_block_w - 2)
         if notify_w > 0:
             right_render = f"{notify_ansi} {t.divider}│{RESET} {badge_ansi}"
@@ -3635,8 +3641,9 @@ class NodeSeekTUI:
                 meta += " · 已锁定"
             pager_txt = f" ‹ {d.page}/{d.total_pages} ›" if d.total_pages > 1 else ""
             right_plain_w = display_width(meta) + display_width(pager_txt)
-            title_avail = max(12, inner_w - right_plain_w - 4)
-            title_txt = truncate_display(f"{cat_badge} {d.title}".strip(), title_avail)
+            title_avail = max(4, inner_w - right_plain_w - 4)
+            clean_title = " ".join(f"{cat_badge} {d.title}".split())
+            title_txt = truncate_display(clean_title, title_avail)
             pad = max(1, inner_w - 2 - display_width(title_txt) - right_plain_w)
             pager_ansi = f" {t.accent}{BOLD}‹{RESET} {t.muted}{d.page}/{d.total_pages}{RESET} {t.accent}{BOLD}›{RESET}" if d.total_pages > 1 else ""
             mid = (
@@ -4732,12 +4739,14 @@ class NodeSeekTUI:
             if can_keep_graphics:
                 bottom_start_idx = len(header_lines) + len(body_lines) + len(popup_lines)
                 bottom_lines = all_lines[bottom_start_idx:]
-                buf: list[str] = ["\x1b[?2026h", "\x1b[?25l"]
+                buf: list[str] = ["\x1b[?2026h", "\x1b[?25l", "\x1b[?7l"]
                 for off, line in enumerate(bottom_lines):
                     row_1 = bottom_start_idx + 1 + off
+                    safe_line = line.replace("\r", "").replace("\n", "")
                     buf.append(f"\x1b[{row_1};1H")
-                    buf.append(line)
+                    buf.append(safe_line)
                     buf.append("\x1b[K")
+                buf.append("\x1b[?7h")
                 buf.append(f"\x1b[{input_row};{cursor_col}H")
                 buf.append("\x1b[?25h")
                 buf.append("\x1b[?2026l")
@@ -4749,6 +4758,7 @@ class NodeSeekTUI:
             buf = [
                 "\x1b[?2026h",  # Begin synchronized update for text chrome
                 "\x1b[?25l",    # Hide cursor during draw
+                "\x1b[?7l",     # Disable auto-wrap so no line can ever scroll row 1 off screen
             ]
             if self._clear_graphics_next_frame or self._had_graphics_last_frame:
                 if self._effective_image_protocol() == "kitty":
@@ -4756,14 +4766,15 @@ class NodeSeekTUI:
                 if self._clear_graphics_next_frame:
                     buf.append("\x1b[2J")
                 self._clear_graphics_next_frame = False
-            buf.append("\x1b[H")  # Move to top-left
             for i, line in enumerate(all_lines):
-                if i > 0:
-                    buf.append("\r\n")
-                buf.append(line)
+                safe_line = line.replace("\r", "").replace("\n", "")
+                buf.append(f"\x1b[{i + 1};1H")
+                buf.append(safe_line)
                 buf.append("\x1b[K")  # Clear to end of line
-            buf.append("\x1b[J")  # Clear any leftover lines below
-            buf.append("\x1b[?2026l")  # End synchronized update BEFORE emitting native graphics (required by iTerm2!)
+            if len(all_lines) < h:
+                buf.append(f"\x1b[{len(all_lines) + 1};1H\x1b[J")
+            buf.append("\x1b[?7h")      # Restore auto-wrap
+            buf.append("\x1b[?2026l")   # End synchronized update BEFORE emitting native graphics (required by iTerm2!)
 
             # Emit native terminal images outside DECSET 2026 so iTerm2/Kitty/Sixel render cleanly
             for g_row, g_col, _, g_payload in self._frame_graphics:
@@ -4861,8 +4872,8 @@ class NodeSeekTUI:
                     self._render_frame()
         finally:
             signal.signal(signal.SIGWINCH, old_winch)
-            # Disable mouse, bracketed paste, show cursor, leave alternate screen
-            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+            # Disable mouse, bracketed paste, restore auto-wrap, show cursor, leave alternate screen
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
             termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
 

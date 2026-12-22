@@ -231,6 +231,7 @@ def category_short(slug: str) -> str:
 def clean_text(text: str) -> str:
     text = _ANSI_RE.sub("", text)
     text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
@@ -1219,6 +1220,7 @@ class _NodeSeekPostParser(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.page_title = ""
         self.h1_title = ""
+        self.h1_link_title = ""
         self.category = ""
         self.temp_script_text = ""
         self.max_page = 1
@@ -1227,6 +1229,7 @@ class _NodeSeekPostParser(HTMLParser):
 
         self._in_title = False
         self._in_h1 = False
+        self._in_h1_link = False
         self._in_temp_script = False
         self._depth = 0
 
@@ -1288,6 +1291,8 @@ class _NodeSeekPostParser(HTMLParser):
             self._in_title = True
         elif tag_l == "h1" and not self.h1_title:
             self._in_h1 = True
+        elif self._in_h1 and tag_l == "a" and _has_class(attr_map, "post-title-link") and not self.h1_link_title:
+            self._in_h1_link = True
         elif tag_l == "script" and attr_map.get("id") == "temp-script":
             self._in_temp_script = True
 
@@ -1375,8 +1380,11 @@ class _NodeSeekPostParser(HTMLParser):
 
         if tag_l == "title":
             self._in_title = False
+        elif tag_l == "a" and self._in_h1_link:
+            self._in_h1_link = False
         elif tag_l == "h1":
             self._in_h1 = False
+            self._in_h1_link = False
         elif tag_l == "script" and self._in_temp_script:
             self._in_temp_script = False
 
@@ -1423,6 +1431,8 @@ class _NodeSeekPostParser(HTMLParser):
             self.page_title += data
         if self._in_h1:
             self.h1_title += data
+        if self._in_h1_link:
+            self.h1_link_title += data
         if self._capture_author_depth is not None:
             self._author_buf.append(data)
         if self._capture_floor_depth is not None:
@@ -1608,7 +1618,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     post_data = embedded.get("postData") if isinstance(embedded.get("postData"), dict) else {}
     current_user = parse_user_from_embedded(embedded)
 
-    title = clean_text(parser.h1_title)
+    title = clean_text(parser.h1_link_title) or clean_text(parser.h1_title)
     if not title and isinstance(post_data.get("title"), str):
         title = clean_text(post_data["title"])
     if not title:
