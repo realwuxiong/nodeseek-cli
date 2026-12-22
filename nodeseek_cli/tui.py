@@ -333,6 +333,7 @@ class SlashCommand:
 
 SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/new", "/new [板块]", "发布新帖子（支持 Markdown、多行输入、选板块/权限与 $EDITOR）", aliases=("/post", "/compose", "/publish")),
+    SlashCommand("/edit", "/edit [#楼层] [新内容]", "编辑自己的帖子或修改指定楼层评论（在帖子页使用）", aliases=("/modify",)),
     SlashCommand("/notify", "/notify [at|reply|msg|read|bell]", "查看通知中心（@我/回复/私信），支持未读实时提醒与标记已读", aliases=("/notif", "/inbox", "/msg", "/bell")),
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
     SlashCommand("/autocheckin", "/autocheckin [on|off|HH:MM]", "后台自动签到快捷查看与开关（默认每天 00:00 + 0~30分随机）", aliases=("/auto", "/ac")),
@@ -774,6 +775,13 @@ class NodeSeekTUI:
         self.thread_render_width: int = 0
 
         # New post composer state
+        # Compose / Edit state
+        self.compose_mode: str = "new"  # "new" | "edit_post" | "edit_comment"
+        self.compose_edit_post_id: int | None = None
+        self.compose_edit_page: int = 1
+        self.compose_edit_comment_id: int | None = None
+        self.compose_edit_floor: str = ""
+        self.compose_orig_rank: int = 0
         self.compose_cat_idx: int = 0
         self.compose_rank_idx: int = 0
         self.compose_title: str = ""
@@ -781,6 +789,7 @@ class NodeSeekTUI:
         self.compose_focus: str = "title"  # "title" | "body"
         self.compose_scroll: int = 0
         self.compose_confirm_inside: bool = False
+        self.compose_confirm_private: bool = False
         self._pending_editor_launch: bool = False
 
         # Input box state
@@ -1698,6 +1707,18 @@ class NodeSeekTUI:
             return
         if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread", "compose"):
             self.prev_view = self.view
+        if self.compose_mode != "new":
+            # Reset edit leftovers when switching back to creating a new post
+            self.compose_title = ""
+            self.compose_body_lines = []
+            self.compose_scroll = 0
+        self.compose_mode = "new"
+        self.compose_edit_post_id = None
+        self.compose_edit_page = 1
+        self.compose_edit_comment_id = None
+        self.compose_edit_floor = ""
+        self.compose_orig_rank = 0
+        self.compose_confirm_private = False
         target_cat = ""
         if category_arg.strip():
             target_cat = normalize_category(category_arg)
@@ -1721,10 +1742,257 @@ class NodeSeekTUI:
             "info",
         )
 
+    def _is_floor_owned_by_me(self, fl: PostFloor) -> bool:
+        if fl.is_me:
+            return True
+        if self.login_status.logged_in and self.login_status.user is not None:
+            if self.login_status.user.is_admin:
+                return True
+            if self.login_status.user.username and fl.author == self.login_status.user.username:
+                return True
+        return False
+
+    def open_edit_view(self, arg: str = "") -> None:
+        if not self.cfg.effective_cookie():
+            self._set_status("请先使用 /login 配置登录 Cookie 后再编辑。", "warn")
+            return
+        if self.view != "post" or self.current_post is None:
+            self._set_status("请先打开要编辑的帖子，再使用 /edit（或 /edit #楼层）。", "warn")
+            return
+        detail = self.current_post
+        if not detail.floors:
+            self._set_status("当前帖子暂无可编辑内容。", "warn")
+            return
+
+        # Parse optional "#楼层 [新内容]" or "楼层 [新内容]"
+        raw_arg = arg.strip()
+        target_floor: PostFloor | None = None
+        inline_new_content = ""
+        if raw_arg:
+            m = re.match(r"^#?(\d+)(?:\s+(.*))?$", raw_arg, re.S)
+            if m:
+                fnum = int(m.group(1))
+                inline_new_content = (m.group(2) or "").strip()
+                ftag = f"#{fnum}"
+                target_floor = next((f for f in detail.floors if f.floor == ftag), None)
+                if target_floor is None:
+                    self._set_status(f"当前页未找到 {ftag} 楼（请先翻到对应评论页）。", "warn")
+                    return
+            else:
+                self._set_status("用法: /edit（编辑自己的帖子/选中楼层）或 /edit #楼层 [新内容]", "warn")
+                return
+        else:
+            if 0 <= self.selected_floor_idx < len(detail.floors):
+                target_floor = detail.floors[self.selected_floor_idx]
+            else:
+                op_fl = detail.floors[0]
+                if op_fl.is_op and self._is_floor_owned_by_me(op_fl):
+                    target_floor = op_fl
+                else:
+                    # Pick user's own latest floor on the current page
+                    my_floors = [f for f in detail.floors if self._is_floor_owned_by_me(f)]
+                    if my_floors:
+                        target_floor = my_floors[-1]
+                    else:
+                        self._set_status("当前页未找到你发布的帖子或评论（可用 /edit #楼层 指定）。", "warn")
+                        return
+
+        is_post_floor = target_floor.is_op or target_floor.floor == "#0"
+        if not self._is_floor_owned_by_me(target_floor):
+            who_msg = "帖子" if is_post_floor else f"{target_floor.floor} 评论"
+            self._set_status(f"无法编辑他人发表的{who_msg}（作者: {target_floor.author}）。", "warn")
+            return
+
+        # One-shot inline comment edit: /edit #2 新内容
+        if not is_post_floor and inline_new_content:
+            if target_floor.comment_id is None:
+                self._set_status(f"无法获取 {target_floor.floor} 的 commentId，请按 Ctrl+R 刷新帖子后重试。", "warn")
+                return
+            self.do_edit_comment_async(
+                comment_id=target_floor.comment_id,
+                content=inline_new_content,
+                post_id=detail.post_id,
+                page=detail.page,
+                floor_label=target_floor.floor,
+            )
+            return
+
+        # Open full-screen editor pre-filled with original Markdown
+        self.prev_view = "post"
+        self.compose_edit_post_id = detail.post_id
+        self.compose_edit_page = detail.page
+        self.compose_edit_floor = target_floor.floor
+        self.compose_confirm_inside = False
+        self.compose_confirm_private = False
+        self.compose_scroll = 0
+        self.input_text = ""
+        self.cursor_pos = 0
+
+        if is_post_floor:
+            self.compose_mode = "edit_post"
+            self.compose_edit_comment_id = None
+            self.compose_title = detail.title
+            self.compose_orig_rank = detail.rank
+            self.compose_body_lines = (
+                inline_new_content.splitlines() if inline_new_content else target_floor.editable_markdown().splitlines()
+            )
+            for idx, (slug, _) in enumerate(POSTABLE_CATEGORIES):
+                if slug == detail.category:
+                    self.compose_cat_idx = idx
+                    break
+            for idx, (val, _) in enumerate(POST_RANK_OPTIONS):
+                if val == detail.rank:
+                    self.compose_rank_idx = idx
+                    break
+            self.compose_focus = "body"
+            self.view = "compose"
+            self._set_status(
+                f"正在编辑帖子 #{detail.post_id} · /editor 外部编辑器 · /title 改标题 · /rank 改权限 · /send 保存",
+                "info",
+            )
+        else:
+            if target_floor.comment_id is None:
+                self._set_status(f"无法获取 {target_floor.floor} 的 commentId，请按 Ctrl+R 刷新帖子后重试。", "warn")
+                return
+            self.compose_mode = "edit_comment"
+            self.compose_edit_comment_id = target_floor.comment_id
+            self.compose_title = ""
+            self.compose_body_lines = target_floor.editable_markdown().splitlines()
+            self.compose_focus = "body"
+            self.view = "compose"
+            self._set_status(
+                f"正在修改 {target_floor.floor} 评论 · /editor 外部编辑器 · /clear 清空重写 · /send 保存修改",
+                "info",
+            )
+
+    def do_edit_comment_async(
+        self,
+        *,
+        comment_id: int,
+        content: str,
+        post_id: int,
+        page: int,
+        floor_label: str = "",
+    ) -> None:
+        def task() -> None:
+            try:
+                res = self.client.edit_comment(
+                    comment_id=comment_id,
+                    content=content,
+                    post_id=post_id,
+                    page=page,
+                )
+                if res.status == "success":
+                    m_fl = re.search(r"(\d+)", floor_label or "")
+                    with self._lock:
+                        self.compose_mode = "new"
+                        self.compose_title = ""
+                        self.compose_body_lines = []
+                        self.compose_edit_comment_id = None
+                        self.compose_edit_post_id = None
+                        self.compose_scroll = 0
+                        self.view = "post"
+                        if m_fl:
+                            self._pending_target_floor = int(m_fl.group(1))
+                        self.status_msg = f"✓ {floor_label or '评论'} 修改成功！正在刷新帖子..."
+                        self.status_level = "ok"
+                        self._dirty = True
+                    self.open_post_async(post_id, page=page)
+                elif res.status == "unauthorized":
+                    self._set_status(f"修改评论失败：{res.message}", "err")
+                else:
+                    self._set_status(f"修改评论失败（HTTP {res.http_status}）：{res.message}", "err")
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"修改评论失败: {exc}", "err")
+
+        self._run_async(f"正在保存 {floor_label or '评论'} 修改...", task)
+
     def do_publish_post_async(self) -> None:
         if not self.cfg.effective_cookie():
-            self._set_status("请先使用 /login 配置登录 Cookie 后再发帖。", "warn")
+            self._set_status("请先使用 /login 配置登录 Cookie。", "warn")
             return
+
+        # Edit comment mode
+        if self.compose_mode == "edit_comment":
+            content = "\n".join(self.compose_body_lines).strip()
+            if not content:
+                self.compose_focus = "body"
+                self._set_status("评论内容不能为空！", "warn")
+                return
+            if self.compose_edit_comment_id is None or self.compose_edit_post_id is None:
+                self._set_status("缺少评论标识，请返回帖子重新进入 /edit。", "err")
+                return
+            self.do_edit_comment_async(
+                comment_id=self.compose_edit_comment_id,
+                content=content,
+                post_id=self.compose_edit_post_id,
+                page=self.compose_edit_page,
+                floor_label=self.compose_edit_floor,
+            )
+            return
+
+        # Edit post mode
+        if self.compose_mode == "edit_post":
+            title = self.compose_title.strip()
+            if not title:
+                self.compose_focus = "title"
+                self._set_status("帖子标题不能为空！", "warn")
+                return
+            content = "\n".join(self.compose_body_lines).strip()
+            if not content:
+                self.compose_focus = "body"
+                self._set_status("帖子正文不能为空！", "warn")
+                return
+            if self.compose_edit_post_id is None:
+                self._set_status("缺少帖子 ID，请返回重试。", "err")
+                return
+            rank_val, _ = POST_RANK_OPTIONS[self.compose_rank_idx]
+            if rank_val == 255 and self.compose_orig_rank != 255 and not self.compose_confirm_private:
+                self.compose_confirm_private = True
+                self._set_status(
+                    "注意：公开帖子设为「私有」将扣除 10 鸡腿手续费！再次输入 /send 或点击 [保存修改] 确认。",
+                    "warn",
+                )
+                return
+            self.compose_confirm_private = False
+            pid = self.compose_edit_post_id
+
+            def edit_post_task() -> None:
+                try:
+                    res = self.client.edit_post(
+                        post_id=pid,
+                        title=title,
+                        content=content,
+                        rank=rank_val,
+                    )
+                    if res.status == "success":
+                        with self._lock:
+                            self.compose_mode = "new"
+                            self.compose_title = ""
+                            self.compose_body_lines = []
+                            self.compose_edit_post_id = None
+                            self.compose_scroll = 0
+                            self.compose_confirm_private = False
+                            self.view = "post"
+                            self.status_msg = f"✓ 帖子 #{pid} 修改成功！正在刷新..."
+                            self.status_level = "ok"
+                            self._dirty = True
+                        self.open_post_async(pid, page=1)
+                    elif res.status == "unauthorized":
+                        self._set_status(f"修改帖子失败：{res.message}", "err")
+                    else:
+                        self._set_status(f"修改帖子失败（HTTP {res.http_status}）：{res.message}", "err")
+                except (AuthRequiredError, CloudflareChallengeError) as exc:
+                    self._set_status(str(exc), "warn")
+                except NodeSeekError as exc:
+                    self._set_status(f"修改帖子失败: {exc}", "err")
+
+            self._run_async(f"正在保存帖子 #{pid} 修改...", edit_post_task)
+            return
+
+        # New post mode
         title = self.compose_title.strip()
         if not title:
             self.compose_focus = "title"
@@ -1947,6 +2215,9 @@ class NodeSeekTUI:
                     self._pending_editor_launch = True
                     return
                 if head in ("/title", "/t"):
+                    if self.compose_mode == "edit_comment":
+                        self._set_status("编辑评论时没有标题字段，直接输入正文或使用 /editor 修改即可。", "info")
+                        return
                     if arg_c:
                         self.compose_title = arg_c
                         self.compose_focus = "body"
@@ -1958,6 +2229,9 @@ class NodeSeekTUI:
                         self._set_status("已切换到标题编辑，修改后按 Enter 保存", "info")
                     return
                 if head in ("/rank", "/perm"):
+                    if self.compose_mode == "edit_comment":
+                        self._set_status("编辑评论时不支持设置可见权限。", "info")
+                        return
                     if arg_c:
                         rv = normalize_post_rank(arg_c)
                         if rv is None:
@@ -1969,8 +2243,9 @@ class NodeSeekTUI:
                                 break
                     else:
                         self.compose_rank_idx = (self.compose_rank_idx + 1) % len(POST_RANK_OPTIONS)
+                    self.compose_confirm_private = False
                     _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
-                    self._set_status(f"发帖可见权限已设为: {rlbl}", "ok")
+                    self._set_status(f"帖子可见权限已设为: {rlbl}", "ok")
                     return
                 if head in ("/undo", "/del"):
                     if self.compose_body_lines:
@@ -1980,13 +2255,20 @@ class NodeSeekTUI:
                         self._set_status("正文为空，无需撤销", "info")
                     return
                 if head in ("/clear", "/reset"):
-                    self.compose_title = ""
+                    if self.compose_mode == "new":
+                        self.compose_title = ""
+                        self.compose_focus = "title"
+                    else:
+                        self.compose_focus = "body"
                     self.compose_body_lines = []
-                    self.compose_focus = "title"
                     self.compose_confirm_inside = False
-                    self._set_status("已清空发帖草稿", "info")
+                    self.compose_confirm_private = False
+                    self._set_status("已清空正文内容", "info")
                     return
                 if head in ("/cat", "/c") and arg_c:
+                    if self.compose_mode != "new":
+                        self._set_status("编辑模式暂不支持修改板块，仅支持修改标题/正文/权限。", "info")
+                        return
                     norm = normalize_category(arg_c)
                     for idx, (slug, lbl) in enumerate(POSTABLE_CATEGORIES):
                         if slug == norm:
@@ -2121,6 +2403,10 @@ class NodeSeekTUI:
 
         if cmd in ("/new", "/post", "/compose", "/publish"):
             self.open_compose_view(arg)
+            return
+
+        if cmd in ("/edit", "/modify"):
+            self.open_edit_view(arg)
             return
 
         if cmd in ("/notify", "/notif", "/inbox", "/msg", "/bell"):
@@ -2779,6 +3065,7 @@ class NodeSeekTUI:
                         self._set_status(f"已选发帖板块：{lbl}{note}", "warn" if slug == "inside" else "info")
                 elif action == "compose_rank":
                     self.compose_rank_idx = (self.compose_rank_idx + 1) % len(POST_RANK_OPTIONS)
+                    self.compose_confirm_private = False
                     _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
                     self._set_status(f"可见权限已切换为：{rlbl}", "info")
                 elif action == "compose_focus_title":
@@ -2793,11 +3080,15 @@ class NodeSeekTUI:
                 elif action == "compose_editor":
                     self._pending_editor_launch = True
                 elif action == "compose_clear":
-                    self.compose_title = ""
+                    if self.compose_mode == "new":
+                        self.compose_title = ""
+                        self.compose_focus = "title"
+                    else:
+                        self.compose_focus = "body"
                     self.compose_body_lines = []
-                    self.compose_focus = "title"
                     self.compose_confirm_inside = False
-                    self._set_status("已清空发帖草稿", "info")
+                    self.compose_confirm_private = False
+                    self._set_status("已清空正文内容", "info")
                 elif action == "compose_publish":
                     self.do_publish_post_async()
                 elif action == "notify_item":
@@ -3355,11 +3646,12 @@ class NodeSeekTUI:
                 is_sel = idx == self.selected_floor_idx
                 pointer = f"{t.accent}{BOLD}▸{RESET}" if is_sel else " "
                 op_badge = f" {t.yellow}{BOLD}[楼主]{RESET}" if floor.is_op else ""
+                me_badge = f" {t.accent}[我]{RESET}" if floor.is_me else ""
                 reply_hint = f" {t.accent}[正在回复此楼]{RESET}" if is_sel else ""
                 time_part = f"  {t.muted}{floor.time_str}{RESET}" if floor.time_str else ""
                 add_line(
                     f"{pointer} {t.magenta}{BOLD}{floor.floor}{RESET} "
-                    f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{time_part}{reply_hint}",
+                    f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{me_badge}{time_part}{reply_hint}",
                     idx,
                 )
                 add_line("", idx)
@@ -3476,7 +3768,12 @@ class NodeSeekTUI:
         elif self.view == "message_thread" and self.current_thread is not None:
             left_plain = f" ‹ 通知 │ 对话：{truncate_display(self.current_thread.peer_name, 16)} "
         elif self.view == "compose":
-            left_plain = " ‹ 返回 │ 发布新帖子 "
+            if self.compose_mode == "edit_post":
+                left_plain = f" ‹ 返回 │ 编辑帖子 #{self.compose_edit_post_id} "
+            elif self.compose_mode == "edit_comment":
+                left_plain = f" ‹ 返回 │ 编辑评论 #{self.compose_edit_post_id} {self.compose_edit_floor} "
+            else:
+                left_plain = " ‹ 返回 │ 发布新帖子 "
         elif self.view == "login":
             left_plain = " ‹ 返回 │ 登录配置 "
         elif self.view == "help":
@@ -3517,46 +3814,83 @@ class NodeSeekTUI:
 
         # Second header row
         if self.view == "compose":
-            _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
-            rank_btn = f"[权限:{rlbl}]"
-            pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布]"
-            right_plain = f"{rank_btn} {pub_btn}"
-            right_w = display_width(right_plain)
-            tab_avail = max(14, inner_w - right_w - 3)
-            tab_chunks: list[str] = []
-            used_w = 0
-            cur_col = 3
-            # Keep active category always visible by sliding start if needed
-            start_cat = 0
-            if self.compose_cat_idx >= 7:
-                start_cat = max(0, self.compose_cat_idx - 5)
-            for idx in range(start_cat, len(POSTABLE_CATEGORIES)):
-                _, label = POSTABLE_CATEGORIES[idx]
-                cell_plain = f" {label} "
-                cw = display_width(cell_plain)
-                if used_w + cw + 1 > tab_avail:
-                    break
-                if idx == self.compose_cat_idx:
-                    tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
-                else:
-                    tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
-                self._hit_regions.append((2, cur_col, cur_col + cw - 1, "compose_cat", idx))
-                cur_col += cw + 1
-                used_w += cw + 1
-            tabs_str = " ".join(tab_chunks)
-            tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
-            pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
-            rk_col = 3 + tabs_plain_w + pad
-            rk_w = display_width(rank_btn)
-            pb_col = rk_col + rk_w + 1
-            pb_w = display_width(pub_btn)
-            self._hit_regions.append((2, rk_col, rk_col + rk_w - 1, "compose_rank", None))
-            self._hit_regions.append((2, pb_col, pb_col + pb_w - 1, "compose_publish", None))
-            pub_style = f"{t.red}{BOLD}" if self.compose_confirm_inside else f"{t.green}{BOLD}"
-            mid = (
-                f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
-                f"{t.accent}{rank_btn}{RESET} {pub_style}{pub_btn}{RESET} {t.accent}│{RESET}"
-            )
+            if self.compose_mode == "edit_comment":
+                pub_btn = "[保存修改]"
+                right_w = display_width(pub_btn)
+                info_txt = truncate_display(
+                    f"修改帖子 #{self.compose_edit_post_id} 的 {self.compose_edit_floor} 评论",
+                    max(12, inner_w - right_w - 4),
+                )
+                pad = max(1, inner_w - 2 - display_width(info_txt) - right_w)
+                pb_col = 3 + display_width(info_txt) + pad
+                self._hit_regions.append((2, pb_col, pb_col + right_w - 1, "compose_publish", None))
+                mid = (
+                    f"{t.accent}│{RESET} {BOLD}{t.text}{info_txt}{RESET}{' ' * pad}"
+                    f"{t.green}{BOLD}{pub_btn}{RESET} {t.accent}│{RESET}"
+                )
+            elif self.compose_mode == "edit_post":
+                _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
+                rank_btn = f"[权限:{rlbl}]"
+                pub_btn = "[确认扣10鸡腿保存]" if self.compose_confirm_private else "[保存修改]"
+                right_plain = f"{rank_btn} {pub_btn}"
+                right_w = display_width(right_plain)
+                info_txt = truncate_display(
+                    f"编辑帖子 #{self.compose_edit_post_id}（标题 / 正文 / 权限）",
+                    max(12, inner_w - right_w - 4),
+                )
+                pad = max(1, inner_w - 2 - display_width(info_txt) - right_w)
+                rk_col = 3 + display_width(info_txt) + pad
+                rk_w = display_width(rank_btn)
+                pb_col = rk_col + rk_w + 1
+                pb_w = display_width(pub_btn)
+                self._hit_regions.append((2, rk_col, rk_col + rk_w - 1, "compose_rank", None))
+                self._hit_regions.append((2, pb_col, pb_col + pb_w - 1, "compose_publish", None))
+                pub_style = f"{t.red}{BOLD}" if self.compose_confirm_private else f"{t.green}{BOLD}"
+                mid = (
+                    f"{t.accent}│{RESET} {BOLD}{t.text}{info_txt}{RESET}{' ' * pad}"
+                    f"{t.accent}{rank_btn}{RESET} {pub_style}{pub_btn}{RESET} {t.accent}│{RESET}"
+                )
+            else:
+                _, rlbl = POST_RANK_OPTIONS[self.compose_rank_idx]
+                rank_btn = f"[权限:{rlbl}]"
+                pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布]"
+                right_plain = f"{rank_btn} {pub_btn}"
+                right_w = display_width(right_plain)
+                tab_avail = max(14, inner_w - right_w - 3)
+                tab_chunks: list[str] = []
+                used_w = 0
+                cur_col = 3
+                # Keep active category always visible by sliding start if needed
+                start_cat = 0
+                if self.compose_cat_idx >= 7:
+                    start_cat = max(0, self.compose_cat_idx - 5)
+                for idx in range(start_cat, len(POSTABLE_CATEGORIES)):
+                    _, label = POSTABLE_CATEGORIES[idx]
+                    cell_plain = f" {label} "
+                    cw = display_width(cell_plain)
+                    if used_w + cw + 1 > tab_avail:
+                        break
+                    if idx == self.compose_cat_idx:
+                        tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
+                    else:
+                        tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
+                    self._hit_regions.append((2, cur_col, cur_col + cw - 1, "compose_cat", idx))
+                    cur_col += cw + 1
+                    used_w += cw + 1
+                tabs_str = " ".join(tab_chunks)
+                tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
+                pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
+                rk_col = 3 + tabs_plain_w + pad
+                rk_w = display_width(rank_btn)
+                pb_col = rk_col + rk_w + 1
+                pb_w = display_width(pub_btn)
+                self._hit_regions.append((2, rk_col, rk_col + rk_w - 1, "compose_rank", None))
+                self._hit_regions.append((2, pb_col, pb_col + pb_w - 1, "compose_publish", None))
+                pub_style = f"{t.red}{BOLD}" if self.compose_confirm_inside else f"{t.green}{BOLD}"
+                mid = (
+                    f"{t.accent}│{RESET} {tabs_str}{' ' * pad}"
+                    f"{t.accent}{rank_btn}{RESET} {pub_style}{pub_btn}{RESET} {t.accent}│{RESET}"
+                )
         elif self.view == "notifications":
             uc = self.unread_counts
             tab_counts = [uc.at_me, uc.reply, uc.message]
@@ -4385,18 +4719,40 @@ class NodeSeekTUI:
         thin = f"  {t.divider}{'─' * max(10, w - 4)}{RESET}"
         lines: list[str] = []
 
-        fee_note = f"  {t.yellow}{BOLD}⚠ 内版发帖将扣除 5 鸡腿{RESET}" if cat_slug == "inside" else ""
-        lines.append(
-            f"  {t.accent}{BOLD}板块:{RESET} {t.yellow}{BOLD}[{cat_label} ({cat_slug})]{RESET}   "
-            f"{t.accent}{BOLD}可见权限:{RESET} {t.green}{rank_label}{RESET}"
-            f"{f' (Lv.{rank_val}+)' if 1 <= rank_val <= 6 else ''}{fee_note}"
-        )
+        if self.compose_mode == "edit_comment":
+            lines.append(
+                f"  {t.accent}{BOLD}编辑对象:{RESET} {t.yellow}{BOLD}帖子 #{self.compose_edit_post_id} · {self.compose_edit_floor} 评论{RESET}"
+                f"   {t.muted}(commentId: {self.compose_edit_comment_id}){RESET}"
+            )
+        elif self.compose_mode == "edit_post":
+            priv_note = (
+                f"  {t.yellow}{BOLD}⚠ 公开帖改为私有将扣除 10 鸡腿{RESET}"
+                if (rank_val == 255 and self.compose_orig_rank != 255)
+                else ""
+            )
+            lines.append(
+                f"  {t.accent}{BOLD}编辑帖子:{RESET} {t.yellow}{BOLD}#{self.compose_edit_post_id} [{cat_label}]{RESET}   "
+                f"{t.accent}{BOLD}可见权限:{RESET} {t.green}{rank_label}{RESET}"
+                f"{f' (Lv.{rank_val}+)' if 1 <= rank_val <= 6 else ''}{priv_note}"
+            )
+        else:
+            fee_note = f"  {t.yellow}{BOLD}⚠ 内版发帖将扣除 5 鸡腿{RESET}" if cat_slug == "inside" else ""
+            lines.append(
+                f"  {t.accent}{BOLD}板块:{RESET} {t.yellow}{BOLD}[{cat_label} ({cat_slug})]{RESET}   "
+                f"{t.accent}{BOLD}可见权限:{RESET} {t.green}{rank_label}{RESET}"
+                f"{f' (Lv.{rank_val}+)' if 1 <= rank_val <= 6 else ''}{fee_note}"
+            )
 
         # Clickable action bar (row 4 + 1 = 5)
         btn_row = 4 + len(lines)
-        ed_btn = "[打开 $EDITOR 写长文]"
-        clr_btn = "[清空草稿]"
-        pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布 (/send)]"
+        ed_btn = "[打开 $EDITOR 编辑]" if self.compose_mode != "new" else "[打开 $EDITOR 写长文]"
+        clr_btn = "[清空正文]" if self.compose_mode != "new" else "[清空草稿]"
+        if self.compose_mode == "edit_comment":
+            pub_btn = "[保存修改 (/send)]"
+        elif self.compose_mode == "edit_post":
+            pub_btn = "[确认扣10鸡腿保存]" if self.compose_confirm_private else "[保存修改 (/send)]"
+        else:
+            pub_btn = "[确认扣5鸡腿发布]" if self.compose_confirm_inside else "[立即发布 (/send)]"
         lines.append(f"  {t.accent}{BOLD}{ed_btn}{RESET}   {t.muted}{clr_btn}{RESET}   {t.green}{BOLD}{pub_btn}{RESET}")
         c1 = 3
         e_w = display_width(ed_btn)
@@ -4411,19 +4767,19 @@ class NodeSeekTUI:
 
         lines.append(thin)
 
-        # Title section (clickable)
-        title_row = 4 + len(lines)
-        t_ptr = f"{t.accent}{BOLD}▸{RESET}" if self.compose_focus == "title" else " "
-        t_disp = (
-            f"{BOLD}{t.text}{truncate_display(self.compose_title, max(12, w - 16))}{RESET}"
-            if self.compose_title
-            else f"{t.muted}（未填写，请在下方输入标题后按 Enter）{RESET}"
-        )
-        lines.append(f"{t_ptr} {t.yellow}{BOLD}标题:{RESET} {t_disp}")
-        if title_row < 4 + h:
-            self._hit_regions.append((title_row, 1, w, "compose_focus_title", None))
-
-        lines.append(thin)
+        # Title section (only for new post or edit post)
+        if self.compose_mode != "edit_comment":
+            title_row = 4 + len(lines)
+            t_ptr = f"{t.accent}{BOLD}▸{RESET}" if self.compose_focus == "title" else " "
+            t_disp = (
+                f"{BOLD}{t.text}{truncate_display(self.compose_title, max(12, w - 16))}{RESET}"
+                if self.compose_title
+                else f"{t.muted}（未填写，请在下方输入标题后按 Enter）{RESET}"
+            )
+            lines.append(f"{t_ptr} {t.yellow}{BOLD}标题:{RESET} {t_disp}")
+            if title_row < 4 + h:
+                self._hit_regions.append((title_row, 1, w, "compose_focus_title", None))
+            lines.append(thin)
 
         # Body header (clickable)
         body_hdr_row = 4 + len(lines)

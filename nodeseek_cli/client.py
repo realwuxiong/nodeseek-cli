@@ -97,6 +97,20 @@ class CreatePostResult:
 
 
 @dataclass
+class EditResult:
+    status: str  # "success" | "unauthorized" | "error"
+    message: str
+    target: str = "post"  # "post" | "comment"
+    post_id: int | None = None
+    comment_id: int | None = None
+    http_status: int = 200
+    raw: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class LoginStatus:
     logged_in: bool
     state: str  # "logged_in" | "unconfigured" | "expired" | "cloudflare" | "error"
@@ -544,6 +558,122 @@ class NodeSeekClient:
                 "发帖触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
             )
         return parse_create_post_response(status, body)
+
+    def edit_post(
+        self,
+        *,
+        post_id: int,
+        title: str,
+        content: str,
+        rank: int = 0,
+    ) -> EditResult:
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "未配置 NodeSeek Cookie，无法编辑帖子。请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
+            )
+        clean_title = title.strip()
+        if not clean_title:
+            raise NodeSeekError("帖子标题不能为空。")
+        clean_content = content.strip()
+        if not clean_content:
+            raise NodeSeekError("帖子正文不能为空。")
+
+        norm_rank = normalize_post_rank(rank)
+        if norm_rank is None:
+            raise NodeSeekError("不支持的可见权限等级，可选: 0(公开) / 1~6(Lv1~Lv6) / 255(私有)。")
+
+        url = f"{self.config.base_url}/api/content/edit-discussion"
+        payload = json.dumps(
+            {
+                "title": clean_title,
+                "content": clean_content,
+                "mode": "edit-discussion",
+                "postId": int(post_id),
+                "rank": norm_rank,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json",
+                "csrf-token": _random_csrf_token(16),
+                "Origin": self.config.base_url,
+                "Referer": f"{self.config.base_url}/post-{int(post_id)}-1",
+            },
+        )
+        status, resp_headers, body = self._request(
+            url,
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "编辑帖子触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        return parse_edit_response(status, body, target="post", post_id=int(post_id))
+
+    def edit_comment(
+        self,
+        *,
+        comment_id: int,
+        content: str,
+        post_id: int | None = None,
+        page: int = 1,
+    ) -> EditResult:
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "未配置 NodeSeek Cookie，无法编辑评论。请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
+            )
+        clean_content = content.strip()
+        if not clean_content:
+            raise NodeSeekError("评论内容不能为空。")
+
+        url = f"{self.config.base_url}/api/content/edit-comment"
+        payload = json.dumps(
+            {
+                "content": clean_content,
+                "mode": "edit-comment",
+                "commentId": int(comment_id),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        referer = (
+            f"{self.config.base_url}/post-{int(post_id)}-{max(1, int(page))}"
+            if post_id is not None
+            else f"{self.config.base_url}/"
+        )
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json",
+                "csrf-token": _random_csrf_token(16),
+                "Origin": self.config.base_url,
+                "Referer": referer,
+            },
+        )
+        status, resp_headers, body = self._request(
+            url,
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "编辑评论触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        return parse_edit_response(
+            status,
+            body,
+            target="comment",
+            post_id=int(post_id) if post_id is not None else None,
+            comment_id=int(comment_id),
+        )
 
     def fetch_login_status(self, sample_post_id: int | None = None) -> LoginStatus:
         cookie = self.config.effective_cookie()
@@ -1008,6 +1138,64 @@ def parse_create_post_response(http_status: int, body: str) -> CreatePostResult:
     return CreatePostResult(
         status="error",
         message=message,
+        http_status=http_status,
+        raw=payload,
+    )
+
+
+def parse_edit_response(
+    http_status: int,
+    body: str,
+    *,
+    target: str = "post",
+    post_id: int | None = None,
+    comment_id: int | None = None,
+) -> EditResult:
+    """Parse NodeSeek /api/content/edit-discussion or /api/content/edit-comment JSON response."""
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        payload = None
+
+    message = ""
+    if payload is not None:
+        message = str(payload.get("message") or payload.get("msg") or "").strip()
+    if not message:
+        message = body.strip()[:200] or f"HTTP {http_status}"
+
+    low_msg = message.lower()
+    if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
+        return EditResult(
+            status="unauthorized",
+            message=f"未登录或无权编辑（{message}）",
+            target=target,
+            post_id=post_id,
+            comment_id=comment_id,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    if payload is not None and payload.get("success") is True:
+        default_ok = "帖子修改成功" if target == "post" else "评论修改成功"
+        return EditResult(
+            status="success",
+            message=message if message != f"HTTP {http_status}" else default_ok,
+            target=target,
+            post_id=post_id,
+            comment_id=comment_id,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    return EditResult(
+        status="error",
+        message=message,
+        target=target,
+        post_id=post_id,
+        comment_id=comment_id,
         http_status=http_status,
         raw=payload,
     )

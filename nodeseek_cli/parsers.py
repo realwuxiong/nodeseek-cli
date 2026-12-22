@@ -592,6 +592,11 @@ class PostFloor:
     is_op: bool = False
     comment_id: int | None = None
     images: list[PostImage] = field(default_factory=list)
+    raw_markdown: str = ""
+    is_me: bool = False
+
+    def editable_markdown(self) -> str:
+        return self.raw_markdown if self.raw_markdown else self.content
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -601,7 +606,10 @@ class PostFloor:
             "content": self.content,
             "is_op": self.is_op,
             "comment_id": self.comment_id,
+            "is_me": self.is_me,
         }
+        if self.raw_markdown:
+            data["raw_markdown"] = self.raw_markdown
         if self.images:
             data["images"] = [img.to_dict() for img in self.images]
         return data
@@ -619,6 +627,7 @@ class PostDetail:
     total_pages: int = 1
     views: int | None = None
     locked: bool = False
+    rank: int = 0
     floors: list[PostFloor] = field(default_factory=list)
     source: str = "web"
     current_user: UserProfile | None = None
@@ -1645,16 +1654,39 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     next_img_idx = 1
 
     if parser.items:
+        embedded_by_floor: dict[int, dict[str, Any]] = {}
+        for ec in embedded_comments:
+            if isinstance(ec, dict):
+                fi = ec.get("floorIndex")
+                if isinstance(fi, int):
+                    embedded_by_floor[fi] = ec
         for idx, item in enumerate(parser.items):
             raw_html = item["html"] or ""
             content = html_to_markdown(raw_html, base_url=base_url) if raw_html else ""
             floor_label = item["floor"] or (f"#{idx}" if page == 1 else f"#{(page - 1) * 10 + idx}")
             is_op = bool(item["is_op"] or (page == 1 and idx == 0) or floor_label == "#0")
             cid = None
-            if idx < len(embedded_comments) and isinstance(embedded_comments[idx], dict):
-                raw_cid = embedded_comments[idx].get("commentId")
+            raw_md = ""
+            is_me = False
+            ec_obj: dict[str, Any] | None = None
+            fm = re.search(r"(\d+)", floor_label)
+            if fm:
+                ec_obj = embedded_by_floor.get(int(fm.group(1)))
+            if ec_obj is None and idx < len(embedded_comments) and isinstance(embedded_comments[idx], dict):
+                ec_obj = embedded_comments[idx]
+            if ec_obj is not None:
+                raw_cid = ec_obj.get("commentId")
                 if isinstance(raw_cid, int):
                     cid = raw_cid
+                elif isinstance(raw_cid, str) and raw_cid.isdigit():
+                    cid = int(raw_cid)
+                if isinstance(ec_obj.get("markdown"), str):
+                    raw_md = ec_obj["markdown"]
+                poster_obj = ec_obj.get("poster")
+                if isinstance(poster_obj, dict):
+                    is_me = bool(poster_obj.get("isMe", False))
+            if not is_me and current_user is not None and current_user.username and item["author"] == current_user.username:
+                is_me = True
             imgs = extract_images_from_markdown(
                 content,
                 base_url=base_url,
@@ -1671,6 +1703,8 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                     is_op=is_op,
                     comment_id=cid,
                     images=imgs,
+                    raw_markdown=raw_md,
+                    is_me=is_me,
                 )
             )
     elif parser.standalone_articles:
@@ -1706,6 +1740,9 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     views_val = post_data.get("views")
     views = int(views_val) if isinstance(views_val, (int, float)) else None
     locked = bool(post_data.get("locked", False))
+    raw_rank = post_data.get("rank")
+    rank_val = normalize_post_rank(raw_rank) if raw_rank is not None else 0
+    rank = rank_val if rank_val is not None else 0
 
     return PostDetail(
         post_id=post_id,
@@ -1718,6 +1755,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
         total_pages=total_pages,
         views=views,
         locked=locked,
+        rank=rank,
         floors=floors,
         source="web",
         current_user=current_user,

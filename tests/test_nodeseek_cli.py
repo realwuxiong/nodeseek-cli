@@ -1488,5 +1488,135 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         self.assertIn("正在加载内联图片", fake_out.getvalue())
 
 
+class TestEditPostAndComment(unittest.TestCase):
+    def test_parse_raw_markdown_is_me_and_edit_response(self) -> None:
+        import base64
+        import json as _json
+        from nodeseek_cli.client import parse_edit_response
+
+        embedded = {
+            "user": {"member_id": 42, "member_name": "alice", "rank": 3, "coin": 900},
+            "postData": {
+                "postId": 777,
+                "title": "原帖标题",
+                "rank": 2,
+                "category": "tech",
+                "comments": [
+                    {
+                        "floorIndex": 0,
+                        "commentId": 1000,
+                        "markdown": "## 原始主楼 Markdown\n\n第一段",
+                        "poster": {"name": "alice", "uid": 42, "isOp": True, "isMe": True},
+                    },
+                    {
+                        "floorIndex": 1,
+                        "commentId": 1001,
+                        "markdown": "别人的评论",
+                        "poster": {"name": "bob", "uid": 99, "isOp": False, "isMe": False},
+                    },
+                    {
+                        "floorIndex": 2,
+                        "commentId": 1002,
+                        "markdown": "我的评论 **原文**",
+                        "poster": {"name": "alice", "uid": 42, "isOp": False, "isMe": True},
+                    },
+                ],
+            },
+        }
+        b64 = base64.b64encode(_json.dumps(embedded).encode("utf-8")).decode("ascii")
+        html_doc = (
+            f'<html><body><script id="temp-script">"{b64}"</script>'
+            '<h1><a class="post-title-link" href="/post-777-1">原帖标题</a></h1>'
+            '<div class="content-item op-item"><a class="author-name">alice</a><a class="floor-link">#0</a>'
+            '<article class="post-content"><h2>原始主楼 Markdown</h2><p>第一段</p></article></div>'
+            '<div class="content-item"><a class="author-name">bob</a><a class="floor-link">#1</a>'
+            '<article class="post-content"><p>别人的评论</p></article></div>'
+            '<div class="content-item"><a class="author-name">alice</a><a class="floor-link">#2</a>'
+            '<article class="post-content"><p>我的评论 <strong>原文</strong></p></article></div>'
+            '</body></html>'
+        )
+        detail = parse_post_html(html_doc, post_id=777, page=1)
+        self.assertEqual(detail.rank, 2)
+        self.assertEqual(len(detail.floors), 3)
+        self.assertTrue(detail.floors[0].is_me)
+        self.assertEqual(detail.floors[0].editable_markdown(), "## 原始主楼 Markdown\n\n第一段")
+        self.assertFalse(detail.floors[1].is_me)
+        self.assertTrue(detail.floors[2].is_me)
+        self.assertEqual(detail.floors[2].comment_id, 1002)
+        self.assertEqual(detail.floors[2].editable_markdown(), "我的评论 **原文**")
+
+        ok_post = parse_edit_response(200, '{"success": true}', target="post", post_id=777)
+        self.assertEqual(ok_post.status, "success")
+        ok_cmt = parse_edit_response(200, '{"success": true}', target="comment", post_id=777, comment_id=1002)
+        self.assertEqual(ok_cmt.status, "success")
+        unauth = parse_edit_response(403, '{"success": false, "message": "无权限"}', target="comment", comment_id=1001)
+        self.assertEqual(unauth.status, "unauthorized")
+
+    def test_cli_edit_parser_and_tui_edit_modes(self) -> None:
+        from nodeseek_cli.cli import build_parser
+
+        parser = build_parser()
+        ns_post = parser.parse_args(["edit", "777", "-t", "新标题", "-r", "1", "新正文"])
+        self.assertEqual(ns_post.target, "777")
+        self.assertEqual(ns_post.title, "新标题")
+        self.assertEqual(ns_post.rank, "1")
+        self.assertEqual(ns_post.content, ["新正文"])
+        ns_cmt = parser.parse_args(["edit", "777", "-f", "2", "-e"])
+        self.assertEqual(ns_cmt.floor, 2)
+        self.assertTrue(ns_cmt.editor)
+
+        # /edit slash command matches
+        self.assertTrue(any(c.name == "/edit" for c in match_slash_commands("/ed")))
+
+        # TUI open_edit_view for post (#0) and comment (#2), plus ownership guard on #1
+        app = NodeSeekTUI(theme_override="light")
+        app.cfg = Config(cookie="session=abc")
+        app.login_status.logged_in = True
+        app.login_status.user = UserProfile(member_id=42, username="alice", rank=3, coin=900)
+        app.current_post = PostDetail(
+            post_id=777,
+            page=1,
+            title="原帖标题",
+            author="alice",
+            category="tech",
+            link="https://www.nodeseek.com/post-777-1",
+            rank=2,
+            floors=[
+                PostFloor(floor="#0", author="alice", time_str="", content="主楼", is_op=True, comment_id=1000, raw_markdown="主楼 **原MD**", is_me=True),
+                PostFloor(floor="#1", author="bob", time_str="", content="他人评论", is_op=False, comment_id=1001, raw_markdown="他人评论", is_me=False),
+                PostFloor(floor="#2", author="alice", time_str="", content="我的评论", is_op=False, comment_id=1002, raw_markdown="我的评论 *原MD*", is_me=True),
+            ],
+        )
+        app.view = "post"
+
+        # Editing someone else's floor is blocked with warning
+        app.open_edit_view("#1")
+        self.assertEqual(app.view, "post")
+        self.assertIn("无法编辑他人", app.status_msg)
+
+        # Editing own post pre-fills title, rank, raw Markdown, and renders cleanly
+        app.open_edit_view("#0")
+        self.assertEqual(app.view, "compose")
+        self.assertEqual(app.compose_mode, "edit_post")
+        self.assertEqual(app.compose_title, "原帖标题")
+        self.assertEqual(app.compose_body_lines, ["主楼 **原MD**"])
+        hdr = app._render_header(96)
+        self.assertIn("编辑帖子 #777", hdr[0])
+        body = "\n".join(app._render_compose_view(96, 18))
+        self.assertIn("主楼 **原MD**", body)
+
+        # Editing own comment (#2) opens edit_comment mode without title bar
+        app.view = "post"
+        app.open_edit_view("#2")
+        self.assertEqual(app.view, "compose")
+        self.assertEqual(app.compose_mode, "edit_comment")
+        self.assertEqual(app.compose_edit_comment_id, 1002)
+        self.assertEqual(app.compose_body_lines, ["我的评论 *原MD*"])
+        hdr_c = app._render_header(96)
+        self.assertIn("编辑评论 #777 #2", hdr_c[0])
+        body_c = "\n".join(app._render_compose_view(96, 18))
+        self.assertIn("我的评论 *原MD*", body_c)
+
+
 if __name__ == "__main__":
     unittest.main()

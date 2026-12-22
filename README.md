@@ -63,6 +63,7 @@ nodeseek
 | 命令 | 说明 |
 | --- | --- |
 | `/new [板块]` | 打开发帖编辑器（选择板块与可见权限、多行 Markdown 或调用 `$EDITOR`、`/send` 发布） |
+| `/edit [#楼层] [新内容]` | 编辑自己的帖子（改标题/正文/权限）或修改指定楼层评论（自动预填原 Markdown，支持 `$EDITOR`） |
 | `/notify [at\|reply\|msg\|read\|bell]` | 打开通知中心（查看 `@我` / 主题回复 / 私信与系统通知、标记已读、开关响铃提醒） |
 | `/checkin [fixed]` | 每日签到领鸡腿（加 `fixed` 为固定 5 鸡腿） |
 | `/autocheckin [on\|off\|HH:MM]` | 后台定时自动签到快捷查看与开关（默认每天 00:00 + 0~30 分随机） |
@@ -98,6 +99,8 @@ nodeseek list -c 交易 -s           # 查看交易区帖子及摘要
 nodeseek search vps -c 交易        # 调用官方 /search 全站搜索交易区帖子（支持 -p 翻页与 --sort）
 nodeseek post 1147531 -p 1         # 查看帖子详情与评论
 nodeseek new -c tech -t "标题" "Markdown正文"  # 发布新帖子（支持 -f 文件.md / --editor / --rank 1）
+nodeseek edit 1147531 -e           # 用 $EDITOR 编辑自己的帖子（支持 -t 改标题 / -r 改权限 / --file）
+nodeseek edit 1147531 -f 2 "修改后的评论"  # 修改自己在 2 楼发表的评论（留空配合 -e 打开外部编辑器）
 nodeseek comment 1147531 前排支持  # 发表评论
 nodeseek comment 1147531 同意 -f 2 # 回复 2 楼（自动 @作者 #2）
 nodeseek notify                    # 查看通知中心（@我 / 主题回复 / 私信与系统通知）

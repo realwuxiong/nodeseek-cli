@@ -72,6 +72,7 @@ from nodeseek_cli.parsers import (
     PostSummary,
     category_short,
     extract_post_id,
+    floor_to_page,
     normalize_category,
     normalize_post_rank,
     normalize_sort_by,
@@ -1121,6 +1122,262 @@ def cmd_new(args: argparse.Namespace) -> int:
     return 1
 
 
+def _read_edit_content(
+    args: argparse.Namespace,
+    *,
+    initial_text: str = "",
+    allow_keep_original: bool = False,
+    label: str = "正文",
+) -> tuple[str | None, str | None]:
+    """Resolve edited content from --file / --editor / positional / stdin. Returns (content, err_msg)."""
+    file_arg = getattr(args, "file", None)
+    use_editor = bool(getattr(args, "editor", False))
+    pos_content = " ".join(getattr(args, "content", None) or []).strip()
+
+    if file_arg:
+        if file_arg == "-":
+            return sys.stdin.read().strip(), None
+        try:
+            return Path(file_arg).read_text(encoding="utf-8").strip(), None
+        except OSError as exc:
+            return None, f"读取{label}文件失败: {exc}"
+    if use_editor:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return None, "--editor 需要在交互终端中使用。"
+        edited = _launch_external_editor(pos_content or initial_text)
+        if edited is None:
+            return None, "未找到可用编辑器（请设置 $EDITOR）或已取消编辑。"
+        return edited.strip(), None
+    if pos_content:
+        return pos_content, None
+    if not sys.stdin.isatty():
+        return sys.stdin.read().strip(), None
+    if allow_keep_original and initial_text:
+        return initial_text.strip(), None
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        edited = _launch_external_editor(initial_text)
+        if edited is None:
+            return None, "未找到可用编辑器（请设置 $EDITOR）或已取消编辑。"
+        return edited.strip(), None
+    return None, f"{label}不能为空。"
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    client = NodeSeekClient(cfg, timeout=args.timeout)
+    as_json = bool(getattr(args, "json", False))
+
+    post_id, parsed_page, _ = _resolve_target(args.target)
+    if post_id is None:
+        print(paint(f"错误: 无法识别帖子编号或链接 '{args.target}'。", Style.RED), file=sys.stderr)
+        return 1
+
+    raw_floor = getattr(args, "floor", None)
+    raw_cid = getattr(args, "comment_id", None)
+    is_comment_edit = (raw_cid is not None) or (raw_floor is not None and int(raw_floor) > 0)
+
+    if is_comment_edit:
+        target_floor_num = int(raw_floor) if raw_floor is not None else None
+        page_num = floor_to_page(target_floor_num) if target_floor_num is not None else max(1, parsed_page or 1)
+        comment_id: int | None = int(raw_cid) if raw_cid is not None else None
+        initial_md = ""
+
+        if comment_id is None or getattr(args, "editor", False) or (
+            not getattr(args, "file", None)
+            and not (getattr(args, "content", None) or [])
+            and sys.stdin.isatty()
+        ):
+            try:
+                detail = client.fetch_post(post_id, page=page_num)
+            except AuthRequiredError as exc:
+                if as_json:
+                    print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+                else:
+                    print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+                return 2
+            except CloudflareChallengeError as exc:
+                if as_json:
+                    print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+                else:
+                    print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+                return 3
+            except NodeSeekError as exc:
+                if as_json:
+                    print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+                else:
+                    print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+                return 1
+
+            found_floor: PostFloor | None = None
+            if comment_id is not None:
+                found_floor = next((f for f in detail.floors if f.comment_id == comment_id), None)
+            elif target_floor_num is not None:
+                tag = f"#{target_floor_num}"
+                found_floor = next((f for f in detail.floors if f.floor == tag), None)
+
+            if found_floor is None and comment_id is None:
+                print(
+                    paint(f"错误: 在帖子 #{post_id} 第 {page_num} 页未找到 #{target_floor_num} 楼。", Style.RED),
+                    file=sys.stderr,
+                )
+                return 1
+            if found_floor is not None:
+                if comment_id is None:
+                    comment_id = found_floor.comment_id
+                initial_md = found_floor.editable_markdown()
+
+        if comment_id is None:
+            print(
+                paint(f"错误: 无法获取 #{target_floor_num} 楼的 commentId，请确认已登录且该楼层存在。", Style.RED),
+                file=sys.stderr,
+            )
+            return 1
+
+        new_content, err_msg = _read_edit_content(args, initial_text=initial_md, label="评论内容")
+        if err_msg or not new_content:
+            print(paint(f"错误: {err_msg or '评论内容不能为空。'}", Style.RED), file=sys.stderr)
+            return 1
+
+        try:
+            res = client.edit_comment(comment_id=comment_id, content=new_content, post_id=post_id, page=page_num)
+        except AuthRequiredError as exc:
+            if as_json:
+                print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            if as_json:
+                print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            if as_json:
+                print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+        elif res.status == "success":
+            anchor = f"#{target_floor_num}" if target_floor_num else ""
+            loc = f"{cfg.base_url}/post-{post_id}-{page_num}{anchor}"
+            print(paint("✓ 评论修改成功！", Style.GREEN, Style.BOLD))
+            print(f"  链接: {paint(loc, Style.BLUE)}")
+        elif res.status == "unauthorized":
+            print(paint(f"✗ 修改失败: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+        else:
+            print(paint(f"✗ 修改失败（HTTP {res.http_status}）: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+        return 0 if res.status == "success" else (2 if res.status == "unauthorized" else 1)
+
+    # Editing post (#0)
+    try:
+        detail = client.fetch_post(post_id, page=1)
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError as exc:
+        if as_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    op_floor = detail.floors[0] if detail.floors else None
+    orig_title = detail.title
+    orig_rank = detail.rank
+    orig_md = op_floor.editable_markdown() if op_floor is not None else ""
+
+    title_arg = getattr(args, "title", None)
+    rank_arg = getattr(args, "rank", None)
+    new_title = title_arg.strip() if isinstance(title_arg, str) and title_arg.strip() else orig_title
+    if rank_arg is not None:
+        parsed_rank = normalize_post_rank(rank_arg)
+        if parsed_rank is None:
+            print(paint(f"错误: 不支持的权限等级 '{rank_arg}'，可选: 0(公开) / 1~6(Lv1~Lv6) / 255(私有)。", Style.RED), file=sys.stderr)
+            return 1
+        new_rank = parsed_rank
+    else:
+        new_rank = orig_rank
+
+    meta_changed = (title_arg is not None) or (rank_arg is not None)
+    new_content, err_msg = _read_edit_content(
+        args,
+        initial_text=orig_md,
+        allow_keep_original=meta_changed,
+        label="帖子正文",
+    )
+    if err_msg or not new_content:
+        print(paint(f"错误: {err_msg or '帖子正文不能为空。'}", Style.RED), file=sys.stderr)
+        return 1
+
+    # Public -> Private (rank 255) costs 10 drumsticks on NodeSeek
+    if new_rank == 255 and orig_rank != 255 and not getattr(args, "yes", False):
+        if sys.stdin.isatty() and not as_json:
+            try:
+                ans = input(
+                    paint("注意: 公开帖子设为「私有」将扣除 10 鸡腿手续费，是否继续？[y/N]: ", Style.YELLOW)
+                ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n已取消。")
+                return 1
+            if ans not in ("y", "yes"):
+                print("已取消编辑。")
+                return 0
+        else:
+            print(
+                paint("错误: 公开帖子设为私有需扣除 10 鸡腿手续费，非交互模式下请添加 --yes 确认。", Style.YELLOW),
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        res = client.edit_post(post_id=post_id, title=new_title, content=new_content, rank=new_rank)
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError as exc:
+        if as_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    elif res.status == "success":
+        loc = f"{cfg.base_url}/post-{post_id}-1"
+        print(paint("✓ 帖子修改成功！", Style.GREEN, Style.BOLD))
+        print(f"  标题: {new_title}")
+        print(f"  权限: {post_rank_label(new_rank)}")
+        print(f"  链接: {paint(loc, Style.BLUE)}")
+    elif res.status == "unauthorized":
+        print(paint(f"✗ 修改失败: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+    else:
+        print(paint(f"✗ 修改失败（HTTP {res.http_status}）: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+    return 0 if res.status == "success" else (2 if res.status == "unauthorized" else 1)
+
+
 def _send_desktop_alert(title: str, body: str) -> None:
     """Best-effort OS desktop notification (Linux notify-send / macOS osascript)."""
     try:
@@ -1816,6 +2073,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("-y", "--yes", action="store_true", help="跳过交互确认（如内版扣 5 鸡腿提示）")
     p_new.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_new.set_defaults(func=cmd_new)
+
+    # edit / modify
+    p_edit = sub.add_parser("edit", aliases=["modify"], help="编辑自己的帖子或修改指定楼层评论")
+    p_edit.add_argument("target", help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接")
+    p_edit.add_argument("content", nargs="*", help="新的正文/评论内容（留空配合 -e/--editor 打开外部编辑器并预填原 Markdown）")
+    p_edit.add_argument("-f", "--floor", type=int, help="修改指定楼层评论（如 -f 2；省略或 0 表示编辑主楼帖子）")
+    p_edit.add_argument("--comment-id", type=int, help="直接指定要修改的 commentId")
+    p_edit.add_argument("-t", "--title", help="修改帖子标题（仅编辑主楼时有效）")
+    p_edit.add_argument("-r", "--rank", help="修改帖子可见权限：0/公开、1~6(Lv1~Lv6)、255/私有（仅编辑主楼时有效）")
+    p_edit.add_argument("--file", help="从指定文件读取新的 Markdown 正文（传 - 表示从标准输入读取）")
+    p_edit.add_argument("-e", "--editor", action="store_true", help="使用外部编辑器（$EDITOR / nano / vi）修改（自动预填原 Markdown）")
+    p_edit.add_argument("-y", "--yes", action="store_true", help="跳过交互确认（如公开帖改为私有扣 10 鸡腿提示）")
+    p_edit.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_edit.set_defaults(func=cmd_edit)
 
     # whoami / status
     p_whoami = sub.add_parser("whoami", aliases=["me", "status"], help="查看当前登录账号状态、等级与鸡腿")
