@@ -578,6 +578,66 @@ DAILY_POST_REWARD_LIMIT = 4       # 每日发帖有奖上限：4 篇（每篇 +5
 DAILY_POST_COIN_LIMIT = 20        # 每日发帖鸡腿上限：20 鸡腿
 DAILY_COMMENT_REWARD_LIMIT = 20   # 每日评论有奖上限：20 条（每条 +1 鸡腿）
 DAILY_COMMENT_COIN_LIMIT = 20     # 每日评论鸡腿上限：20 鸡腿
+MAX_USER_LEVEL = 6                # NodeSeek 常规最高用户等级（Lv.6 = 3600 鸡腿）
+LEVEL_COIN_THRESHOLDS: tuple[int, ...] = tuple(lv * lv * 100 for lv in range(MAX_USER_LEVEL + 1))
+
+
+@dataclass
+class LevelProgress:
+    current_level: int
+    coin: int
+    current_threshold: int
+    next_level: int | None
+    next_threshold: int | None
+    coins_needed: int
+    progress_ratio: float
+    is_max: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "current_level": self.current_level,
+            "coin": self.coin,
+            "current_threshold": self.current_threshold,
+            "next_level": self.next_level,
+            "next_threshold": self.next_threshold,
+            "coins_needed": self.coins_needed,
+            "progress_ratio": round(self.progress_ratio, 4),
+            "is_max": self.is_max,
+        }
+
+
+def compute_level_progress(rank: int, coin: int | None) -> LevelProgress | None:
+    """Compute NodeSeek level upgrade progress using official formula: Lv.N = N^2 * 100 (max Lv.6)."""
+    if coin is None:
+        return None
+    cur_lv = max(0, int(rank))
+    cur_th = cur_lv * cur_lv * 100
+    if cur_lv >= MAX_USER_LEVEL:
+        return LevelProgress(
+            current_level=cur_lv,
+            coin=coin,
+            current_threshold=cur_th,
+            next_level=None,
+            next_threshold=None,
+            coins_needed=0,
+            progress_ratio=1.0,
+            is_max=True,
+        )
+    next_lv = cur_lv + 1
+    next_th = next_lv * next_lv * 100
+    needed = max(0, next_th - coin)
+    span = max(1, next_th - cur_th)
+    ratio = max(0.0, min(1.0, (coin - cur_th) / span))
+    return LevelProgress(
+        current_level=cur_lv,
+        coin=coin,
+        current_threshold=cur_th,
+        next_level=next_lv,
+        next_threshold=next_th,
+        coins_needed=needed,
+        progress_ratio=ratio,
+        is_max=False,
+    )
 
 
 @dataclass
@@ -601,9 +661,15 @@ class AccountDashboard:
     today_entries: list[CreditEntry] = field(default_factory=list)
     recent_entries: list[CreditEntry] = field(default_factory=list)
 
+    @property
+    def level_progress(self) -> LevelProgress | None:
+        return compute_level_progress(self.user.rank, self.user.coin)
+
     def to_dict(self) -> dict[str, Any]:
+        lp = self.level_progress
         return {
             "user": self.user.to_dict(),
+            "level_progress": lp.to_dict() if lp is not None else None,
             "date_bjt": self.date_bjt,
             "today_gain": self.today_gain,
             "today_spend": self.today_spend,

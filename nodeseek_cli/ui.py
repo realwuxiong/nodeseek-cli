@@ -373,6 +373,30 @@ def render_account_dashboard(dash: AccountDashboard, *, max_entries: int = 20) -
         meta_parts.append(f"注册: {u.created_at_str}")
     if meta_parts:
         lines.append(paint("  ".join(meta_parts), Style.DIM))
+
+    lp = dash.level_progress
+    if lp is not None:
+        if lp.is_max:
+            lines.append(
+                f"升级进度: {paint(f'Lv.{lp.current_level}', Style.GREEN, Style.BOLD)}"
+                f"{paint(f'（已达最高等级 · 当前 {lp.coin} 鸡腿）', Style.DIM)}"
+            )
+        else:
+            pct = f"{lp.progress_ratio * 100:.1f}%"
+            bar_w = 10
+            filled = min(bar_w, max(0, int(lp.progress_ratio * bar_w)))
+            bar = f"[{'█' * filled}{'░' * (bar_w - filled)}]"
+            need_part = (
+                f"还差 {paint(str(lp.coins_needed), Style.YELLOW, Style.BOLD)} 鸡腿"
+                if lp.coins_needed > 0
+                else paint("已达升级门槛", Style.GREEN, Style.BOLD)
+            )
+            lines.append(
+                f"升级进度: {paint(f'Lv.{lp.current_level} → Lv.{lp.next_level}', Style.CYAN, Style.BOLD)}"
+                f"  {paint(f'{lp.coin}/{lp.next_threshold}', Style.BOLD)} 鸡腿"
+                f"  {need_part}"
+                f"  {paint(bar, Style.CYAN)} {paint(pct, Style.DIM)}"
+            )
     lines.append(sep)
 
     # Today's summary

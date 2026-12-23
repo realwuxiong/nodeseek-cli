@@ -76,6 +76,7 @@ from nodeseek_cli.parsers import (
     UserProfile,
     build_account_dashboard,
     clean_markdown_preview,
+    compute_level_progress,
     extract_images_from_markdown,
     extract_post_id,
     extract_user_from_html,
@@ -110,6 +111,7 @@ from nodeseek_cli.tui import (
 from nodeseek_cli.ui import (
     display_width,
     pad_display,
+    render_account_dashboard,
     render_message_thread,
     render_notifications_overview,
     truncate_display,
@@ -563,6 +565,10 @@ class TestCommentUserAndTUI(unittest.TestCase):
         app.view = "status"
         rendered = "\n".join(app._render_status_view(96, 20))
         self.assertIn("+15 鸡腿", rendered)
+        self.assertIn("Lv.3 → Lv.4", rendered)
+        self.assertIn("500/1600", rendered)
+        self.assertIn("还差", rendered)
+        self.assertIn("1100", rendered)
         self.assertIn("查看我的发帖 (12)", rendered)
         self.assertIn("查看我的评论 (34)", rendered)
         self.assertTrue(any(r[3] == "open_my_posts" for r in app._hit_regions))
@@ -572,6 +578,56 @@ class TestCommentUserAndTUI(unittest.TestCase):
         self.assertIn("2/20 条", rendered)
         self.assertIn("+2/20 鸡腿", rendered)
         self.assertIn("签到收益8个鸡腿", rendered)
+
+        # Level progress math, CLI dashboard, TUI header & max level handling
+        lp4 = compute_level_progress(4, 2461)
+        self.assertIsNotNone(lp4)
+        assert lp4 is not None
+        self.assertEqual(lp4.current_level, 4)
+        self.assertEqual(lp4.current_threshold, 1600)
+        self.assertEqual(lp4.next_level, 5)
+        self.assertEqual(lp4.next_threshold, 2500)
+        self.assertEqual(lp4.coins_needed, 39)
+        self.assertFalse(lp4.is_max)
+        self.assertAlmostEqual(lp4.progress_ratio, 861 / 900, places=4)
+
+        lp0 = compute_level_progress(0, -10)
+        assert lp0 is not None
+        self.assertEqual(lp0.next_level, 1)
+        self.assertEqual(lp0.coins_needed, 110)
+        self.assertEqual(lp0.progress_ratio, 0.0)
+
+        lp6 = compute_level_progress(6, 4000)
+        assert lp6 is not None
+        self.assertTrue(lp6.is_max)
+        self.assertIsNone(lp6.next_level)
+        self.assertEqual(lp6.coins_needed, 0)
+        self.assertIsNone(compute_level_progress(4, None))
+
+        user_lv4 = UserProfile(member_id=72074, username="BurgerKing", rank=4, coin=2461, stardust=33, n_post=91, n_comment=1776)
+        dash_lv4 = build_account_dashboard(user_lv4, entries, today_bjt="2026-12-22")
+        self.assertEqual(dash_lv4.to_dict()["level_progress"]["coins_needed"], 39)
+        cli_out = strip_ansi(render_account_dashboard(dash_lv4))
+        self.assertIn("Lv.4 → Lv.5", cli_out)
+        self.assertIn("2461/2500 鸡腿", cli_out)
+        self.assertIn("还差 39 鸡腿", cli_out)
+
+        app.dashboard = dash_lv4
+        app._hit_regions = []
+        hdr_lv4 = strip_ansi("\n".join(app._render_header(110)))
+        self.assertIn("距Lv.5差39", hdr_lv4)
+        body_lv4 = strip_ansi("\n".join(app._render_status_view(96, 20)))
+        self.assertIn("Lv.4 → Lv.5", body_lv4)
+        self.assertIn("还差 39 鸡腿", body_lv4)
+        self.assertIn("95.7%", body_lv4)
+
+        user_lv6 = UserProfile(member_id=10002, username="top_user", rank=6, coin=4200)
+        dash_lv6 = build_account_dashboard(user_lv6, entries, today_bjt="2026-12-22")
+        cli_lv6 = strip_ansi(render_account_dashboard(dash_lv6))
+        self.assertIn("已达最高等级", cli_lv6)
+        app.dashboard = dash_lv6
+        self.assertIn("已满级", strip_ansi("\n".join(app._render_header(110))))
+        self.assertIn("已达最高等级", strip_ansi("\n".join(app._render_status_view(96, 20))))
 
         # Maxed-out daily reward cap displays ✓已达上限 badge
         dash_full = build_account_dashboard(user, entries, today_bjt="2026-12-22")

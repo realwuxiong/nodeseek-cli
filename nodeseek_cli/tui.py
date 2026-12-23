@@ -4436,9 +4436,18 @@ class NodeSeekTUI:
                 self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
         elif self.view == "status" and self.dashboard is not None:
             u = self.dashboard.user
+            lp = self.dashboard.level_progress
             parts = [f"{u.username} (UID:{u.member_id})", f"Lv.{u.rank}"]
             if u.coin is not None:
-                parts.append(f"鸡腿 {u.coin}")
+                if lp is not None and not lp.is_max and lp.next_level is not None:
+                    if lp.coins_needed > 0:
+                        parts.append(f"鸡腿 {u.coin} (距Lv.{lp.next_level}差{lp.coins_needed})")
+                    else:
+                        parts.append(f"鸡腿 {u.coin} (已达Lv.{lp.next_level}门槛)")
+                elif lp is not None and lp.is_max:
+                    parts.append(f"鸡腿 {u.coin} (已满级)")
+                else:
+                    parts.append(f"鸡腿 {u.coin}")
             if u.stardust is not None:
                 parts.append(f"星尘 {u.stardust}")
             if u.created_at_str:
@@ -4964,6 +4973,33 @@ class NodeSeekTUI:
             if self.status_scroll == 0 and 4 + len(lines) < 4 + h:
                 self._hit_regions.append((4 + len(lines), 5, w - 2, "header_notify", None))
         lines.append("    " + ("    ".join(cum_parts) if cum_parts else f"{t.muted}（无更多概览信息）{RESET}"))
+        lp = d.level_progress
+        if lp is not None:
+            if lp.is_max:
+                lines.append(
+                    f"    升级进度: {t.green}{BOLD}Lv.{lp.current_level}{RESET}"
+                    f"{t.muted}（已达最高等级 · 当前 {lp.coin} 鸡腿）{RESET}"
+                )
+            else:
+                pct = f"{lp.progress_ratio * 100:.1f}%"
+                bar_w = 10
+                filled = min(bar_w, max(0, int(lp.progress_ratio * bar_w)))
+                bar = f"[{'█' * filled}{'░' * (bar_w - filled)}]"
+                need_part = (
+                    f"还差 {t.yellow}{BOLD}{lp.coins_needed}{RESET} 鸡腿"
+                    if lp.coins_needed > 0
+                    else f"{t.green}{BOLD}已达升级门槛{RESET}"
+                )
+                prog_line = (
+                    f"    升级进度: {t.accent}{BOLD}Lv.{lp.current_level} → Lv.{lp.next_level}{RESET}"
+                    f"  {BOLD}{lp.coin}/{lp.next_threshold}{RESET} 鸡腿"
+                    f"  {need_part}"
+                )
+                if w >= 78:
+                    prog_line += f"  {t.accent}{bar}{RESET} {t.muted}{pct}{RESET}"
+                else:
+                    prog_line += f" {t.muted}({pct}){RESET}"
+                lines.append(prog_line)
         if u.member_id:
             btn_row = 4 + len(lines) - self.status_scroll
             post_cnt_s = f" ({u.n_post})" if u.n_post is not None else ""
