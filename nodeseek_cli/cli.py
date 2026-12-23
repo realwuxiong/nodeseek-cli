@@ -1725,6 +1725,8 @@ def cmd_user(args: argparse.Namespace) -> int:
         tab = "posts"
     page = max(1, int(getattr(args, "page", 1) or 1))
 
+    list_notice = ""
+    auth_required_for_list = False
     try:
         if target.lower() in ("me", "self", "my", "我", "自己"):
             uid = _resolve_my_uid(client)
@@ -1737,16 +1739,24 @@ def cmd_user(args: argparse.Namespace) -> int:
             print(paint(f"错误: 未找到用户 '{target}'（可传入 UID 或准确用户名）。", Style.RED), file=sys.stderr)
             return 1
         profile = client.fetch_user_info(uid, include_readme=True)
-        if tab == "comments":
-            discussions = None
-            comments = client.fetch_user_comments(uid, page=page)
-            total_cnt = profile.n_comment if (profile and profile.n_comment is not None) else None
-            cur_len = len(comments)
-        else:
-            discussions = client.fetch_user_discussions(uid, page=page)
-            comments = None
-            total_cnt = profile.n_post if (profile and profile.n_post is not None) else None
-            cur_len = len(discussions)
+        discussions = None
+        comments = None
+        total_cnt = None
+        cur_len = 0
+        try:
+            if tab == "comments":
+                comments = client.fetch_user_comments(uid, page=page)
+                total_cnt = profile.n_comment if (profile and profile.n_comment is not None) else None
+                cur_len = len(comments)
+            else:
+                discussions = client.fetch_user_discussions(uid, page=page)
+                total_cnt = profile.n_post if (profile and profile.n_post is not None) else None
+                cur_len = len(discussions)
+        except AuthRequiredError as list_auth_exc:
+            if profile is None:
+                raise
+            auth_required_for_list = True
+            list_notice = f"🔒 {list_auth_exc}（可用 nodeseek config import-curl 导入 Cookie）"
     except AuthRequiredError as exc:
         if as_json:
             print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
@@ -1766,7 +1776,9 @@ def cmd_user(args: argparse.Namespace) -> int:
             print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
         return 1
 
-    if total_cnt is not None and total_cnt > 0:
+    if auth_required_for_list:
+        total_pages = 1
+    elif total_cnt is not None and total_cnt > 0:
         total_pages = max(page, (total_cnt + 14) // 15)
     else:
         total_pages = max(1, page + (1 if cur_len >= 15 else 0))
@@ -1781,6 +1793,9 @@ def cmd_user(args: argparse.Namespace) -> int:
             "discussions": [d.to_dict() for d in (discussions or [])],
             "comments": [c.to_dict() for c in (comments or [])],
         }
+        if auth_required_for_list:
+            payload["auth_required"] = True
+            payload["list_message"] = list_notice
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(
@@ -1792,6 +1807,7 @@ def cmd_user(args: argparse.Namespace) -> int:
                 total_pages=total_pages,
                 discussions=discussions,
                 comments=comments,
+                list_notice=list_notice,
                 base_url=cfg.base_url,
             )
         )

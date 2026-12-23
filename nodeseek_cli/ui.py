@@ -758,6 +758,7 @@ def render_user_space(
     total_pages: int = 1,
     discussions: list[UserDiscussion] | None = None,
     comments: list[UserComment] | None = None,
+    list_notice: str = "",
     base_url: str = "https://www.nodeseek.com",
 ) -> str:
     """Render a user's profile and past posts or comments for CLI mode."""
@@ -796,7 +797,10 @@ def render_user_space(
         lines.append(paint(f"历史评论（第 {page}/{total_pages} 页 · 本页 {len(cmts)} 条）", Style.BOLD, Style.CYAN))
         lines.append(thin)
         if not cmts:
-            lines.append(paint("  （暂无公开评论）", Style.DIM))
+            if list_notice:
+                lines.append(paint(f"  {list_notice}", Style.YELLOW))
+            else:
+                lines.append(paint("  （暂无公开评论）", Style.DIM))
         else:
             for i, c in enumerate(cmts, start=1):
                 fl_s = f"#{c.floor_id}" if c.floor_id > 0 else "#0"
@@ -812,7 +816,10 @@ def render_user_space(
         lines.append(paint(f"过往发帖（第 {page}/{total_pages} 页 · 本页 {len(discs)} 篇）", Style.BOLD, Style.CYAN))
         lines.append(thin)
         if not discs:
-            lines.append(paint("  （暂无公开帖子）", Style.DIM))
+            if list_notice:
+                lines.append(paint(f"  {list_notice}", Style.YELLOW))
+            else:
+                lines.append(paint("  （暂无公开帖子）", Style.DIM))
         else:
             for i, d in enumerate(discs, start=1):
                 rk = f" [Lv.{d.rank}]" if 1 <= d.rank <= 6 else (" [私有]" if d.rank == 255 else "")

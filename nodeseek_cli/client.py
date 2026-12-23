@@ -1018,12 +1018,31 @@ class NodeSeekClient:
         m_loc = _re.search(r"/space/(\d+)", loc)
         if m_loc:
             return int(m_loc.group(1))
+        if status in (401, 403):
+            raise AuthRequiredError("按用户名查询用户主页需要先登录（Cookie 未配置或已失效），请先登录或直接传入数字 UID。")
+        # Unauthenticated requests to /member?t=NAME return HTTP 200 with pageType=findUser & user=null instead of 302/404.
+        if status == 200 and extract_user_from_html(body) is None and ("temp-script" in body or not self.config.effective_cookie()):
+            raise AuthRequiredError("按用户名查询用户主页需要先登录（Cookie 未配置或已失效），请先登录或直接传入数字 UID。")
         return None
+
+    @staticmethod
+    def _is_user_content_auth_error(msg: str) -> bool:
+        low = msg.lower()
+        return (
+            "wrong uid" in low
+            or "unauthorized" in low
+            or "user not found" in low
+            or "not login" in low
+            or "未登录" in msg
+        )
 
     def fetch_user_discussions(self, uid: int, page: int = 1) -> list[UserDiscussion]:
         """Fetch a user's past posts from /api/content/list-discussions?uid=N&page=P."""
+        uid_int = int(uid)
+        if uid_int <= 0:
+            raise NodeSeekError("无效的用户 UID。")
         page_num = max(1, int(page))
-        url = f"{self.config.base_url}/api/content/list-discussions?uid={int(uid)}&page={page_num}"
+        url = f"{self.config.base_url}/api/content/list-discussions?uid={uid_int}&page={page_num}"
         status, resp_headers, body = self._request(
             url,
             method="GET",
@@ -1031,12 +1050,14 @@ class NodeSeekClient:
                 include_cookie=True,
                 extra={
                     "Accept": "application/json, text/plain, */*",
-                    "Referer": f"{self.config.base_url}/space/{int(uid)}",
+                    "Referer": f"{self.config.base_url}/space/{uid_int}",
                 },
             ),
         )
         if _is_cloudflare_challenge(status, resp_headers, body):
             raise CloudflareChallengeError("获取用户发帖列表触发了 Cloudflare 验证。")
+        if status in (401, 403):
+            raise AuthRequiredError("查看用户过往发帖需要登录（Cookie 未配置或已失效），请先登录后重试。")
         if status != 200:
             raise NodeSeekError(f"获取用户发帖列表失败（HTTP {status}）")
         try:
@@ -1044,15 +1065,20 @@ class NodeSeekClient:
         except json.JSONDecodeError as exc:
             raise NodeSeekError(f"解析用户发帖列表失败: {exc}") from exc
         if not isinstance(payload, dict) or payload.get("success") is False:
-            msg = str(payload.get("message") or "获取失败") if isinstance(payload, dict) else "返回格式异常"
+            msg = str(payload.get("message") or "获取失败").strip() if isinstance(payload, dict) else "返回格式异常"
+            if self._is_user_content_auth_error(msg):
+                raise AuthRequiredError("查看用户过往发帖需要登录（Cookie 未配置或已失效），请先登录后重试。")
             raise NodeSeekError(f"获取用户发帖列表失败：{msg}")
         rows = payload.get("discussions")
         return parse_user_discussions(rows if isinstance(rows, list) else [])
 
     def fetch_user_comments(self, uid: int, page: int = 1) -> list[UserComment]:
         """Fetch a user's past comments from /api/content/list-comments?uid=N&page=P."""
+        uid_int = int(uid)
+        if uid_int <= 0:
+            raise NodeSeekError("无效的用户 UID。")
         page_num = max(1, int(page))
-        url = f"{self.config.base_url}/api/content/list-comments?uid={int(uid)}&page={page_num}"
+        url = f"{self.config.base_url}/api/content/list-comments?uid={uid_int}&page={page_num}"
         status, resp_headers, body = self._request(
             url,
             method="GET",
@@ -1060,12 +1086,14 @@ class NodeSeekClient:
                 include_cookie=True,
                 extra={
                     "Accept": "application/json, text/plain, */*",
-                    "Referer": f"{self.config.base_url}/space/{int(uid)}",
+                    "Referer": f"{self.config.base_url}/space/{uid_int}",
                 },
             ),
         )
         if _is_cloudflare_challenge(status, resp_headers, body):
             raise CloudflareChallengeError("获取用户评论列表触发了 Cloudflare 验证。")
+        if status in (401, 403):
+            raise AuthRequiredError("查看用户历史评论需要登录（Cookie 未配置或已失效），请先登录后重试。")
         if status != 200:
             raise NodeSeekError(f"获取用户评论列表失败（HTTP {status}）")
         try:
@@ -1073,7 +1101,9 @@ class NodeSeekClient:
         except json.JSONDecodeError as exc:
             raise NodeSeekError(f"解析用户评论列表失败: {exc}") from exc
         if not isinstance(payload, dict) or payload.get("success") is False:
-            msg = str(payload.get("message") or "获取失败") if isinstance(payload, dict) else "返回格式异常"
+            msg = str(payload.get("message") or "获取失败").strip() if isinstance(payload, dict) else "返回格式异常"
+            if self._is_user_content_auth_error(msg):
+                raise AuthRequiredError("查看用户历史评论需要登录（Cookie 未配置或已失效），请先登录后重试。")
             raise NodeSeekError(f"获取用户评论列表失败：{msg}")
         rows = payload.get("comments")
         return parse_user_comments(rows if isinstance(rows, list) else [])

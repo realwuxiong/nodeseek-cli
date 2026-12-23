@@ -860,6 +860,8 @@ class NodeSeekTUI:
         self.user_space_selected: int = 0
         self.user_space_scroll: int = 0
         self.user_space_return_view: str = "list"
+        self.user_space_notice: str = ""
+        self.user_space_notice_level: str = "muted"
 
         # Auth / Login status & account dashboard
         self.login_status: LoginStatus = LoginStatus(
@@ -1458,35 +1460,97 @@ class NodeSeekTUI:
                 self.user_space_profile = None
                 self.user_space_posts = []
                 self.user_space_comments = []
+                self.user_space_total_pages = 1
             self.user_space_tab = target_tab
             self.user_space_page = target_page
             self.user_space_selected = 0
             self.user_space_scroll = 0
+            self.user_space_notice = ""
+            self.user_space_notice_level = "muted"
             self._dirty = True
 
         def task() -> None:
+            tab_cn = "发帖" if target_tab == "posts" else "评论"
             try:
                 resolved_uid = uid if uid is not None else self.user_space_uid
                 if resolved_uid is None and username:
                     resolved_uid = self.client.resolve_user_uid(username)
                 if resolved_uid is None:
-                    self._set_status(f"未找到用户「{username}」（请检查用户名或直接传 UID）。", "warn")
+                    msg = f"未找到用户「{username}」（请检查用户名或直接传 UID）。"
+                    with self._lock:
+                        self.user_space_notice = msg
+                        self.user_space_notice_level = "warn"
+                        self.status_msg = msg
+                        self.status_level = "warn"
+                        self._dirty = True
                     return
 
                 prof = self.user_space_profile if (not switching_user and self.user_space_profile and self.user_space_profile.member_id == resolved_uid) else None
                 if prof is None:
                     prof = self.client.fetch_user_info(resolved_uid, include_readme=True)
 
-                if target_tab == "posts":
-                    items_p = self.client.fetch_user_discussions(resolved_uid, page=target_page)
-                    items_c = None
-                    total_count = prof.n_post if prof is not None and prof.n_post is not None else None
-                    cur_len = len(items_p)
-                else:
-                    items_p = None
-                    items_c = self.client.fetch_user_comments(resolved_uid, page=target_page)
-                    total_count = prof.n_comment if prof is not None and prof.n_comment is not None else None
-                    cur_len = len(items_c)
+                # Persist profile immediately so basic user info stays visible even if list endpoints require login.
+                with self._lock:
+                    self.user_space_uid = resolved_uid
+                    if prof is not None:
+                        self.user_space_profile = prof
+                        self.user_space_name = prof.username or username or f"UID:{resolved_uid}"
+                    elif username:
+                        self.user_space_name = username
+                    self._dirty = True
+
+                try:
+                    if target_tab == "posts":
+                        items_p = self.client.fetch_user_discussions(resolved_uid, page=target_page)
+                        items_c = None
+                        total_count = prof.n_post if prof is not None and prof.n_post is not None else None
+                        cur_len = len(items_p)
+                    else:
+                        items_p = None
+                        items_c = self.client.fetch_user_comments(resolved_uid, page=target_page)
+                        total_count = prof.n_comment if prof is not None and prof.n_comment is not None else None
+                        cur_len = len(items_c)
+                except AuthRequiredError as auth_exc:
+                    with self._lock:
+                        if target_tab == "posts":
+                            self.user_space_posts = []
+                        else:
+                            self.user_space_comments = []
+                        self.user_space_tab = target_tab
+                        self.user_space_page = 1
+                        self.user_space_total_pages = 1
+                        self.user_space_selected = 0
+                        self.user_space_scroll = 0
+                        self.user_space_notice = (
+                            f"🔒 登录后可查看该用户的{tab_cn}列表（输入 /login 或点击右上角配置 Cookie）"
+                        )
+                        self.user_space_notice_level = "warn"
+                        uname = self.user_space_name or f"UID:{resolved_uid}"
+                        if prof is not None:
+                            self.status_msg = (
+                                f"已加载用户 {uname} (UID:{resolved_uid}) 的基本资料；查看{tab_cn}列表需先登录 (/login)"
+                            )
+                        else:
+                            self.status_msg = str(auth_exc)
+                        self.status_level = "warn"
+                        self._dirty = True
+                    return
+                except CloudflareChallengeError as cf_exc:
+                    with self._lock:
+                        self.user_space_notice = str(cf_exc)
+                        self.user_space_notice_level = "warn"
+                        self.status_msg = str(cf_exc)
+                        self.status_level = "warn"
+                        self._dirty = True
+                    return
+                except NodeSeekError as list_exc:
+                    with self._lock:
+                        self.user_space_notice = f"加载{tab_cn}列表失败：{list_exc}"
+                        self.user_space_notice_level = "err"
+                        self.status_msg = f"加载用户{tab_cn}列表失败: {list_exc}"
+                        self.status_level = "err"
+                        self._dirty = True
+                    return
 
                 if total_count is not None and total_count > 0:
                     total_pages = max(target_page, (total_count + 14) // 15)
@@ -1510,7 +1574,8 @@ class NodeSeekTUI:
                     self.user_space_total_pages = total_pages
                     self.user_space_selected = 0
                     self.user_space_scroll = 0
-                    tab_cn = "发帖" if target_tab == "posts" else "评论"
+                    self.user_space_notice = ""
+                    self.user_space_notice_level = "muted"
                     uname = self.user_space_name or f"UID:{resolved_uid}"
                     self.status_msg = (
                         f"已加载用户 {uname} (UID:{resolved_uid}) 的{tab_cn}列表"
@@ -1519,9 +1584,19 @@ class NodeSeekTUI:
                     self.status_level = "ok"
                     self._dirty = True
             except (AuthRequiredError, CloudflareChallengeError) as exc:
-                self._set_status(str(exc), "warn")
+                with self._lock:
+                    self.user_space_notice = str(exc)
+                    self.user_space_notice_level = "warn"
+                    self.status_msg = str(exc)
+                    self.status_level = "warn"
+                    self._dirty = True
             except NodeSeekError as exc:
-                self._set_status(f"加载用户主页失败: {exc}", "err")
+                with self._lock:
+                    self.user_space_notice = f"加载用户主页失败: {exc}"
+                    self.user_space_notice_level = "err"
+                    self.status_msg = f"加载用户主页失败: {exc}"
+                    self.status_level = "err"
+                    self._dirty = True
 
         who = username or (f"UID:{uid}" if uid else "用户")
         self._run_async(f"正在加载 {who} 的主页与动态...", task)
@@ -6220,18 +6295,27 @@ class NodeSeekTUI:
                 lines.append(f"  {t.muted}简介: {truncate_display(prof.bio, max(16, w - 10))}{RESET}")
         else:
             who = self.user_space_name or (f"UID:{self.user_space_uid}" if self.user_space_uid else "用户")
-            lines.append(f"  {t.muted}正在加载 {who} 的资料与历史记录...{RESET}")
+            if self.busy_count > 0:
+                lines.append(f"  {t.muted}正在加载 {who} 的资料与历史记录...{RESET}")
+            else:
+                lines.append(f"  {t.muted}未能获取 {who} 的公开资料{RESET}")
         lines.append(thin)
 
         items = self._user_space_active_items()
         if not items:
             if self.busy_count > 0:
-                empty_msg = "正在拉取数据..."
+                lines.append(f"  {t.muted}正在拉取数据...{RESET}")
+            elif self.user_space_notice:
+                notice_color = (
+                    t.yellow
+                    if self.user_space_notice_level == "warn"
+                    else (t.red if self.user_space_notice_level == "err" else t.muted)
+                )
+                lines.append(f"  {notice_color}{self.user_space_notice}{RESET}")
             elif self.user_space_tab == "posts":
-                empty_msg = "（该用户暂无公开帖子，或已被隐藏）"
+                lines.append(f"  {t.muted}（该用户暂无公开帖子，或已被隐藏）{RESET}")
             else:
-                empty_msg = "（该用户暂无公开评论，或已被隐藏）"
-            lines.append(f"  {t.muted}{empty_msg}{RESET}")
+                lines.append(f"  {t.muted}（该用户暂无公开评论，或已被隐藏）{RESET}")
             while len(lines) < h:
                 lines.append("")
             return lines[:h]

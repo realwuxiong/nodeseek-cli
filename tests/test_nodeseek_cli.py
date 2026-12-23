@@ -2678,6 +2678,86 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
             plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
             self.assertLessEqual(display_width(plain), 100)
 
+    def test_user_space_unauthenticated_wrong_uid_handled_gracefully(self) -> None:
+        import base64
+        from nodeseek_cli.client import AuthRequiredError, NodeSeekClient
+        from nodeseek_cli.ui import render_user_space
+
+        cfg = Config()
+        client = NodeSeekClient(cfg)
+
+        # 1. NodeSeek returns {"success":false,"message":"wrong uid"} for list endpoints when unauthenticated
+        with patch.object(
+            client,
+            "_request",
+            return_value=(200, {}, '{"success":false,"message":"wrong uid"}'),
+        ):
+            with self.assertRaises(AuthRequiredError) as ctx_d:
+                client.fetch_user_discussions(9, page=1)
+            self.assertNotIn("wrong uid", str(ctx_d.exception).lower())
+            self.assertIn("需要登录", str(ctx_d.exception))
+
+            with self.assertRaises(AuthRequiredError) as ctx_c:
+                client.fetch_user_comments(9, page=1)
+            self.assertNotIn("wrong uid", str(ctx_c.exception).lower())
+            self.assertIn("需要登录", str(ctx_c.exception))
+
+        # 2. /member?t=NAME returns 200 findUser with user=null when unauthenticated -> AuthRequiredError
+        b64_payload = base64.b64encode(b'{"pageType":"findUser","user":null}').decode("ascii")
+        unauth_member_html = f'<html><script id="temp-script">{b64_payload}</script></html>'
+        with patch.object(client, "_request", return_value=(200, {}, unauth_member_html)):
+            with self.assertRaises(AuthRequiredError):
+                client.resolve_user_uid("kobe")
+
+        # Logged-in nonexistent user returns 404 -> None; existing returns 302 Location -> UID
+        with patch.object(client, "_request", return_value=(404, {}, "Not Found")):
+            self.assertIsNone(client.resolve_user_uid("no_such_user"))
+        with patch.object(client, "_request", return_value=(302, {"Location": "/space/30236"}, "")):
+            self.assertEqual(client.resolve_user_uid("kobe"), 30236)
+
+        # 3. TUI keeps fetched profile visible and displays login hint instead of "wrong uid"
+        app = NodeSeekTUI(theme_override="light")
+        prof = UserProfile(member_id=9, username="酒神", rank=6, coin=18329, n_post=374, n_comment=4811, bio="测试简介")
+
+        def run_sync(_msg: str, fn) -> None:
+            fn()
+
+        with patch.object(app, "_run_async", side_effect=run_sync), patch.object(
+            app.client, "fetch_user_info", return_value=prof
+        ), patch.object(
+            app.client,
+            "fetch_user_discussions",
+            side_effect=AuthRequiredError("查看用户过往发帖需要登录（Cookie 未配置或已失效），请先登录后重试。"),
+        ):
+            app.open_user_space_async(uid=9, username="酒神", open_view=True)
+
+        self.assertEqual(app.view, "user_space")
+        self.assertEqual(app.user_space_uid, 9)
+        self.assertIsNotNone(app.user_space_profile)
+        self.assertEqual(app.user_space_profile.username, "酒神")
+        self.assertEqual(app.status_level, "warn")
+        self.assertIn("/login", app.status_msg)
+        self.assertNotIn("wrong uid", app.status_msg.lower())
+
+        rendered = "\n".join(app._render_user_space_view(100, 16))
+        self.assertIn("酒神", rendered)
+        self.assertIn("UID:9", rendered)
+        self.assertIn("Lv.6", rendered)
+        self.assertIn("/login", rendered)
+        self.assertNotIn("暂无公开帖子", rendered)
+
+        # 4. CLI render_user_space displays list_notice cleanly when provided
+        cli_out = render_user_space(
+            prof,
+            uid=9,
+            tab="posts",
+            discussions=[],
+            list_notice="🔒 查看用户过往发帖需要登录",
+        )
+        self.assertIn("酒神", cli_out)
+        self.assertIn("查看用户过往发帖需要登录", cli_out)
+        self.assertNotIn("暂无公开帖子", cli_out)
+
 
 if __name__ == "__main__":
     unittest.main()
