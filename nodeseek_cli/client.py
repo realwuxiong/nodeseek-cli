@@ -15,8 +15,10 @@ from typing import Any
 
 from nodeseek_cli.config import Config
 from nodeseek_cli.parsers import (
+    DRAND_CHAIN_HASH,
     AccountDashboard,
     CreditEntry,
+    LotteryInfo,
     MessageConversation,
     MessageThread,
     NotificationItem,
@@ -28,7 +30,9 @@ from nodeseek_cli.parsers import (
     UserComment,
     UserDiscussion,
     UserProfile,
+    apply_lottery_draw_data,
     build_account_dashboard,
+    drand_round_for_time_ms,
     extract_post_id,
     extract_user_from_html,
     normalize_category,
@@ -462,6 +466,100 @@ class NodeSeekClient:
         if status != 200:
             raise NodeSeekError(f"获取帖子失败（HTTP {status}）")
         return parse_post_html(body, post_id=post_id, page=page, base_url=self.config.base_url)
+
+    def fetch_lottery_floor_data(self, post_id: int, reveal_time_ms: int) -> list[dict[str, Any]]:
+        """Fetch floor participation data used by NodeSeek /lucky official draw."""
+        url = (
+            f"{self.config.base_url}/api/content/floor-data"
+            f"?postId={int(post_id)}&time={int(reveal_time_ms)}"
+        )
+        status, headers, body = self._request(
+            url,
+            method="GET",
+            headers=self._base_headers(
+                include_cookie=True,
+                extra={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{self.config.base_url}/lucky",
+                },
+            ),
+        )
+        if _is_cloudflare_challenge(status, headers, body):
+            raise CloudflareChallengeError("获取抽奖楼层数据触发了 Cloudflare 验证。")
+        if status != 200:
+            raise NodeSeekError(f"获取抽奖楼层数据失败（HTTP {status}）")
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise NodeSeekError(f"解析抽奖楼层数据失败: {exc}") from exc
+        if not isinstance(payload, dict) or not payload.get("success"):
+            msg = payload.get("message") if isinstance(payload, dict) else "未知错误"
+            raise NodeSeekError(f"获取抽奖楼层数据失败: {msg}")
+        data = payload.get("data")
+        return data if isinstance(data, list) else []
+
+    def fetch_drand_randomness(self, reveal_time_ms: int) -> str:
+        """Fetch public drand beacon randomness for the reveal timestamp (matches lucky.js)."""
+        round_num = drand_round_for_time_ms(reveal_time_ms)
+        if round_num <= 0:
+            raise NodeSeekError("开奖时间早于 drand 创世时间，无法计算开奖结果。")
+        endpoints = (
+            f"https://api.drand.sh/{DRAND_CHAIN_HASH}/public/{round_num}",
+            f"https://drand.cloudflare.com/{DRAND_CHAIN_HASH}/public/{round_num}",
+        )
+        last_err: Exception | None = None
+        for url in endpoints:
+            try:
+                status, _, body = self._request(
+                    url,
+                    method="GET",
+                    headers={
+                        "User-Agent": self.config.effective_user_agent(),
+                        "Accept": "application/json",
+                        "Accept-Encoding": "gzip",
+                    },
+                )
+                if status != 200:
+                    last_err = NodeSeekError(f"drand 返回 HTTP {status}")
+                    continue
+                payload = json.loads(body)
+                rand = payload.get("randomness") if isinstance(payload, dict) else None
+                if isinstance(rand, str) and rand:
+                    return rand
+                last_err = NodeSeekError("drand 响应缺少 randomness 字段")
+            except (NodeSeekError, json.JSONDecodeError) as exc:
+                last_err = exc
+        raise NodeSeekError(f"获取 drand 开奖随机数失败: {last_err}")
+
+    def resolve_lottery_status(
+        self,
+        lottery: LotteryInfo,
+        *,
+        my_uid: int | None = None,
+        now_ms: int | None = None,
+    ) -> LotteryInfo:
+        """Populate participation counts, my participation status, and (if revealed) winners."""
+        lottery.status_error = ""
+        try:
+            floor_data = self.fetch_lottery_floor_data(lottery.post_id, lottery.reveal_time_ms)
+        except NodeSeekError as exc:
+            lottery.status_error = str(exc)
+            return lottery
+
+        randomness: str | None = None
+        if lottery.is_revealed(now_ms=now_ms):
+            try:
+                randomness = self.fetch_drand_randomness(lottery.reveal_time_ms)
+            except NodeSeekError as exc:
+                lottery.status_error = str(exc)
+
+        apply_lottery_draw_data(
+            lottery,
+            floor_data,
+            randomness=randomness,
+            my_uid=my_uid,
+        )
+        return lottery
 
     def checkin(self, *, random_mode: bool = True) -> CheckinResult:
         cookie = self.config.effective_cookie()

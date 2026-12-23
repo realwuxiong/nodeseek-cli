@@ -2362,6 +2362,322 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
                 self.assertIn("推广", mid_plain)
                 self.assertIn("沙盒", mid_plain)
 
+    def test_only_op_and_floor_and_last_page_navigation(self) -> None:
+        import base64
+        import re
+
+        from nodeseek_cli.cli import build_parser
+        from nodeseek_cli.parsers import (
+            extract_post_id,
+            extract_post_target_floor,
+            parse_post_html,
+        )
+        from nodeseek_cli.ui import display_width, render_post_detail
+
+        # 1. URL / shorthand #floor extraction
+        self.assertEqual(extract_post_id("832584#88"), (832584, None))
+        self.assertEqual(extract_post_target_floor("832584#88"), 88)
+        self.assertEqual(extract_post_target_floor("https://www.nodeseek.com/post-832584-9#88"), 88)
+        self.assertIsNone(extract_post_target_floor("https://www.nodeseek.com/post-832584-9"))
+
+        # 2. parse_post_html decodes dict postData["op"] on page 2+ and tags OP floors reliably
+        cfg_obj = {
+            "postData": {
+                "postId": 832584,
+                "postPage": 2,
+                "postPageCount": 10,
+                "title": "长帖测试",
+                "op": {"uid": 9, "name": "酒神"},
+                "comments": [
+                    {"floorIndex": 11, "commentId": 101, "poster": {"uid": 42}},
+                    {"floorIndex": 12, "commentId": 102, "poster": {"uid": 9}},
+                ],
+            }
+        }
+        b64 = base64.b64encode(json.dumps(cfg_obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        html_p2 = (
+            f'<html><body><h1>长帖测试</h1>'
+            f'<script id="temp-script">const __config__ = JSON.parse(atob("{b64}"));</script>'
+            f'<div class="content-item"><a href="/space/42" class="author-name">路人甲</a>'
+            f'<a class="floor-link">#11</a><article class="post-content"><p>路人回复</p></article></div>'
+            f'<div class="content-item"><a href="/space/9" class="author-name">酒神</a>'
+            f'<a class="floor-link">#12</a><article class="post-content"><p>楼主补充说明</p></article></div>'
+            f'</body></html>'
+        )
+        d2 = parse_post_html(html_p2, post_id=832584, page=2)
+        self.assertEqual(d2.author, "酒神")
+        self.assertEqual(d2.author_id, 9)
+        self.assertEqual(d2.total_pages, 10)
+        self.assertFalse(d2.floors[0].is_op)
+        self.assertTrue(d2.floors[1].is_op)
+
+        # 3. CLI parser & render_post_detail only_op / target_floor
+        parser = build_parser()
+        ns = parser.parse_args(["post", "832584", "--only-op", "--last", "-f", "#88"])
+        self.assertTrue(ns.only_op)
+        self.assertTrue(ns.last)
+        self.assertEqual(ns.floor, "#88")
+
+        cli_op = render_post_detail(d2, only_op=True)
+        self.assertIn("楼主补充说明", cli_op)
+        self.assertNotIn("路人回复", cli_op)
+        self.assertIn("仅看楼主 (1/2 楼)", cli_op)
+
+        cli_fl = render_post_detail(d2, target_floor=11)
+        self.assertIn("[目标楼层]", cli_fl)
+        self.assertIn("路人回复", cli_fl)
+
+        # 4. TUI only-OP toggle, header buttons, TAB filtering, /floor, /last, /first, /op next
+        app = NodeSeekTUI(theme_override="light")
+        app._run_async = lambda _label, fn: fn()  # type: ignore[method-assign]
+        p1 = PostDetail(
+            post_id=832584,
+            page=1,
+            total_pages=10,
+            title="长帖测试",
+            author="酒神",
+            author_id=9,
+            category="daily",
+            link="https://www.nodeseek.com/post-832584-1",
+            floors=[
+                PostFloor(floor="#0", author="酒神", author_id=9, time_str="", content="主楼正文", is_op=True),
+                PostFloor(floor="#1", author="路人A", author_id=100, time_str="", content="沙发回复", is_op=False),
+                PostFloor(floor="#2", author="酒神", author_id=9, time_str="", content="楼主二楼补充", is_op=True),
+            ],
+        )
+        p3_no_op = PostDetail(
+            post_id=832584,
+            page=3,
+            total_pages=10,
+            title="长帖测试",
+            author="酒神",
+            author_id=9,
+            category="daily",
+            link="https://www.nodeseek.com/post-832584-3",
+            floors=[
+                PostFloor(floor="#21", author="路人B", author_id=101, time_str="", content="21楼回复", is_op=False),
+            ],
+        )
+        p9 = PostDetail(
+            post_id=832584,
+            page=9,
+            total_pages=10,
+            title="长帖测试",
+            author="酒神",
+            author_id=9,
+            category="daily",
+            link="https://www.nodeseek.com/post-832584-9",
+            floors=[
+                PostFloor(floor="#87", author="路人C", author_id=102, time_str="", content="87楼", is_op=False),
+                PostFloor(floor="#88", author="路人D", author_id=103, time_str="", content="88楼目标内容", is_op=False),
+            ],
+        )
+        p10 = PostDetail(
+            post_id=832584,
+            page=10,
+            total_pages=10,
+            title="长帖测试",
+            author="酒神",
+            author_id=9,
+            category="daily",
+            link="https://www.nodeseek.com/post-832584-10",
+            floors=[
+                PostFloor(floor="#91", author="路人E", author_id=104, time_str="", content="91楼", is_op=False),
+                PostFloor(floor="#92", author="酒神", author_id=9, time_str="", content="尾页最新楼", is_op=True),
+            ],
+        )
+        page_map = {1: p1, 2: d2, 3: p3_no_op, 9: p9, 10: p10}
+
+        app.view = "post"
+        app.current_post = p1
+
+        # Toggle /op on: hides #1, keeps #0 and #2, TAB cycles only OP floors (0 -> 2 -> 0)
+        app._handle_slash_command("/op")
+        self.assertTrue(app.post_only_op)
+        app._build_post_lines(100)
+        rendered_op = "\n".join(app.post_rendered_lines)
+        self.assertIn("主楼正文", rendered_op)
+        self.assertIn("楼主二楼补充", rendered_op)
+        self.assertNotIn("沙发回复", rendered_op)
+
+        app._handle_event("key", "TAB")
+        self.assertEqual(app.selected_floor_idx, 0)
+        app._handle_event("key", "TAB")
+        self.assertEqual(app.selected_floor_idx, 2)
+        app._handle_event("key", "TAB")
+        self.assertEqual(app.selected_floor_idx, 0)
+
+        # Header renders [✓只看楼主] + « ‹ 1/10 › » with exact width and all hit regions
+        app._hit_regions = []
+        hdr = app._render_header(100)
+        self.assertEqual(display_width(re.sub(r"\x1b\[[0-9;]*m", "", hdr[1])), 100)
+        actions = {r[3] for r in app._hit_regions}
+        self.assertTrue({"toggle_only_op", "page_first", "page_prev", "page_next", "page_last"}.issubset(actions))
+
+        # /op next scans forward to page with OP reply (skipping page 3 with no OP if needed)
+        with patch.object(app.client, "fetch_post", side_effect=lambda _pid, page=1: page_map[page]):
+            app.current_post = p3_no_op
+            app._handle_slash_command("/op prev")
+            self.assertEqual(app.current_post.page, 2)
+            self.assertTrue(app.post_only_op)
+
+            # /floor 88 jumps to page 9, turns off only_op so #88 is visible, and selects #88
+            app._handle_slash_command("/f 88")
+            self.assertEqual(app.current_post.page, 9)
+            self.assertFalse(app.post_only_op)
+            self.assertEqual(app.selected_floor_idx, 1)
+
+            # /last jumps to page 10 and scrolls to last floor (#92)
+            app._handle_slash_command("/last")
+            self.assertEqual(app.current_post.page, 10)
+            app._build_post_lines(100)
+            self.assertGreater(app.post_scroll, 0)
+
+            # /first jumps back to page 1
+            app._handle_slash_command("/first")
+            self.assertEqual(app.current_post.page, 1)
+
+    def test_lottery_parsing_prng_client_cli_and_tui_card(self) -> None:
+        import re
+
+        from nodeseek_cli.parsers import (
+            LotteryInfo,
+            apply_lottery_draw_data,
+            drand_round_for_time_ms,
+            extract_lotteries_from_floors,
+            extract_lotteries_from_text,
+        )
+        from nodeseek_cli.ui import display_width, render_post_detail
+
+        # 1. Extract official /lucky links from OP markdown/HTML only (ignore non-OP comments)
+        op_floor = PostFloor(
+            floor="#0",
+            author="Liiang",
+            author_id=80592,
+            time_str="",
+            content="今晚 8 点开奖 [开奖链接](/lucky?post=1150115&time=1798027200000&count=2&start=2&duplicate=false&mode=view)",
+            is_op=True,
+        )
+        other_floor = PostFloor(
+            floor="#1",
+            author="路人",
+            author_id=123,
+            time_str="",
+            content="https://www.nodeseek.com/lucky?post=999999&time=1798099999000&count=5&start=1&duplicate=true&mode=view",
+            is_op=False,
+        )
+        lts = extract_lotteries_from_floors([op_floor, other_floor], post_id=1150115)
+        self.assertEqual(len(lts), 1)
+        lt = lts[0]
+        self.assertEqual(lt.post_id, 1150115)
+        self.assertEqual(lt.reveal_time_ms, 1798027200000)
+        self.assertEqual(lt.count, 2)
+        self.assertEqual(lt.start_floor, 2)
+        self.assertFalse(lt.duplicate)
+
+        # Also handles HTML-escaped &amp; full URLs
+        lts2 = extract_lotteries_from_text(
+            "https://www.nodeseek.com/lucky?post=1150748&amp;time=1798078088000&amp;count=1&amp;start=3&amp;duplicate=true&amp;mode=view"
+        )
+        self.assertEqual(len(lts2), 1)
+        self.assertTrue(lts2[0].duplicate)
+        self.assertEqual(lts2[0].start_floor, 3)
+
+        # 2. Exact drand round and deterministic winner calculation + participation tracking
+        self.assertEqual(drand_round_for_time_ms(1798027200000), 6753205)
+        floor_rows = [
+            {"member_id": 80592, "member_name": "Liiang", "floor_id": 0},
+            {"member_id": 72074, "member_name": "MeEarly", "floor_id": 1},
+            {"member_id": 1001, "member_name": "Alice", "floor_id": 2},
+            {"member_id": 1001, "member_name": "Alice", "floor_id": 3},  # duplicate
+            {"member_id": 1002, "member_name": "Bob", "floor_id": 4},
+            {"member_id": 1003, "member_name": "Carol", "floor_id": 5},
+        ]
+        # Ongoing (before reveal): no randomness, tracks eligible users & early reply warning
+        lt_ongoing = LotteryInfo(
+            post_id=1150115,
+            reveal_time_ms=9_999_999_999_000,
+            count=2,
+            start_floor=2,
+            duplicate=False,
+        )
+        apply_lottery_draw_data(lt_ongoing, floor_rows, my_uid=72074)
+        self.assertTrue(lt_ongoing.status_loaded)
+        self.assertEqual(lt_ongoing.eligible_floors, 4)
+        self.assertEqual(lt_ongoing.eligible_users, 3)
+        self.assertEqual(lt_ongoing.my_floors, [])
+        self.assertEqual(lt_ongoing.my_early_floors, [1])
+        self.assertAlmostEqual(lt_ongoing.win_probability() or 0.0, 2 / 3 * 100.0, places=3)
+
+        # Revealed: exact winners with duplicate removal
+        lt_done = LotteryInfo(
+            post_id=1150115,
+            reveal_time_ms=1798027200000,
+            count=2,
+            start_floor=2,
+            duplicate=False,
+        )
+        apply_lottery_draw_data(
+            lt_done,
+            floor_rows,
+            randomness="8423ba333a81ad0290c68e10832ef9223a6099ae86b68bae3b0b6cf8a845b1c5",
+            my_uid=1002,
+        )
+        valid_w = lt_done.valid_winners()
+        self.assertEqual(len(valid_w), 2)
+        # No winner should be below start_floor or duplicate member_id
+        self.assertTrue(all(w.floor_id >= 2 for w in valid_w))
+        self.assertEqual(len({w.member_id for w in valid_w}), 2)
+        self.assertEqual(lt_done.my_won, any(w.member_id == 1002 for w in valid_w))
+
+        # 3. Client resolve_lottery_status skips drand when unrevealed, calls drand when revealed
+        cfg = Config()
+        client = NodeSeekClient(cfg)
+        with patch.object(client, "fetch_lottery_floor_data", return_value=floor_rows) as mock_fd, patch.object(
+            client, "fetch_drand_randomness", return_value="deadbeef" * 8
+        ) as mock_drand:
+            lt_u = LotteryInfo(post_id=1150115, reveal_time_ms=2_000_000_000_000, count=1, start_floor=2)
+            client.resolve_lottery_status(lt_u, my_uid=1001, now_ms=1_900_000_000_000)
+            mock_fd.assert_called_once()
+            mock_drand.assert_not_called()
+            self.assertEqual(lt_u.my_floors, [2, 3])
+
+            lt_r = LotteryInfo(post_id=1150115, reveal_time_ms=1_798_027_200_000, count=1, start_floor=2)
+            client.resolve_lottery_status(lt_r, my_uid=1001, now_ms=1_798_027_300_000)
+            mock_drand.assert_called_once()
+            self.assertEqual(len(lt_r.valid_winners()), 1)
+
+        # 4. CLI & TUI card rendering
+        detail = PostDetail(
+            post_id=1150115,
+            page=1,
+            total_pages=1,
+            title="【抽奖】测试",
+            author="Liiang",
+            author_id=80592,
+            category="daily",
+            link="https://www.nodeseek.com/post-1150115-1",
+            floors=[op_floor],
+            current_user=UserProfile(member_id=1002, username="Bob"),
+            lotteries=[lt_done],
+        )
+        cli_out = render_post_detail(detail)
+        self.assertIn("官方抽奖", cli_out)
+        self.assertIn("已开奖", cli_out)
+        self.assertIn("中奖名单", cli_out)
+
+        app = NodeSeekTUI(theme_override="light")
+        app.view = "post"
+        app.current_post = detail
+        app._build_post_lines(100)
+        tui_text = "\n".join(app.post_rendered_lines)
+        self.assertIn("官方抽奖", tui_text)
+        self.assertIn("中奖名单", tui_text)
+        # Every border line of the lottery box fits cleanly within width=100
+        for line in app.post_rendered_lines[:8]:
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            self.assertLessEqual(display_width(plain), 100)
+
 
 if __name__ == "__main__":
     unittest.main()

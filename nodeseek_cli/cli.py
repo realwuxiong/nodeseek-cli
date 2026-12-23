@@ -73,6 +73,7 @@ from nodeseek_cli.parsers import (
     PostSummary,
     category_short,
     extract_post_id,
+    extract_post_target_floor,
     floor_to_page,
     normalize_category,
     normalize_post_rank,
@@ -385,7 +386,27 @@ def cmd_post(args: argparse.Namespace) -> int:
         print("示例: nodeseek post 1  或  nodeseek post 1147531  或  nodeseek post https://www.nodeseek.com/post-1147531-1", file=sys.stderr)
         return 1
 
-    page = args.page if args.page is not None else (url_page or 1)
+    url_floor = extract_post_target_floor(args.target)
+    raw_floor = getattr(args, "floor", None)
+    target_floor: int | None = None
+    if raw_floor is not None:
+        cleaned_fl = str(raw_floor).strip().lstrip("#")
+        if not cleaned_fl.isdigit():
+            print(paint(f"错误: 无效的楼层号 '{raw_floor}'，请传入非负整数（如 0 或 88）。", Style.RED), file=sys.stderr)
+            return 1
+        target_floor = int(cleaned_fl)
+    elif url_floor is not None:
+        target_floor = url_floor
+
+    go_last = bool(getattr(args, "last", False))
+    only_op = bool(getattr(args, "only_op", False))
+
+    if args.page is not None:
+        page = max(1, int(args.page))
+    elif target_floor is not None:
+        page = floor_to_page(target_floor)
+    else:
+        page = url_page or 1
 
     if args.rss_only:
         summary = cached_summary
@@ -402,14 +423,36 @@ def cmd_post(args: argparse.Namespace) -> int:
             return 1
         detail = _post_detail_from_summary(summary)
         if args.json:
-            print(json.dumps(detail.to_dict(), ensure_ascii=False, indent=2))
+            out = detail.to_dict()
+            if only_op:
+                out["only_op"] = True
+                out["floors"] = [fl for fl in out["floors"] if fl.get("is_op")]
+            print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
-            print(render_post_detail(detail, show_comments=not args.no_comments))
+            print(
+                render_post_detail(
+                    detail,
+                    show_comments=not args.no_comments,
+                    only_op=only_op,
+                    target_floor=target_floor,
+                )
+            )
         return 0
 
     fallback_note: str | None = None
     try:
         detail = client.fetch_post(post_id, page=page)
+        first_page_lotteries = list(detail.lotteries)
+        if go_last and detail.total_pages > detail.page:
+            detail = client.fetch_post(post_id, page=detail.total_pages)
+        elif target_floor is not None and detail.page > detail.total_pages:
+            detail = client.fetch_post(post_id, page=detail.total_pages)
+        if not detail.lotteries and first_page_lotteries:
+            detail.lotteries = first_page_lotteries
+        if detail.lotteries:
+            my_uid = detail.current_user.member_id if detail.current_user is not None else None
+            for lt in detail.lotteries:
+                client.resolve_lottery_status(lt, my_uid=my_uid)
     except (CloudflareChallengeError, AuthRequiredError) as exc:
         summary = cached_summary
         if summary is None:
@@ -435,6 +478,11 @@ def cmd_post(args: argparse.Namespace) -> int:
 
     if args.json:
         out = detail.to_dict()
+        if only_op:
+            out["only_op"] = True
+            out["floors"] = [fl for fl in out["floors"] if fl.get("is_op")]
+        if target_floor is not None:
+            out["target_floor"] = target_floor
         if fallback_note:
             out["note"] = fallback_note
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -478,6 +526,8 @@ def cmd_post(args: argparse.Namespace) -> int:
         render_post_detail(
             detail,
             show_comments=not args.no_comments,
+            only_op=only_op,
+            target_floor=target_floor,
             fallback_note=fallback_note,
             image_renderer=img_renderer,
         )
@@ -2348,8 +2398,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # post
     p_post = sub.add_parser("post", aliases=["show", "view", "read"], help="查看帖子详情与回复")
-    p_post.add_argument("target", help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接")
+    p_post.add_argument("target", help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接（支持 #楼层）")
     p_post.add_argument("-p", "--page", type=int, help="页码（默认第 1 页）")
+    p_post.add_argument("-f", "--floor", help="直达指定楼层所在页（如 88 或 #88）")
+    p_post.add_argument("--last", action="store_true", help="直达帖子最后一页")
+    p_post.add_argument("--only-op", "--op", dest="only_op", action="store_true", help="只看楼主发言")
     p_post.add_argument("--rss-only", action="store_true", help="仅查看 RSS 摘要，不请求主站页面")
     p_post.add_argument("--no-comments", action="store_true", help="只看主楼，隐藏回复")
     p_post.add_argument(

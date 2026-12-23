@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import html
 import json
+import math
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
@@ -235,16 +237,26 @@ def clean_text(text: str) -> str:
     return text.strip()
 
 
+def extract_post_target_floor(target: str) -> int | None:
+    """Extract target floor number from URL anchor or shorthand like 'post-123-2#15' or '123#15'."""
+    s = target.strip()
+    m = re.search(r"#(\d+)\s*$", s)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def extract_post_id(target: str) -> tuple[int | None, int | None]:
-    """Extract (post_id, page) from URL or numeric string."""
+    """Extract (post_id, page) from URL or numeric string (optionally with #floor suffix)."""
     s = target.strip()
     m = _POST_ID_RE.search(s)
     if m:
         pid = int(m.group(1))
         page = int(m.group(2)) if m.group(2) else None
         return pid, page
-    if s.isdigit():
-        return int(s), None
+    base = s.split("#", 1)[0].strip()
+    if base.isdigit():
+        return int(base), None
     return None, None
 
 
@@ -773,6 +785,358 @@ class PostFloor:
         return data
 
 
+DRAND_CHAIN_HASH = "8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce"
+DRAND_GENESIS_SEC = 1595431050
+DRAND_PERIOD_SEC = 30
+_LUCKY_LINK_RE = re.compile(
+    r"""(?:https?://(?:www\.)?nodeseek\.com)?/lucky\?([^\s"'<>)\]]+)""",
+    re.I,
+)
+
+
+@dataclass
+class LotteryWinner:
+    member_id: int
+    member_name: str
+    floor_id: int
+    number: int = 0
+    available: bool = True
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LotteryInfo:
+    post_id: int
+    reveal_time_ms: int
+    count: int
+    start_floor: int = 1
+    duplicate: bool = False
+    url: str = ""
+    total_floors: int | None = None
+    eligible_floors: int | None = None
+    eligible_users: int | None = None
+    my_floors: list[int] = field(default_factory=list)
+    my_early_floors: list[int] = field(default_factory=list)
+    winners: list[LotteryWinner] = field(default_factory=list)
+    my_won: bool | None = None
+    status_loaded: bool = False
+    status_error: str = ""
+
+    def is_revealed(self, now_ms: int | None = None) -> bool:
+        cur = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        return cur > self.reveal_time_ms
+
+    def reveal_time_bjt(self) -> str:
+        try:
+            dt = datetime.fromtimestamp(self.reveal_time_ms / 1000.0, tz=timezone.utc).astimezone(_BJT_TZ)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return str(self.reveal_time_ms)
+
+    def countdown_text(self, now_ms: int | None = None) -> str:
+        cur = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        diff_sec = int((self.reveal_time_ms - cur) / 1000)
+        if diff_sec <= 0:
+            ago = abs(diff_sec)
+            if ago < 60:
+                return "刚刚开奖"
+            if ago < 3600:
+                return f"{ago // 60}分钟前开奖"
+            if ago < 86400:
+                return f"{ago // 3600}小时前开奖"
+            return f"{ago // 86400}天前开奖"
+        if diff_sec < 60:
+            return "即将开奖"
+        mins = diff_sec // 60
+        if mins < 60:
+            return f"距开奖 {mins}分"
+        hours, rem_m = divmod(mins, 60)
+        if hours < 24:
+            return f"距开奖 {hours}小时{rem_m}分" if rem_m else f"距开奖 {hours}小时"
+        days, rem_h = divmod(hours, 24)
+        return f"距开奖 {days}天{rem_h}小时" if rem_h else f"距开奖 {days}天"
+
+    def win_probability(self) -> float | None:
+        denom = self.eligible_floors if self.duplicate else self.eligible_users
+        if denom is None or denom <= 0 or self.count <= 0:
+            return None
+        return min(100.0, (self.count / denom) * 100.0)
+
+    def valid_winners(self) -> list[LotteryWinner]:
+        return [w for w in self.winners if w.available]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "post_id": self.post_id,
+            "reveal_time_ms": self.reveal_time_ms,
+            "reveal_time_bjt": self.reveal_time_bjt(),
+            "revealed": self.is_revealed(),
+            "count": self.count,
+            "start_floor": self.start_floor,
+            "duplicate": self.duplicate,
+            "url": self.url,
+            "total_floors": self.total_floors,
+            "eligible_floors": self.eligible_floors,
+            "eligible_users": self.eligible_users,
+            "my_floors": list(self.my_floors),
+            "my_early_floors": list(self.my_early_floors),
+            "winners": [w.to_dict() for w in self.winners],
+            "my_won": self.my_won,
+            "status_loaded": self.status_loaded,
+            "status_error": self.status_error,
+        }
+
+
+def extract_lotteries_from_text(
+    text: str,
+    *,
+    default_post_id: int | None = None,
+    base_url: str = "https://www.nodeseek.com",
+) -> list[LotteryInfo]:
+    """Extract NodeSeek official /lucky?... lottery specs from markdown/HTML text."""
+    if not text:
+        return []
+    unescaped = html.unescape(text)
+    found: list[LotteryInfo] = []
+    seen_keys: set[tuple[int, int, int, int, bool]] = set()
+    base = base_url.rstrip("/")
+
+    for m in _LUCKY_LINK_RE.finditer(unescaped):
+        raw_qs = m.group(1).rstrip(".,;!?`'\"）)]")
+        params = urllib.parse.parse_qs(raw_qs, keep_blank_values=False)
+        raw_post = (params.get("post") or [None])[0]
+        raw_time = (params.get("time") or [None])[0]
+        raw_count = (params.get("count") or [None])[0]
+        raw_start = (params.get("start") or ["1"])[0]
+        raw_dup = (params.get("duplicate") or ["false"])[0]
+
+        if not raw_time or not raw_count:
+            continue
+        try:
+            pid = int(raw_post) if raw_post is not None else (int(default_post_id) if default_post_id else 0)
+            reveal_ms = int(raw_time)
+            count = int(raw_count)
+            start_floor = int(raw_start) if raw_start is not None else 1
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0 or reveal_ms <= 0 or count <= 0 or start_floor < 0:
+            continue
+        # Handle seconds accidentally passed instead of milliseconds
+        if reveal_ms < 10_000_000_000:
+            reveal_ms *= 1000
+        duplicate = str(raw_dup).strip().lower() == "true"
+        key = (pid, reveal_ms, count, start_floor, duplicate)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        dup_str = "true" if duplicate else "false"
+        canonical_url = (
+            f"{base}/lucky?post={pid}&time={reveal_ms}&count={count}"
+            f"&start={start_floor}&duplicate={dup_str}&mode=view"
+        )
+        found.append(
+            LotteryInfo(
+                post_id=pid,
+                reveal_time_ms=reveal_ms,
+                count=count,
+                start_floor=start_floor,
+                duplicate=duplicate,
+                url=canonical_url,
+            )
+        )
+    return found
+
+
+def extract_lotteries_from_floors(
+    floors: list[PostFloor],
+    *,
+    post_id: int,
+    base_url: str = "https://www.nodeseek.com",
+) -> list[LotteryInfo]:
+    """Scan OP floors (preferring #0 main post) for official NodeSeek lottery links."""
+    out: list[LotteryInfo] = []
+    seen_keys: set[tuple[int, int, int, int, bool]] = set()
+    for fl in floors:
+        if not fl.is_op:
+            continue
+        blob = "\n".join(part for part in (fl.raw_markdown, fl.content) if part)
+        for info in extract_lotteries_from_text(blob, default_post_id=post_id, base_url=base_url):
+            key = (info.post_id, info.reveal_time_ms, info.count, info.start_floor, info.duplicate)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                out.append(info)
+    return out
+
+
+def drand_round_for_time_ms(reveal_time_ms: int) -> int:
+    """Compute drand round number matching NodeSeek lucky.js."""
+    return math.floor((reveal_time_ms / 1000.0 - DRAND_GENESIS_SEC) / DRAND_PERIOD_SEC)
+
+
+def _imul32(a: int, b: int) -> int:
+    return ((a & 0xFFFFFFFF) * (b & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def _cyrb128(seed: str) -> tuple[int, int, int, int]:
+    """Exact port of cyrb128 seed hash used in NodeSeek lucky.js."""
+    n = 1779033703
+    r = 3144134277
+    i = 1013904242
+    a = 2773480762
+    for ch in seed:
+        t = ord(ch)
+        n = (r ^ _imul32(n ^ t, 597399067)) & 0xFFFFFFFF
+        r = (i ^ _imul32(r ^ t, 2869860233)) & 0xFFFFFFFF
+        i = (a ^ _imul32(i ^ t, 951274213)) & 0xFFFFFFFF
+        a = (n ^ _imul32(a ^ t, 2716044179)) & 0xFFFFFFFF
+    n = _imul32(i ^ (n >> 18), 597399067)
+    r = _imul32(a ^ (r >> 22), 2869860233)
+    i = _imul32(n ^ (i >> 17), 951274213)
+    a = _imul32(r ^ (a >> 19), 2716044179)
+    return (
+        (n ^ r ^ i ^ a) & 0xFFFFFFFF,
+        (r ^ n) & 0xFFFFFFFF,
+        (i ^ n) & 0xFFFFFFFF,
+        (a ^ n) & 0xFFFFFFFF,
+    )
+
+
+def compute_lottery_order(randomness: str, length: int) -> list[int]:
+    """Exact port of sfc32 shuffle order used in NodeSeek lucky.js."""
+    if length <= 0:
+        return []
+    n, r, i, a = _cyrb128(randomness)
+    vals: list[tuple[float, int]] = []
+    for idx in range(length):
+        e = (n + r) & 0xFFFFFFFF
+        n = (r ^ (r >> 9)) & 0xFFFFFFFF
+        r = (i + ((i << 3) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        i_rot = ((i << 21) | (i >> 11)) & 0xFFFFFFFF
+        a = (a + 1) & 0xFFFFFFFF
+        e = (e + a) & 0xFFFFFFFF
+        i = (i_rot + e) & 0xFFFFFFFF
+        vals.append((e / 4294967296.0, idx))
+    vals.sort(key=lambda pair: pair[0])
+    return [idx for _, idx in vals]
+
+
+def apply_lottery_draw_data(
+    lottery: LotteryInfo,
+    floor_data: list[dict[str, Any]],
+    *,
+    randomness: str | None = None,
+    my_uid: int | None = None,
+) -> LotteryInfo:
+    """Populate participation stats and (when randomness is given) exact winners matching lucky.js."""
+    rows: list[dict[str, Any]] = []
+    for raw in floor_data:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            mid = int(raw.get("member_id", 0))
+            fid = int(raw.get("floor_id", 0))
+        except (TypeError, ValueError):
+            continue
+        mname = str(raw.get("member_name") or "").strip() or f"UID:{mid}"
+        rows.append({"member_id": mid, "member_name": mname, "floor_id": fid, "dup": False})
+
+    # Exact duplicate marking logic from lucky.js
+    seen_members: set[int] = set()
+    eligible_floors = 0
+    eligible_members: set[int] = set()
+    my_floors: list[int] = []
+    my_early_floors: list[int] = []
+
+    for idx, row in enumerate(rows):
+        fid = row["floor_id"]
+        mid = row["member_id"]
+        if fid >= lottery.start_floor:
+            eligible_floors += 1
+            eligible_members.add(mid)
+            if my_uid is not None and mid == my_uid:
+                my_floors.append(fid)
+        elif fid > 0 and my_uid is not None and mid == my_uid:
+            my_early_floors.append(fid)
+
+        if idx < lottery.start_floor:
+            row["dup"] = False
+            continue
+        if mid in seen_members:
+            row["dup"] = True
+        else:
+            row["dup"] = False
+            seen_members.add(mid)
+
+    lottery.total_floors = len(rows)
+    lottery.eligible_floors = eligible_floors
+    lottery.eligible_users = len(eligible_members)
+    lottery.my_floors = sorted(my_floors)
+    lottery.my_early_floors = sorted(my_early_floors)
+    lottery.status_loaded = True
+
+    if randomness and rows:
+        order = compute_lottery_order(randomness, len(rows))
+        remove_dup = not lottery.duplicate
+        picked: list[LotteryWinner] = []
+        valid_count = 0
+        for ridx in order:
+            if valid_count >= lottery.count:
+                break
+            row = rows[ridx]
+            if row["floor_id"] < lottery.start_floor:
+                picked.append(
+                    LotteryWinner(
+                        member_id=row["member_id"],
+                        member_name=row["member_name"],
+                        floor_id=row["floor_id"],
+                        available=False,
+                        reason="低于起始楼层",
+                    )
+                )
+            elif row["dup"] and remove_dup:
+                picked.append(
+                    LotteryWinner(
+                        member_id=row["member_id"],
+                        member_name=row["member_name"],
+                        floor_id=row["floor_id"],
+                        available=False,
+                        reason="重复",
+                    )
+                )
+            else:
+                valid_count += 1
+                picked.append(
+                    LotteryWinner(
+                        member_id=row["member_id"],
+                        member_name=row["member_name"],
+                        floor_id=row["floor_id"],
+                        available=True,
+                    )
+                )
+        picked.sort(key=lambda w: w.floor_id)
+        while picked and not picked[-1].available:
+            picked.pop()
+        num = 0
+        for w in picked:
+            if w.available:
+                num += 1
+                w.number = num
+            else:
+                w.number = 0
+        lottery.winners = picked
+        if my_uid is not None:
+            lottery.my_won = any(w.available and w.member_id == my_uid for w in picked)
+    elif randomness and not rows:
+        lottery.winners = []
+        if my_uid is not None:
+            lottery.my_won = False
+
+    return lottery
+
+
 @dataclass
 class PostDetail:
     post_id: int
@@ -790,6 +1154,7 @@ class PostDetail:
     source: str = "web"
     current_user: UserProfile | None = None
     author_id: int | None = None
+    lotteries: list[LotteryInfo] = field(default_factory=list)
 
     def all_images(self) -> list[PostImage]:
         out: list[PostImage] = []
@@ -798,7 +1163,7 @@ class PostDetail:
         return out
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "post_id": self.post_id,
             "page": self.page,
             "title": self.title,
@@ -813,6 +1178,9 @@ class PostDetail:
             "floors": [f.to_dict() for f in self.floors],
             "current_user": self.current_user.to_dict() if self.current_user else None,
         }
+        if self.lotteries:
+            data["lotteries"] = [lt.to_dict() for lt in self.lotteries]
+        return data
 
 
 def parse_rss_feed(xml_text: str) -> list[PostSummary]:
@@ -1914,7 +2282,36 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                 )
             )
 
-    op_author = floors[0].author if floors and page == 1 else str(post_data.get("op", "") or post_data.get("author", "") or "")
+    op_raw = post_data.get("op")
+    op_author_from_meta = ""
+    op_author_id: int | None = floors[0].author_id if floors and page == 1 else None
+    if isinstance(op_raw, dict):
+        op_author_from_meta = str(op_raw.get("name") or op_raw.get("username") or "").strip()
+        if op_author_id is None:
+            op_uid_raw = op_raw.get("uid") or op_raw.get("member_id")
+            if isinstance(op_uid_raw, int) and op_uid_raw > 0:
+                op_author_id = op_uid_raw
+            elif isinstance(op_uid_raw, str) and op_uid_raw.isdigit() and int(op_uid_raw) > 0:
+                op_author_id = int(op_uid_raw)
+    elif isinstance(op_raw, str):
+        op_author_from_meta = op_raw.strip()
+    if not op_author_from_meta:
+        op_author_from_meta = str(post_data.get("author", "") or "").strip()
+
+    op_author = floors[0].author if floors and page == 1 else op_author_from_meta
+    if not op_author:
+        op_author = op_author_from_meta
+
+    # Ensure OP replies on subsequent pages are reliably tagged even if HTML omits .is-poster
+    if op_author_id is not None or (op_author and op_author != "未知用户"):
+        for fl in floors:
+            if fl.is_op:
+                continue
+            if op_author_id is not None and fl.author_id == op_author_id:
+                fl.is_op = True
+            elif op_author and op_author != "未知用户" and fl.author == op_author:
+                fl.is_op = True
+
     pub_date = floors[0].time_str if floors and page == 1 else ""
     page_count_embedded = post_data.get("postPageCount")
     total_pages = max(
@@ -1929,11 +2326,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
     rank_val = normalize_post_rank(raw_rank) if raw_rank is not None else 0
     rank = rank_val if rank_val is not None else 0
 
-    op_author_id: int | None = floors[0].author_id if floors and page == 1 else None
-    if op_author_id is None and isinstance(post_data.get("op"), dict):
-        op_uid_raw = post_data["op"].get("uid") or post_data["op"].get("member_id")
-        if isinstance(op_uid_raw, int) and op_uid_raw > 0:
-            op_author_id = op_uid_raw
+    lotteries = extract_lotteries_from_floors(floors, post_id=post_id, base_url=base_url)
 
     return PostDetail(
         post_id=post_id,
@@ -1951,6 +2344,7 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
         source="web",
         current_user=current_user,
         author_id=op_author_id,
+        lotteries=lotteries,
     )
 
 

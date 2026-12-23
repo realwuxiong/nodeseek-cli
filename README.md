@@ -74,7 +74,11 @@ nodeseek
 | `/status` | 刷新并查看当前账号登录状态、等级与鸡腿 |
 | `/cat <分类>` | 切换板块（如 `/cat tech`、`/cat 交易`、`/cat all`） |
 | `/search [关键词]` | 调用官方 `/search` 全站搜索帖子（支持当前板块、排序与翻页；未登录回退本页筛选，留空清除） |
-| `/open <ID或编号> [页码]` | 直接打开指定帖子 ID |
+| `/open <ID或编号>[#楼层] [页码\|last]` | 直接打开指定帖子 ID（支持 `#楼层` 或 `last` 直达尾页） |
+| `/op [on\|off\|next\|prev]` | 只看楼主开关（`/op next` 自动向后查找下一处楼主回复，也可直接点顶部 `[只看楼主]`） |
+| `/floor <#楼层\|0\|last>` | 直达当前帖子指定楼层（如 `/f 88`、`/f #0`、`/f last`） |
+| `/last` / `/first` | 直达尾页（帖子页自动定位最新楼层）/ 直达第 1 页顶部 |
+| `/lottery` | 查看/刷新当前抽奖贴的开奖倒计时、参与人数、是否已参与及中奖名单 |
 | `/page <页码>` | 跳转到指定页（首页列表翻页 / 帖子评论翻页） |
 | `/next` / `/prev` | 下一页 / 上一页（首页列表或帖子评论均可） |
 | `/theme [light\|dark\|auto]` | 切换白底/黑底/自动检测主题 |
@@ -100,6 +104,9 @@ nodeseek
 nodeseek list -c 交易 -s           # 查看交易区帖子及摘要
 nodeseek search vps -c 交易        # 调用官方 /search 全站搜索交易区帖子（支持 -p 翻页与 --sort）
 nodeseek post 1147531 -p 1         # 查看帖子详情与评论
+nodeseek post 1147531 --only-op    # 只看楼主发言
+nodeseek post 1147531 --last       # 直达帖子最后一页
+nodeseek post 1147531 -f 88        # 直达 #88 楼所在页并高亮目标楼层
 nodeseek new -c tech -t "标题" "Markdown正文"  # 发布新帖子（支持 -f 文件.md / --editor / --rank 1）
 nodeseek edit 1147531 -e           # 用 $EDITOR 编辑自己的帖子（支持 -t 改标题 / -r 改权限 / --file）
 nodeseek edit 1147531 -f 2 "修改后的评论"  # 修改自己在 2 楼发表的评论（留空配合 -e 打开外部编辑器）

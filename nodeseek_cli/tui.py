@@ -74,6 +74,7 @@ from nodeseek_cli.parsers import (
     POSTABLE_CATEGORIES,
     POST_RANK_OPTIONS,
     AccountDashboard,
+    LotteryInfo,
     MessageConversation,
     MessageThread,
     NotificationItem,
@@ -87,6 +88,7 @@ from nodeseek_cli.parsers import (
     UserProfile,
     category_short,
     extract_post_id,
+    extract_post_target_floor,
     floor_to_page,
     format_count,
     format_relative_time,
@@ -96,7 +98,13 @@ from nodeseek_cli.parsers import (
     post_rank_label,
     sort_label,
 )
-from nodeseek_cli.ui import char_width, display_width, pad_display, truncate_display
+from nodeseek_cli.ui import (
+    char_width,
+    display_width,
+    format_lottery_my_status,
+    pad_display,
+    truncate_display,
+)
 from nodeseek_cli.updater import (
     UpdateError,
     UpdateInfo,
@@ -420,7 +428,12 @@ SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/cat", "/cat <分类>", "按板块筛选（如 /cat tech、/cat 交易、/cat all）", needs_arg=True, aliases=("/c",)),
     SlashCommand("/sort", "/sort [post|reply]", "切换排序：最新发布(post/新帖子) 或 最新更新(reply/新评论)", aliases=("/so",)),
     SlashCommand("/search", "/search [关键词]", "官方全站搜索帖子（支持当前板块、排序与翻页；留空清除）", needs_arg=True, aliases=("/s",)),
-    SlashCommand("/open", "/open <帖子ID> [页码]", "直接打开指定帖子 ID 或链接", needs_arg=True, aliases=("/o",)),
+    SlashCommand("/open", "/open <帖子ID[#楼层]> [页码|last]", "直接打开指定帖子 ID 或链接（支持 #楼层 或 last 尾页）", needs_arg=True, aliases=("/o",)),
+    SlashCommand("/op", "/op [on|off|next|prev]", "只看楼主开关（/op next 查找下一处楼主回复，帖子页也可点 [只看楼主]）", aliases=("/lz", "/onlyop", "/author")),
+    SlashCommand("/floor", "/floor <#楼层|0|last>", "直达当前帖指定楼层（如 /f 88、/f #0、/f last）", needs_arg=True, aliases=("/f", "/fl", "/goto", "/g")),
+    SlashCommand("/last", "/last", "直达最后一页（帖子页自动滚到最新楼层；列表/主页亦可直达尾页）", aliases=("/end", "/tail")),
+    SlashCommand("/first", "/first", "直达第 1 页顶部（帖子页回到 #0 主楼）", aliases=("/top",)),
+    SlashCommand("/lottery", "/lottery", "查看/刷新当前抽奖贴的开奖时间、参与人数、是否已参与及中奖名单", aliases=("/lucky", "/抽奖")),
     SlashCommand("/page", "/page <页码>", "跳转到指定页（首页列表翻页 / 帖子评论翻页）", needs_arg=True, aliases=("/p",)),
     SlashCommand("/next", "/next", "下一页（首页列表下一页 / 帖子评论下一页）", aliases=("/n",)),
     SlashCommand("/prev", "/prev", "上一页（首页列表上一页 / 帖子评论上一页）", aliases=("/pr",)),
@@ -795,6 +808,11 @@ class NodeSeekTUI:
         # Post detail view state
         self.current_post: PostDetail | None = None
         self.post_scroll: int = 0
+        self.post_only_op: bool = False
+        self._pending_scroll_to_last_floor: bool = False
+        self._op_scan_req_id: int = 0
+        self._post_lotteries_cache: dict[int, list[LotteryInfo]] = {}
+        self._lottery_req_id: int = 0
         self.post_rendered_lines: list[str] = []
         self.post_floor_line_starts: list[tuple[int, PostFloor]] = []
         self.post_line_floor_map: list[int] = []
@@ -1612,22 +1630,56 @@ class NodeSeekTUI:
 
         self._run_async("正在拉取账号信息与今日鸡腿收益...", task)
 
-    def open_post_async(self, post_id: int, page: int = 1, summary_fallback: PostSummary | None = None) -> None:
+    def open_post_async(
+        self,
+        post_id: int,
+        page: int = 1,
+        summary_fallback: PostSummary | None = None,
+        *,
+        go_last_page: bool = False,
+        scroll_to_last_floor: bool = False,
+    ) -> None:
+        with self._lock:
+            is_new_post = self.current_post is None or self.current_post.post_id != post_id
+            if is_new_post:
+                self.post_only_op = False
+            self._op_scan_req_id += 1
+            if scroll_to_last_floor:
+                self._pending_scroll_to_last_floor = True
+
         def task() -> None:
             try:
                 detail = self.client.fetch_post(post_id, page=page)
+                if go_last_page and detail.total_pages > detail.page:
+                    detail = self.client.fetch_post(post_id, page=detail.total_pages)
                 with self._lock:
+                    if detail.lotteries:
+                        cached_lts = self._post_lotteries_cache.get(detail.post_id)
+                        if cached_lts and len(cached_lts) == len(detail.lotteries):
+                            by_url = {lt.url: lt for lt in cached_lts if lt.status_loaded}
+                            merged: list[LotteryInfo] = []
+                            for lt in detail.lotteries:
+                                merged.append(by_url.get(lt.url, lt))
+                            detail.lotteries = merged
+                        self._post_lotteries_cache[detail.post_id] = list(detail.lotteries)
+                    elif detail.post_id in self._post_lotteries_cache:
+                        detail.lotteries = list(self._post_lotteries_cache[detail.post_id])
+
                     self.current_post = detail
                     self.view = "post"
                     self.post_scroll = 0
                     self.selected_floor_idx = -1
                     self.post_render_width = 0  # trigger re-wrap
                     target_floor = self._pending_target_floor
+                    target_found = False
                     if target_floor is not None:
                         floor_tag = f"#{target_floor}"
                         for fidx, fl in enumerate(detail.floors):
                             if fl.floor == floor_tag:
                                 self.selected_floor_idx = fidx
+                                target_found = True
+                                if self.post_only_op and not fl.is_op:
+                                    self.post_only_op = False
                                 break
                     if detail.current_user is not None:
                         self.login_status = LoginStatus(
@@ -1643,14 +1695,27 @@ class NodeSeekTUI:
                             state="expired",
                             message="Cookie 已失效或未登录",
                         )
-                    self.status_msg = (
-                        f"已打开 #{post_id}（第 {detail.page}/{detail.total_pages} 页，共 {len(detail.floors)} 条楼层"
-                        f"{f' · {len(detail.all_images())} 张图片' if detail.all_images() else ''}）"
-                    )
-                    self.status_level = "ok"
+                    op_note = ""
+                    if self.post_only_op:
+                        op_cnt = sum(1 for fl in detail.floors if fl.is_op)
+                        op_note = f" · 只看楼主({op_cnt}/{len(detail.floors)})"
+                    if target_floor is not None and not target_found:
+                        self.status_msg = (
+                            f"第 {detail.page}/{detail.total_pages} 页未找到 #{target_floor}"
+                            "（可能已被删除或尚未达到该楼层）"
+                        )
+                        self.status_level = "warn"
+                    else:
+                        self.status_msg = (
+                            f"已打开 #{post_id}（第 {detail.page}/{detail.total_pages} 页，共 {len(detail.floors)} 条楼层"
+                            f"{f' · {len(detail.all_images())} 张图片' if detail.all_images() else ''}{op_note}）"
+                        )
+                        self.status_level = "ok"
                     self._last_body_signature = None
                     self._dirty = True
                 self._prefetch_post_inline_images(detail)
+                if detail.lotteries:
+                    self._refresh_post_lotteries_async(detail, force=False)
             except (CloudflareChallengeError, AuthRequiredError) as exc:
                 if summary_fallback is not None:
                     detail = PostDetail(
@@ -1679,15 +1744,230 @@ class NodeSeekTUI:
                         self.post_scroll = 0
                         self.selected_floor_idx = -1
                         self.post_render_width = 0
+                        self._pending_target_floor = None
+                        self._pending_scroll_to_last_floor = False
                         self.status_msg = f"主站触发验证，仅显示 RSS 摘要（输入 /login 更新 Cookie 查看完整评论）"
                         self.status_level = "warn"
                         self._dirty = True
                 else:
+                    with self._lock:
+                        self._pending_target_floor = None
+                        self._pending_scroll_to_last_floor = False
                     self._set_status(str(exc), "warn")
             except NodeSeekError as exc:
+                with self._lock:
+                    self._pending_target_floor = None
+                    self._pending_scroll_to_last_floor = False
                 self._set_status(f"打开帖子失败: {exc}", "err")
 
-        self._run_async(f"正在加载帖子 #{post_id} 第 {page} 页...", task)
+        label = (
+            f"正在直达帖子 #{post_id} 尾页..."
+            if go_last_page
+            else f"正在加载帖子 #{post_id} 第 {page} 页..."
+        )
+        self._run_async(label, task)
+
+    def _set_post_only_op(self, enabled: bool | None = None) -> None:
+        if self.view != "post" or self.current_post is None:
+            self._set_status("请在帖子详情页使用 /op 开启或关闭「只看楼主」", "warn")
+            return
+        new_val = (not self.post_only_op) if enabled is None else bool(enabled)
+        self.post_only_op = new_val
+        self.post_scroll = 0
+        self.post_render_width = 0
+        self._last_body_signature = None
+        if new_val and 0 <= self.selected_floor_idx < len(self.current_post.floors):
+            if not self.current_post.floors[self.selected_floor_idx].is_op:
+                self.selected_floor_idx = -1
+        if new_val:
+            op_cnt = sum(1 for fl in self.current_post.floors if fl.is_op)
+            if op_cnt > 0:
+                self._set_status(
+                    f"已开启「只看楼主」（本页 {op_cnt}/{len(self.current_post.floors)} 条；/op next 找后续楼主发言，/op 关闭）",
+                    "ok",
+                )
+            else:
+                self._set_status(
+                    f"已开启「只看楼主」，本页暂无楼主发言（输入 /op next 自动查找后续页，或按 ←/→ 翻页）",
+                    "warn",
+                )
+        else:
+            self._set_status(f"已关闭「只看楼主」，恢复显示全部 {len(self.current_post.floors)} 条楼层", "info")
+
+    def find_op_page_async(self, direction: int = 1, max_scan_pages: int = 10) -> None:
+        """Scan subsequent/previous pages to jump directly to the next page containing an OP reply."""
+        if self.view != "post" or self.current_post is None:
+            self._set_status("请在帖子详情页使用 /op next 或 /op prev", "warn")
+            return
+        detail0 = self.current_post
+        step = 1 if direction >= 0 else -1
+        start_page = detail0.page + step
+        if start_page < 1 or start_page > detail0.total_pages:
+            edge = "最后一页" if step > 0 else "第 1 页"
+            self._set_status(f"当前已是{edge}（第 {detail0.page}/{detail0.total_pages} 页）", "info")
+            return
+
+        with self._lock:
+            self.post_only_op = True
+            self._op_scan_req_id += 1
+            req_id = self._op_scan_req_id
+
+        post_id = detail0.post_id
+        total_pages = detail0.total_pages
+
+        def task() -> None:
+            last_detail: PostDetail | None = None
+            found_detail: PostDetail | None = None
+            scanned = 0
+            cur_p = start_page
+            max_pages = total_pages
+            try:
+                while 1 <= cur_p <= max_pages and scanned < max_scan_pages:
+                    with self._lock:
+                        if req_id != self._op_scan_req_id:
+                            return
+                    d = self.client.fetch_post(post_id, page=cur_p)
+                    last_detail = d
+                    scanned += 1
+                    max_pages = max(max_pages, d.total_pages)
+                    if any(fl.is_op for fl in d.floors):
+                        found_detail = d
+                        break
+                    cur_p += step
+            except NodeSeekError as exc:
+                self._set_status(f"查找楼主发言失败: {exc}", "err")
+                return
+
+            target_detail = found_detail or last_detail
+            if target_detail is None:
+                return
+            with self._lock:
+                if req_id != self._op_scan_req_id:
+                    return
+                self.current_post = target_detail
+                self.view = "post"
+                self.post_only_op = True
+                self.post_scroll = 0
+                self.selected_floor_idx = -1
+                self.post_render_width = 0
+                self._last_body_signature = None
+                if found_detail is not None:
+                    op_cnt = sum(1 for fl in found_detail.floors if fl.is_op)
+                    self.status_msg = (
+                        f"已找到楼主发言：第 {found_detail.page}/{found_detail.total_pages} 页"
+                        f"（本页 {op_cnt} 条楼主楼层）"
+                    )
+                    self.status_level = "ok"
+                else:
+                    dir_cmd = "/op next" if step > 0 else "/op prev"
+                    more_hint = (
+                        f"；再输入 {dir_cmd} 可继续查找"
+                        if (step > 0 and target_detail.page < target_detail.total_pages)
+                        or (step < 0 and target_detail.page > 1)
+                        else "（已到帖子尽头）"
+                    )
+                    self.status_msg = (
+                        f"已连续扫描 {scanned} 页至第 {target_detail.page}/{target_detail.total_pages} 页，"
+                        f"暂未找到楼主发言{more_hint}"
+                    )
+                    self.status_level = "warn"
+                self._dirty = True
+            self._prefetch_post_inline_images(target_detail)
+
+        dir_txt = "向后" if step > 0 else "向前"
+        self._run_async(f"正在{dir_txt}查找楼主发言（最多扫描 {max_scan_pages} 页）...", task)
+
+    def jump_to_floor(self, floor_num: int) -> None:
+        """Jump directly to a specific floor number in the current post."""
+        if self.view != "post" or self.current_post is None:
+            self._set_status("请先打开一个帖子再使用 /floor <楼层号>", "warn")
+            return
+        d = self.current_post
+        if floor_num < 0:
+            self._set_status("楼层号必须为非负整数（如 /f 0 或 /f 88）", "warn")
+            return
+        target_tag = f"#{floor_num}"
+        # Fast path: floor already exists on the current page (e.g. #0 or pinned hot comment)
+        for fidx, fl in enumerate(d.floors):
+            if fl.floor == target_tag:
+                turned_off_op = False
+                if self.post_only_op and not fl.is_op:
+                    self.post_only_op = False
+                    turned_off_op = True
+                self.selected_floor_idx = fidx
+                self._pending_target_floor = floor_num
+                self.post_render_width = 0
+                self._last_body_signature = None
+                for line_start, sfl in self.post_floor_line_starts:
+                    if sfl is fl or sfl.floor == target_tag:
+                        self.post_scroll = max(0, line_start - 1)
+                        break
+                note = "（已自动关闭「只看楼主」以显示该楼层）" if turned_off_op else ""
+                self._set_status(f"已定位到 {target_tag} ({fl.author}){note}", "ok")
+                return
+
+        target_page = 1 if floor_num == 0 else min(floor_to_page(floor_num), max(1, d.total_pages))
+        if target_page == d.page:
+            self._set_status(
+                f"当前第 {d.page}/{d.total_pages} 页未找到 {target_tag}（可能已被删除或尚未达到该楼层）",
+                "warn",
+            )
+            return
+        self._pending_target_floor = floor_num
+        self._pending_scroll_to_last_floor = False
+        self.open_post_async(d.post_id, page=target_page)
+
+    def _refresh_post_lotteries_async(
+        self,
+        detail: PostDetail,
+        *,
+        force: bool = False,
+        notify: bool = False,
+    ) -> None:
+        """Resolve lottery participation stats and winners in the background."""
+        lotteries = list(detail.lotteries)
+        if not lotteries:
+            return
+        if not force and all(lt.status_loaded and not lt.status_error for lt in lotteries):
+            if notify:
+                lt0 = lotteries[0]
+                logged_in = self.login_status.logged_in or (detail.current_user is not None)
+                my_txt, _ = format_lottery_my_status(lt0, logged_in=logged_in)
+                self._set_status(f"🎁 抽奖状态：{lt0.countdown_text()} · {my_txt}", "ok")
+            return
+
+        with self._lock:
+            self._lottery_req_id += 1
+            req_id = self._lottery_req_id
+            my_uid: int | None = None
+            if detail.current_user is not None and detail.current_user.member_id:
+                my_uid = detail.current_user.member_id
+            elif self.login_status.user is not None and self.login_status.user.member_id:
+                my_uid = self.login_status.user.member_id
+
+        post_id = detail.post_id
+
+        def worker() -> None:
+            for lt in lotteries:
+                self.client.resolve_lottery_status(lt, my_uid=my_uid)
+            with self._lock:
+                if req_id != self._lottery_req_id:
+                    return
+                self._post_lotteries_cache[post_id] = list(lotteries)
+                if self.current_post is not None and self.current_post.post_id == post_id:
+                    self.current_post.lotteries = list(lotteries)
+                    self.post_render_width = 0
+                    self._last_body_signature = None
+                    if notify:
+                        lt0 = lotteries[0]
+                        logged_in = my_uid is not None
+                        my_txt, my_lvl = format_lottery_my_status(lt0, logged_in=logged_in)
+                        lvl = "ok" if my_lvl in ("win", "ok") else ("warn" if my_lvl == "warn" else "info")
+                        self.status_msg = f"🎁 已刷新抽奖状态：{lt0.countdown_text()} · {my_txt}"
+                        self.status_level = lvl
+                    self._dirty = True
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def check_update_async(self, *, silent: bool = False) -> None:
         if silent:
@@ -1976,6 +2256,98 @@ class NodeSeekTUI:
             self._set_status("请先打开要编辑的帖子，再使用 /edit（或 /edit #楼层）。", "warn")
             return
         detail = self.current_post
+        def _render_lottery_box(lt: LotteryInfo, lt_idx: int, total_lts: int) -> None:
+            box_w = max(28, width - 4)
+            inner_w = box_w - 2
+            revealed = lt.is_revealed()
+            border_c = t.magenta if revealed else t.yellow
+            tag_prefix = f"🎁 官方抽奖 #{lt_idx + 1}" if total_lts > 1 else "🎁 官方抽奖"
+            state_txt = f"已开奖 · {lt.countdown_text()}" if revealed else f"进行中 · {lt.countdown_text()}"
+            top_title = truncate_display(f" {tag_prefix} ({state_txt}) ", max(10, inner_w - 2))
+            dash_n = max(1, inner_w - 1 - display_width(top_title))
+            add_line(f"  {border_c}╭─{BOLD}{top_title}{RESET}{border_c}{'─' * dash_n}╮{RESET}", -1)
+
+            def _box_row(plain_txt: str, styled_txt: str) -> None:
+                pw = display_width(plain_txt)
+                if pw > inner_w - 2:
+                    clipped = truncate_display(plain_txt, max(4, inner_w - 2))
+                    styled_out = f"{t.text}{clipped}{RESET}"
+                    pad_n = max(0, inner_w - 2 - display_width(clipped))
+                else:
+                    styled_out = styled_txt
+                    pad_n = max(0, inner_w - 2 - pw)
+                add_line(f"  {border_c}│{RESET} {styled_out}{' ' * pad_n} {border_c}│{RESET}", -1)
+
+            dup_txt = "允许重复" if lt.duplicate else "不可重复"
+            r1_plain = f"开奖: {lt.reveal_time_bjt()} (UTC+8)  奖品: {lt.count} 份  起始: #{lt.start_floor} 楼  规则: {dup_txt}"
+            r1_styled = (
+                f"{t.muted}开奖:{RESET} {t.accent}{lt.reveal_time_bjt()} (UTC+8){RESET}  "
+                f"{t.muted}奖品:{RESET} {BOLD}{t.text}{lt.count} 份{RESET}  "
+                f"{t.muted}起始:{RESET} {t.magenta}#{lt.start_floor} 楼{RESET}  "
+                f"{t.muted}规则:{RESET} {t.text}{dup_txt}{RESET}"
+            )
+            _box_row(r1_plain, r1_styled)
+
+            logged_in = self.login_status.logged_in or (detail.current_user is not None)
+            if lt.status_loaded:
+                my_txt, my_lvl = format_lottery_my_status(lt, logged_in=logged_in)
+                my_color = {
+                    "win": f"{t.green}{BOLD}",
+                    "ok": f"{t.green}{BOLD}",
+                    "warn": t.yellow,
+                    "muted": t.muted,
+                }.get(my_lvl, t.muted)
+                prob = lt.win_probability()
+                prob_txt = f" · 约 {prob:.1f}% 中奖" if (prob is not None and not revealed) else ""
+                u_cnt = lt.eligible_users or 0
+                f_cnt = lt.eligible_floors or 0
+                r2_plain = f"参与: {u_cnt} 人 ({f_cnt} 有效楼层{prob_txt})  我的状态: {my_txt}"
+                r2_styled = (
+                    f"{t.muted}参与:{RESET} {BOLD}{t.text}{u_cnt} 人{RESET} "
+                    f"{t.muted}({f_cnt} 有效楼层{prob_txt}){RESET}  "
+                    f"{t.muted}我的状态:{RESET} {my_color}{my_txt}{RESET}"
+                )
+                _box_row(r2_plain, r2_styled)
+
+                winners = lt.valid_winners()
+                if revealed and winners:
+                    w_tokens = [f"#{w.floor_id} {w.member_name}" for w in winners]
+                    prefix_lbl = "中奖名单: "
+                    cur_line = prefix_lbl
+                    line_cap = max(12, inner_w - 2)
+                    winner_lines: list[str] = []
+                    for tok in w_tokens:
+                        sep = "" if cur_line in (prefix_lbl, "          ") else ", "
+                        if display_width(cur_line + sep + tok) > line_cap and cur_line.strip() not in ("", "中奖名单:"):
+                            winner_lines.append(cur_line)
+                            cur_line = "          " + tok
+                        else:
+                            cur_line += sep + tok
+                    if cur_line.strip():
+                        winner_lines.append(cur_line)
+                    for wl in winner_lines:
+                        if wl.startswith(prefix_lbl):
+                            rest = wl[len(prefix_lbl):]
+                            _box_row(wl, f"{t.muted}{prefix_lbl}{RESET}{t.green}{BOLD}{rest}{RESET}")
+                        else:
+                            _box_row(wl, f"{t.green}{BOLD}{wl}{RESET}")
+                elif revealed and not lt.status_error:
+                    _box_row("中奖名单: （无有效中奖楼层）", f"{t.muted}中奖名单: （无有效中奖楼层）{RESET}")
+            elif not lt.status_error:
+                load_txt = "◌ 正在获取参与人数、参与状态与开奖结果...（输入 /lottery 可手动刷新）"
+                _box_row(load_txt, f"{t.muted}{load_txt}{RESET}")
+
+            if lt.status_error:
+                err_txt = f"提示: {lt.status_error}（输入 /lottery 重试）"
+                _box_row(err_txt, f"{t.yellow}{err_txt}{RESET}")
+
+            add_line(f"  {border_c}╰{'─' * inner_w}╯{RESET}", -1)
+
+        if detail.lotteries:
+            for lt_idx, lt in enumerate(detail.lotteries):
+                _render_lottery_box(lt, lt_idx, len(detail.lotteries))
+            add_line("", -1)
+
         if not detail.floors:
             self._set_status("当前帖子暂无可编辑内容。", "warn")
             return
@@ -2160,6 +2532,98 @@ class NodeSeekTUI:
             self._set_status("请先打开帖子，再使用 /like（或 /like #楼层；查额度用 /like quota）。", "warn")
             return
         detail = self.current_post
+        def _render_lottery_box(lt: LotteryInfo, lt_idx: int, total_lts: int) -> None:
+            box_w = max(28, width - 4)
+            inner_w = box_w - 2
+            revealed = lt.is_revealed()
+            border_c = t.magenta if revealed else t.yellow
+            tag_prefix = f"🎁 官方抽奖 #{lt_idx + 1}" if total_lts > 1 else "🎁 官方抽奖"
+            state_txt = f"已开奖 · {lt.countdown_text()}" if revealed else f"进行中 · {lt.countdown_text()}"
+            top_title = truncate_display(f" {tag_prefix} ({state_txt}) ", max(10, inner_w - 2))
+            dash_n = max(1, inner_w - 1 - display_width(top_title))
+            add_line(f"  {border_c}╭─{BOLD}{top_title}{RESET}{border_c}{'─' * dash_n}╮{RESET}", -1)
+
+            def _box_row(plain_txt: str, styled_txt: str) -> None:
+                pw = display_width(plain_txt)
+                if pw > inner_w - 2:
+                    clipped = truncate_display(plain_txt, max(4, inner_w - 2))
+                    styled_out = f"{t.text}{clipped}{RESET}"
+                    pad_n = max(0, inner_w - 2 - display_width(clipped))
+                else:
+                    styled_out = styled_txt
+                    pad_n = max(0, inner_w - 2 - pw)
+                add_line(f"  {border_c}│{RESET} {styled_out}{' ' * pad_n} {border_c}│{RESET}", -1)
+
+            dup_txt = "允许重复" if lt.duplicate else "不可重复"
+            r1_plain = f"开奖: {lt.reveal_time_bjt()} (UTC+8)  奖品: {lt.count} 份  起始: #{lt.start_floor} 楼  规则: {dup_txt}"
+            r1_styled = (
+                f"{t.muted}开奖:{RESET} {t.accent}{lt.reveal_time_bjt()} (UTC+8){RESET}  "
+                f"{t.muted}奖品:{RESET} {BOLD}{t.text}{lt.count} 份{RESET}  "
+                f"{t.muted}起始:{RESET} {t.magenta}#{lt.start_floor} 楼{RESET}  "
+                f"{t.muted}规则:{RESET} {t.text}{dup_txt}{RESET}"
+            )
+            _box_row(r1_plain, r1_styled)
+
+            logged_in = self.login_status.logged_in or (detail.current_user is not None)
+            if lt.status_loaded:
+                my_txt, my_lvl = format_lottery_my_status(lt, logged_in=logged_in)
+                my_color = {
+                    "win": f"{t.green}{BOLD}",
+                    "ok": f"{t.green}{BOLD}",
+                    "warn": t.yellow,
+                    "muted": t.muted,
+                }.get(my_lvl, t.muted)
+                prob = lt.win_probability()
+                prob_txt = f" · 约 {prob:.1f}% 中奖" if (prob is not None and not revealed) else ""
+                u_cnt = lt.eligible_users or 0
+                f_cnt = lt.eligible_floors or 0
+                r2_plain = f"参与: {u_cnt} 人 ({f_cnt} 有效楼层{prob_txt})  我的状态: {my_txt}"
+                r2_styled = (
+                    f"{t.muted}参与:{RESET} {BOLD}{t.text}{u_cnt} 人{RESET} "
+                    f"{t.muted}({f_cnt} 有效楼层{prob_txt}){RESET}  "
+                    f"{t.muted}我的状态:{RESET} {my_color}{my_txt}{RESET}"
+                )
+                _box_row(r2_plain, r2_styled)
+
+                winners = lt.valid_winners()
+                if revealed and winners:
+                    w_tokens = [f"#{w.floor_id} {w.member_name}" for w in winners]
+                    prefix_lbl = "中奖名单: "
+                    cur_line = prefix_lbl
+                    line_cap = max(12, inner_w - 2)
+                    winner_lines: list[str] = []
+                    for tok in w_tokens:
+                        sep = "" if cur_line in (prefix_lbl, "          ") else ", "
+                        if display_width(cur_line + sep + tok) > line_cap and cur_line.strip() not in ("", "中奖名单:"):
+                            winner_lines.append(cur_line)
+                            cur_line = "          " + tok
+                        else:
+                            cur_line += sep + tok
+                    if cur_line.strip():
+                        winner_lines.append(cur_line)
+                    for wl in winner_lines:
+                        if wl.startswith(prefix_lbl):
+                            rest = wl[len(prefix_lbl):]
+                            _box_row(wl, f"{t.muted}{prefix_lbl}{RESET}{t.green}{BOLD}{rest}{RESET}")
+                        else:
+                            _box_row(wl, f"{t.green}{BOLD}{wl}{RESET}")
+                elif revealed and not lt.status_error:
+                    _box_row("中奖名单: （无有效中奖楼层）", f"{t.muted}中奖名单: （无有效中奖楼层）{RESET}")
+            elif not lt.status_error:
+                load_txt = "◌ 正在获取参与人数、参与状态与开奖结果...（输入 /lottery 可手动刷新）"
+                _box_row(load_txt, f"{t.muted}{load_txt}{RESET}")
+
+            if lt.status_error:
+                err_txt = f"提示: {lt.status_error}（输入 /lottery 重试）"
+                _box_row(err_txt, f"{t.yellow}{err_txt}{RESET}")
+
+            add_line(f"  {border_c}╰{'─' * inner_w}╯{RESET}", -1)
+
+        if detail.lotteries:
+            for lt_idx, lt in enumerate(detail.lotteries):
+                _render_lottery_box(lt, lt_idx, len(detail.lotteries))
+            add_line("", -1)
+
         if not detail.floors:
             self._set_status("当前帖子暂无可投喂的楼层。", "warn")
             return
@@ -2504,6 +2968,10 @@ class NodeSeekTUI:
                     try:
                         detail = self.client.fetch_post(post_id, page=target_page)
                         with self._lock:
+                            if detail.lotteries:
+                                self._post_lotteries_cache[post_id] = list(detail.lotteries)
+                            elif post_id in self._post_lotteries_cache:
+                                detail.lotteries = list(self._post_lotteries_cache[post_id])
                             self.current_post = detail
                             self.post_render_width = 0
                             # Scroll to bottom so user immediately sees the new comment
@@ -2512,6 +2980,8 @@ class NodeSeekTUI:
                             self.status_msg = f"评论发布成功！已刷新至第 {detail.page}/{detail.total_pages} 页"
                             self.status_level = "ok"
                             self._dirty = True
+                        if detail.lotteries:
+                            self._refresh_post_lotteries_async(detail, force=True)
                     except NodeSeekError:
                         pass
                 elif res.status == "unauthorized":
@@ -3140,17 +3610,34 @@ class NodeSeekTUI:
 
         if cmd in ("/open", "/o"):
             if not arg:
-                self._set_status("用法: /open <帖子ID或列表编号> [页码]", "warn")
+                self._set_status("用法: /open <帖子ID或列表编号>[#楼层] [页码|last]", "warn")
                 return
             toks = arg.split()
             target = toks[0]
-            page_override = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else None
-            # Check list index first if small number
+            target_floor = extract_post_target_floor(target)
+            page_override: int | None = None
+            go_last = False
+            if len(toks) > 1:
+                extra = toks[1].strip().lower()
+                if extra in ("last", "end", "tail", "尾", "尾页"):
+                    go_last = True
+                elif extra.startswith("#") and extra[1:].isdigit():
+                    target_floor = int(extra[1:])
+                elif extra.isdigit():
+                    page_override = int(extra)
+            # Check list index first if small number (without #floor)
             if target.isdigit() and 1 <= int(target) <= len(self.posts):
                 p = self.posts[int(target) - 1]
                 self._post_return_view = "list"
-                self._pending_target_floor = None
-                self.open_post_async(p.post_id, page=page_override or 1, summary_fallback=p)
+                self._pending_target_floor = target_floor
+                open_page = page_override or (floor_to_page(target_floor) if target_floor is not None else 1)
+                self.open_post_async(
+                    p.post_id,
+                    page=open_page,
+                    summary_fallback=p,
+                    go_last_page=go_last,
+                    scroll_to_last_floor=go_last,
+                )
                 return
             pid, url_page = extract_post_id(target)
             if pid is None:
@@ -3158,8 +3645,146 @@ class NodeSeekTUI:
                 return
             fallback = next((p for p in self.all_posts if p.post_id == pid), None)
             self._post_return_view = "list"
-            self._pending_target_floor = None
-            self.open_post_async(pid, page=page_override or url_page or 1, summary_fallback=fallback)
+            self._pending_target_floor = target_floor
+            open_page = (
+                page_override
+                or (floor_to_page(target_floor) if target_floor is not None else None)
+                or url_page
+                or 1
+            )
+            self.open_post_async(
+                pid,
+                page=open_page,
+                summary_fallback=fallback,
+                go_last_page=go_last,
+                scroll_to_last_floor=go_last,
+            )
+            return
+
+        if cmd in ("/op", "/lz", "/onlyop", "/author"):
+            low = arg.lower().strip()
+            if not low:
+                self._set_post_only_op(None)
+            elif low in ("on", "1", "true", "yes", "开", "开启"):
+                self._set_post_only_op(True)
+            elif low in ("off", "0", "false", "no", "关", "关闭", "all", "全部"):
+                self._set_post_only_op(False)
+            elif low in ("next", "n", "下", "下一页"):
+                self.find_op_page_async(direction=1)
+            elif low in ("prev", "p", "pr", "上", "上一页"):
+                self.find_op_page_async(direction=-1)
+            else:
+                self._set_status("用法: /op [on|off|next|prev]（无参数直接切换只看楼主）", "warn")
+            return
+
+        if cmd in ("/floor", "/f", "/fl", "/goto", "/g"):
+            raw = arg.strip()
+            if not raw:
+                self._set_status("用法: /floor <#楼层|0|last>（如 /f 88、/f #0、/f last）", "warn")
+                return
+            low = raw.lower()
+            if low in ("last", "end", "tail", "尾", "尾页", "最新"):
+                self._handle_slash_command("/last")
+                return
+            if low in ("first", "top", "op", "主楼", "楼主"):
+                self.jump_to_floor(0)
+                return
+            cleaned = raw.lstrip("#").rstrip("楼fF").strip()
+            if not cleaned.isdigit():
+                self._set_status(f"无效楼层「{raw}」，请输入楼层数字（如 /f 88）或 /f last", "warn")
+                return
+            self.jump_to_floor(int(cleaned))
+            return
+
+        if cmd in ("/last", "/end", "/tail"):
+            if self.view == "post" and self.current_post is not None:
+                d = self.current_post
+                if d.page < d.total_pages:
+                    self._pending_target_floor = None
+                    self.open_post_async(d.post_id, page=d.total_pages, scroll_to_last_floor=True)
+                else:
+                    if self.post_floor_line_starts:
+                        self.post_scroll = max(0, self.post_floor_line_starts[-1][0] - 1)
+                        last_fl = self.post_floor_line_starts[-1][1]
+                        self._set_status(f"已在尾页（第 {d.page}/{d.total_pages} 页），已定位到 {last_fl.floor}", "ok")
+                    else:
+                        self.post_scroll = 999999
+                        self._set_status(f"已在尾页（第 {d.page}/{d.total_pages} 页）", "info")
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                self.open_user_space_async(
+                    uid=self.user_space_uid,
+                    username=self.user_space_name,
+                    tab=self.user_space_tab,
+                    page=max(1, self.user_space_total_pages),
+                    open_view=False,
+                )
+            else:
+                self.view = "list"
+                self.load_list_async(page=max(1, self.list_total_pages), reset_cursor=True)
+            return
+
+        if cmd in ("/first", "/top"):
+            if self.view == "post" and self.current_post is not None:
+                d = self.current_post
+                if d.page > 1:
+                    self._pending_target_floor = None
+                    self._pending_scroll_to_last_floor = False
+                    self.open_post_async(d.post_id, page=1)
+                else:
+                    self.post_scroll = 0
+                    self._set_status("已回到第 1 页顶部（#0 主楼）", "info")
+            elif self.view == "user_space" and self.user_space_uid is not None:
+                self.open_user_space_async(
+                    uid=self.user_space_uid,
+                    username=self.user_space_name,
+                    tab=self.user_space_tab,
+                    page=1,
+                    open_view=False,
+                )
+            else:
+                self.view = "list"
+                self.load_list_async(page=1, reset_cursor=True)
+            return
+
+        if cmd in ("/lottery", "/lucky", "/抽奖"):
+            if self.view != "post" or self.current_post is None:
+                self._set_status("请先打开一个帖子再使用 /lottery 查看或刷新抽奖状态", "warn")
+                return
+            d = self.current_post
+            if d.lotteries:
+                self.post_scroll = 0
+                self._set_status("正在刷新抽奖参与人数与开奖状态...", "info")
+                self._refresh_post_lotteries_async(d, force=True, notify=True)
+                return
+            if d.page > 1:
+                pid = d.post_id
+
+                def _probe_p1() -> None:
+                    try:
+                        p1 = self.client.fetch_post(pid, page=1)
+                    except NodeSeekError as exc:
+                        self._set_status(f"检查主楼抽奖链接失败: {exc}", "err")
+                        return
+                    if not p1.lotteries:
+                        self._set_status("当前帖子未检测到 NodeSeek 官方抽奖链接（/lucky?...）", "info")
+                        return
+                    with self._lock:
+                        self._post_lotteries_cache[pid] = list(p1.lotteries)
+                        if self.current_post is not None and self.current_post.post_id == pid:
+                            self.current_post.lotteries = list(p1.lotteries)
+                            self.post_scroll = 0
+                            self.post_render_width = 0
+                            self._last_body_signature = None
+                            self._dirty = True
+                            cur = self.current_post
+                        else:
+                            cur = None
+                    if cur is not None:
+                        self._refresh_post_lotteries_async(cur, force=True, notify=True)
+
+                self._run_async(f"正在检测帖子 #{pid} 主楼抽奖信息...", _probe_p1)
+                return
+            self._set_status("当前帖子未检测到 NodeSeek 官方抽奖链接（/lucky?...）", "info")
             return
 
         if cmd in ("/page", "/p"):
@@ -3325,9 +3950,11 @@ class NodeSeekTUI:
         body_clean = re.sub(r"^(?:@\S+\s+)?#\d+\s+", "", self.input_text)
         self.input_text = prefix + body_clean
         self.cursor_pos = len(self.input_text)
-        if scroll_to_floor and floor_idx < len(self.post_floor_line_starts):
-            line_start = self.post_floor_line_starts[floor_idx][0]
-            self.post_scroll = max(0, line_start - 1)
+        if scroll_to_floor:
+            for line_start, fl in self.post_floor_line_starts:
+                if fl is floor or fl.floor == floor.floor:
+                    self.post_scroll = max(0, line_start - 1)
+                    break
         self._set_status(f"已选中 {floor.floor} ({floor.author})，输入内容后回车即可回复（Esc 取消）", "info")
 
     def _effective_image_protocol(self) -> str:
@@ -3629,10 +4256,16 @@ class NodeSeekTUI:
                     self.cfg.sort_by = self.sort_by
                     save_config(self.cfg)
                     self.load_list_async(page=1, reset_cursor=True)
+                elif action == "toggle_only_op":
+                    self._set_post_only_op(None)
+                elif action == "page_first":
+                    self._handle_slash_command("/first")
                 elif action == "page_prev":
                     self._handle_slash_command("/prev")
                 elif action == "page_next":
                     self._handle_slash_command("/next")
+                elif action == "page_last":
+                    self._handle_slash_command("/last")
                 elif action == "list_item":
                     idx = int(data)
                     if 0 <= idx < len(self.posts):
@@ -4030,11 +4663,22 @@ class NodeSeekTUI:
             self._dirty = True
             return
 
-        # TAB in Post View: cycle through floors to quickly reply with "@author #floor "
+        # TAB in Post View: cycle through visible floors to quickly reply with "@author #floor "
         if key in ("TAB", "SHIFT_TAB") and self.view == "post" and self.current_post and self.current_post.floors:
-            n_floors = len(self.current_post.floors)
-            next_idx = (self.selected_floor_idx + 1) % n_floors if key == "TAB" else (self.selected_floor_idx - 1) % n_floors
-            self._select_post_floor(next_idx, scroll_to_floor=True)
+            visible_indices = [
+                i for i, fl in enumerate(self.current_post.floors)
+                if (not self.post_only_op) or fl.is_op
+            ]
+            if not visible_indices:
+                self._set_status("本页暂无楼主楼层可选（输入 /op 关闭只看楼主，或 /op next 查找下一页）", "warn")
+                self._dirty = True
+                return
+            if self.selected_floor_idx in visible_indices:
+                cur_pos = visible_indices.index(self.selected_floor_idx)
+                next_pos = (cur_pos + 1) % len(visible_indices) if key == "TAB" else (cur_pos - 1) % len(visible_indices)
+            else:
+                next_pos = 0 if key == "TAB" else len(visible_indices) - 1
+            self._select_post_floor(visible_indices[next_pos], scroll_to_floor=True)
             self._dirty = True
             return
 
@@ -4289,12 +4933,124 @@ class NodeSeekTUI:
             img_map.append(img)
             author_map.append(author_hit)
 
+        def _render_lottery_box(lt: LotteryInfo, lt_idx: int, total_lts: int) -> None:
+            box_w = max(28, width - 4)
+            inner_w = box_w - 2
+            revealed = lt.is_revealed()
+            border_c = t.magenta if revealed else t.yellow
+            tag_prefix = f"🎁 官方抽奖 #{lt_idx + 1}" if total_lts > 1 else "🎁 官方抽奖"
+            state_txt = f"已开奖 · {lt.countdown_text()}" if revealed else f"进行中 · {lt.countdown_text()}"
+            top_title = truncate_display(f" {tag_prefix} ({state_txt}) ", max(10, inner_w - 2))
+            dash_n = max(1, inner_w - 1 - display_width(top_title))
+            add_line(f"  {border_c}╭─{BOLD}{top_title}{RESET}{border_c}{'─' * dash_n}╮{RESET}", -1)
+
+            def _box_row(plain_txt: str, styled_txt: str) -> None:
+                pw = display_width(plain_txt)
+                if pw > inner_w - 2:
+                    clipped = truncate_display(plain_txt, max(4, inner_w - 2))
+                    styled_out = f"{t.text}{clipped}{RESET}"
+                    pad_n = max(0, inner_w - 2 - display_width(clipped))
+                else:
+                    styled_out = styled_txt
+                    pad_n = max(0, inner_w - 2 - pw)
+                add_line(f"  {border_c}│{RESET} {styled_out}{' ' * pad_n} {border_c}│{RESET}", -1)
+
+            dup_txt = "允许重复" if lt.duplicate else "不可重复"
+            r1_plain = f"开奖: {lt.reveal_time_bjt()} (UTC+8)  奖品: {lt.count} 份  起始: #{lt.start_floor} 楼  规则: {dup_txt}"
+            r1_styled = (
+                f"{t.muted}开奖:{RESET} {t.accent}{lt.reveal_time_bjt()} (UTC+8){RESET}  "
+                f"{t.muted}奖品:{RESET} {BOLD}{t.text}{lt.count} 份{RESET}  "
+                f"{t.muted}起始:{RESET} {t.magenta}#{lt.start_floor} 楼{RESET}  "
+                f"{t.muted}规则:{RESET} {t.text}{dup_txt}{RESET}"
+            )
+            _box_row(r1_plain, r1_styled)
+
+            logged_in = self.login_status.logged_in or (detail.current_user is not None)
+            if lt.status_loaded:
+                my_txt, my_lvl = format_lottery_my_status(lt, logged_in=logged_in)
+                my_color = {
+                    "win": f"{t.green}{BOLD}",
+                    "ok": f"{t.green}{BOLD}",
+                    "warn": t.yellow,
+                    "muted": t.muted,
+                }.get(my_lvl, t.muted)
+                prob = lt.win_probability()
+                prob_txt = f" · 约 {prob:.1f}% 中奖" if (prob is not None and not revealed) else ""
+                u_cnt = lt.eligible_users or 0
+                f_cnt = lt.eligible_floors or 0
+                r2_plain = f"参与: {u_cnt} 人 ({f_cnt} 有效楼层{prob_txt})  我的状态: {my_txt}"
+                r2_styled = (
+                    f"{t.muted}参与:{RESET} {BOLD}{t.text}{u_cnt} 人{RESET} "
+                    f"{t.muted}({f_cnt} 有效楼层{prob_txt}){RESET}  "
+                    f"{t.muted}我的状态:{RESET} {my_color}{my_txt}{RESET}"
+                )
+                _box_row(r2_plain, r2_styled)
+
+                winners = lt.valid_winners()
+                if revealed and winners:
+                    w_tokens = [f"#{w.floor_id} {w.member_name}" for w in winners]
+                    prefix_lbl = "中奖名单: "
+                    cur_line = prefix_lbl
+                    line_cap = max(12, inner_w - 2)
+                    winner_lines: list[str] = []
+                    for tok in w_tokens:
+                        sep = "" if cur_line in (prefix_lbl, "          ") else ", "
+                        if display_width(cur_line + sep + tok) > line_cap and cur_line.strip() not in ("", "中奖名单:"):
+                            winner_lines.append(cur_line)
+                            cur_line = "          " + tok
+                        else:
+                            cur_line += sep + tok
+                    if cur_line.strip():
+                        winner_lines.append(cur_line)
+                    for wl in winner_lines:
+                        if wl.startswith(prefix_lbl):
+                            rest = wl[len(prefix_lbl):]
+                            _box_row(wl, f"{t.muted}{prefix_lbl}{RESET}{t.green}{BOLD}{rest}{RESET}")
+                        else:
+                            _box_row(wl, f"{t.green}{BOLD}{wl}{RESET}")
+                elif revealed and not lt.status_error:
+                    _box_row("中奖名单: （无有效中奖楼层）", f"{t.muted}中奖名单: （无有效中奖楼层）{RESET}")
+            elif not lt.status_error:
+                load_txt = "◌ 正在获取参与人数、参与状态与开奖结果...（输入 /lottery 可手动刷新）"
+                _box_row(load_txt, f"{t.muted}{load_txt}{RESET}")
+
+            if lt.status_error:
+                err_txt = f"提示: {lt.status_error}（输入 /lottery 重试）"
+                _box_row(err_txt, f"{t.yellow}{err_txt}{RESET}")
+
+            add_line(f"  {border_c}╰{'─' * inner_w}╯{RESET}", -1)
+
+        if detail.lotteries:
+            for lt_idx, lt in enumerate(detail.lotteries):
+                _render_lottery_box(lt, lt_idx, len(detail.lotteries))
+            add_line("", -1)
+
         if not detail.floors:
             add_line(f"  {t.yellow}（未能解析到正文内容）{RESET}", -1)
         else:
+            visible_floors = [
+                (idx, fl)
+                for idx, fl in enumerate(detail.floors)
+                if (not self.post_only_op) or fl.is_op
+            ]
+            if not visible_floors:
+                add_line("", -1)
+                add_line(
+                    f"  {t.yellow}{BOLD}当前第 {detail.page}/{detail.total_pages} 页暂无楼主发言{RESET}",
+                    -1,
+                )
+                add_line("", -1)
+                add_line(
+                    f"  {t.muted}· 输入 /op next 自动向后查找楼主回复，或 /op prev 向前查找{RESET}",
+                    -1,
+                )
+                add_line(
+                    f"  {t.muted}· 按 ←/→ 手动翻页，或输入 /op / 点击顶部 [✓只看楼主] 恢复显示全部楼层{RESET}",
+                    -1,
+                )
             img_hint = "[点击大图]" if proto != "none" else ""
-            for idx, floor in enumerate(detail.floors):
-                if idx > 0:
+            for vpos, (idx, floor) in enumerate(visible_floors):
+                if vpos > 0:
                     add_line(thin, -1)
                 floor_starts.append((len(lines), floor))
                 is_sel = idx == self.selected_floor_idx
@@ -4375,6 +5131,13 @@ class NodeSeekTUI:
                     self.post_scroll = max(0, line_start - 1)
                     break
             self._pending_target_floor = None
+            self._pending_scroll_to_last_floor = False
+        elif self._pending_scroll_to_last_floor:
+            if floor_starts:
+                self.post_scroll = max(0, floor_starts[-1][0] - 1)
+            else:
+                self.post_scroll = 999999
+            self._pending_scroll_to_last_floor = False
         if needs_prefetch:
             self._pending_inline_prefetch = detail
 
@@ -4682,31 +5445,66 @@ class NodeSeekTUI:
         elif self.view == "post" and self.current_post is not None:
             d = self.current_post
             cat_badge = f"[{category_short(d.category)}]" if d.category else ""
+            op_btn_plain = "[✓只看楼主]" if self.post_only_op else "[只看楼主]"
+            show_edge_pager = d.total_pages > 1 and inner_w >= 76
+            if d.total_pages > 1:
+                pager_txt = f" « ‹ {d.page}/{d.total_pages} › »" if show_edge_pager else f" ‹ {d.page}/{d.total_pages} ›"
+            else:
+                pager_txt = ""
             meta = f"楼主: {d.author} · {len(d.floors)} 楼"
             if d.views is not None:
-                meta += f" · {d.views} 浏览"
+                meta_full = f"{meta} · {d.views} 浏览"
+                if inner_w - display_width(meta_full) - display_width(op_btn_plain) - display_width(pager_txt) - 5 >= 14:
+                    meta = meta_full
             if d.locked:
                 meta += " · 已锁定"
-            pager_txt = f" ‹ {d.page}/{d.total_pages} ›" if d.total_pages > 1 else ""
-            right_plain_w = display_width(meta) + display_width(pager_txt)
+            right_plain_w = display_width(meta) + 1 + display_width(op_btn_plain) + display_width(pager_txt)
             title_avail = max(4, inner_w - right_plain_w - 4)
             clean_title = " ".join(f"{cat_badge} {d.title}".split())
             title_txt = truncate_display(clean_title, title_avail)
             pad = max(1, inner_w - 2 - display_width(title_txt) - right_plain_w)
-            pager_ansi = f" {t.accent}{BOLD}‹{RESET} {t.muted}{d.page}/{d.total_pages}{RESET} {t.accent}{BOLD}›{RESET}" if d.total_pages > 1 else ""
+            op_btn_ansi = f" {t.tab_active}{op_btn_plain}{RESET}" if self.post_only_op else f" {t.yellow}{op_btn_plain}{RESET}"
+            if d.total_pages > 1:
+                if show_edge_pager:
+                    pager_ansi = (
+                        f" {t.accent}{BOLD}«{RESET} {t.accent}{BOLD}‹{RESET} "
+                        f"{t.muted}{d.page}/{d.total_pages}{RESET} "
+                        f"{t.accent}{BOLD}›{RESET} {t.accent}{BOLD}»{RESET}"
+                    )
+                else:
+                    pager_ansi = (
+                        f" {t.accent}{BOLD}‹{RESET} "
+                        f"{t.muted}{d.page}/{d.total_pages}{RESET} "
+                        f"{t.accent}{BOLD}›{RESET}"
+                    )
+            else:
+                pager_ansi = ""
             mid = (
                 f"{t.accent}│{RESET} {BOLD}{t.text}{title_txt}{RESET}"
-                f"{' ' * pad}{t.muted}{meta}{RESET}{pager_ansi} {t.accent}│{RESET}"
+                f"{' ' * pad}{t.muted}{meta}{RESET}{op_btn_ansi}{pager_ansi} {t.accent}│{RESET}"
             )
+            right_col = 3 + display_width(title_txt) + pad
             if d.author and d.author != "未知用户":
-                op_c1 = 3 + display_width(title_txt) + pad
+                op_c1 = right_col
                 op_c2 = op_c1 + display_width(f"楼主: {d.author}") - 1
                 self._hit_regions.append((2, op_c1, op_c2, "open_user", (d.author_id, d.author)))
+            op_btn_col = right_col + display_width(meta) + 1
+            op_btn_w = display_width(op_btn_plain)
+            self._hit_regions.append((2, op_btn_col, op_btn_col + op_btn_w - 1, "toggle_only_op", None))
             if d.total_pages > 1:
-                pager_col = 3 + display_width(title_txt) + pad + display_width(meta) + 1
-                self._hit_regions.append((2, pager_col, pager_col + 1, "page_prev", None))
-                next_col = pager_col + display_width(pager_txt) - 2
-                self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+                pager_col = op_btn_col + op_btn_w + 1
+                mid_w = display_width(f"{d.page}/{d.total_pages}")
+                if show_edge_pager:
+                    self._hit_regions.append((2, pager_col, pager_col + 1, "page_first", None))
+                    self._hit_regions.append((2, pager_col + 2, pager_col + 3, "page_prev", None))
+                    next_col = pager_col + 4 + mid_w
+                    self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
+                    last_col = next_col + 2
+                    self._hit_regions.append((2, last_col, last_col + 1, "page_last", None))
+                else:
+                    self._hit_regions.append((2, pager_col, pager_col + 1, "page_prev", None))
+                    next_col = pager_col + 2 + mid_w
+                    self._hit_regions.append((2, next_col, next_col + 1, "page_next", None))
         elif self.view == "status" and self.dashboard is not None:
             u = self.dashboard.user
             lp = self.dashboard.level_progress
@@ -5871,7 +6669,11 @@ class NodeSeekTUI:
             vh = self._viewport_height()
             max_sc = max(1, len(self.post_rendered_lines) - vh)
             pct = 100 if len(self.post_rendered_lines) <= vh else int(min(100, (self.post_scroll / max_sc) * 100))
-            extra_right = f"滚动 {pct}%  第 {self.current_post.page}/{self.current_post.total_pages} 页"
+            op_prefix = ""
+            if self.post_only_op:
+                op_cnt = sum(1 for fl in self.current_post.floors if fl.is_op)
+                op_prefix = f"只看楼主({op_cnt}/{len(self.current_post.floors)})  "
+            extra_right = f"{op_prefix}滚动 {pct}%  第 {self.current_post.page}/{self.current_post.total_pages} 页"
         elif self.view == "help" and self._help_total_lines > 0:
             vh = self._viewport_height()
             total = self._help_total_lines
@@ -5937,7 +6739,11 @@ class NodeSeekTUI:
             has_imgs = self.current_post is not None and bool(self.current_post.all_images())
             title = " 输入评论直接回车发送，或输入 / 命令 "
             right_tag = " [Tab 选楼层 · i 看图 · ←→ 翻页] " if has_imgs else " [Tab 选楼层 · ←→ 翻页] "
-            placeholder = "说点什么...（或输入 /img /checkin /page /back）" if has_imgs else "说点什么...（或输入 /checkin /page /back）"
+            placeholder = (
+                "说点什么...（或输入 /op /f 88 /last /img /back）"
+                if has_imgs
+                else "说点什么...（或输入 /op /f 88 /last /page /back）"
+            )
         else:
             title = " 输入 / 命令，或直接输入关键词搜索 "
             right_tag = " [↑↓ 选帖 · ←→ 切分类] "

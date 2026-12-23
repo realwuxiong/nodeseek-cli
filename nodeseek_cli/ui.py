@@ -17,6 +17,7 @@ from nodeseek_cli.markdown_render import (
 )
 from nodeseek_cli.parsers import (
     AccountDashboard,
+    LotteryInfo,
     MessageConversation,
     MessageThread,
     NotificationItem,
@@ -217,10 +218,97 @@ def _wrap_body(
     return [rl.text for rl in rendered]
 
 
+def format_lottery_my_status(lt: LotteryInfo, *, logged_in: bool) -> tuple[str, str]:
+    """Return (text, level) describing current user's participation/win status for a lottery.
+
+    level is one of 'win', 'ok', 'warn', 'muted'.
+    """
+    if not lt.status_loaded:
+        return ("正在检测参与状态...", "muted")
+    if not logged_in:
+        return ("登录后可检测是否已参与", "muted")
+    if lt.is_revealed():
+        if lt.my_won is True:
+            won_fls = [f"#{w.floor_id}" for w in lt.valid_winners() if w.floor_id in lt.my_floors]
+            fl_txt = f"（{'/'.join(won_fls)} 楼）" if won_fls else ""
+            return (f"🎁 恭喜中奖{fl_txt}！", "win")
+        if lt.my_floors:
+            fl_s = "/".join(f"#{f}" for f in lt.my_floors[:3])
+            return (f"已参与（{fl_s} 楼），未中奖", "muted")
+        if lt.my_early_floors:
+            return (f"仅在 #{lt.start_floor} 楼前回复，未计入抽奖", "warn")
+        return ("未参与", "muted")
+    if lt.my_floors:
+        fl_s = "/".join(f"#{f}" for f in lt.my_floors[:3])
+        extra = f" 等{len(lt.my_floors)}楼" if len(lt.my_floors) > 3 else ""
+        return (f"✓ 已参与（{fl_s}{extra}）", "ok")
+    if lt.my_early_floors:
+        fl_s = "/".join(f"#{f}" for f in lt.my_early_floors[:2])
+        return (f"▲ 仅在起始楼层前回复（{fl_s}），未计入抽奖", "warn")
+    return ("○ 尚未参与（回复帖子即可参与）", "warn")
+
+
+def render_lottery_cards_cli(
+    lotteries: list[LotteryInfo],
+    *,
+    width: int,
+    logged_in: bool,
+) -> list[str]:
+    """Render concise lottery status box(es) for CLI output."""
+    lines: list[str] = []
+    for idx, lt in enumerate(lotteries):
+        revealed = lt.is_revealed()
+        tag_prefix = f"🎁 官方抽奖 #{idx + 1}" if len(lotteries) > 1 else "🎁 官方抽奖"
+        if revealed:
+            head_txt = f"{tag_prefix} · 已开奖（{lt.countdown_text()}）"
+            head_color = Style.MAGENTA
+        else:
+            head_txt = f"{tag_prefix} · 进行中（{lt.countdown_text()}）"
+            head_color = Style.YELLOW
+        lines.append(paint(head_txt, Style.BOLD, head_color))
+
+        dup_txt = "允许重复" if lt.duplicate else "不可重复"
+        lines.append(
+            f"  开奖时间: {paint(lt.reveal_time_bjt() + ' (UTC+8)', Style.CYAN)}  "
+            f"奖品: {paint(f'{lt.count} 份', Style.BOLD)}  "
+            f"起始: {paint(f'#{lt.start_floor} 楼', Style.MAGENTA)}  "
+            f"规则: {dup_txt}"
+        )
+
+        if lt.status_loaded:
+            my_txt, my_lvl = format_lottery_my_status(lt, logged_in=logged_in)
+            lvl_style = {
+                "win": (Style.GREEN, Style.BOLD),
+                "ok": (Style.GREEN, Style.BOLD),
+                "warn": (Style.YELLOW,),
+                "muted": (Style.DIM,),
+            }.get(my_lvl, (Style.DIM,))
+            prob = lt.win_probability()
+            prob_txt = f" · 约 {prob:.1f}% 中奖" if (prob is not None and not revealed) else ""
+            users_cnt = lt.eligible_users or 0
+            floors_cnt = lt.eligible_floors or 0
+            lines.append(
+                f"  参与统计: {paint(f'{users_cnt} 人', Style.BOLD)}（{floors_cnt} 有效楼层{prob_txt}）  "
+                f"我的状态: {paint(my_txt, *lvl_style)}"
+            )
+            winners = lt.valid_winners()
+            if revealed and winners:
+                w_items = [f"#{w.floor_id} {w.member_name}" for w in winners]
+                joined = ", ".join(w_items)
+                lines.append(f"  中奖名单: {paint(joined, Style.GREEN, Style.BOLD)}")
+            elif revealed and not lt.status_error:
+                lines.append(f"  中奖名单: {paint('（无有效中奖楼层）', Style.DIM)}")
+        if lt.status_error:
+            lines.append(f"  状态提示: {paint(lt.status_error, Style.YELLOW)}")
+    return lines
+
+
 def render_post_detail(
     detail: PostDetail,
     *,
     show_comments: bool = True,
+    only_op: bool = False,
+    target_floor: int | None = None,
     fallback_note: str | None = None,
     image_renderer: Callable[[PostImage, int], tuple[str | None, str | None]] | None = None,
 ) -> str:
@@ -241,6 +329,11 @@ def render_post_detail(
     all_imgs = detail.all_images()
     if all_imgs:
         meta_parts.append(f"图片: {len(all_imgs)} 张")
+    if only_op:
+        op_cnt = sum(1 for fl in detail.floors if fl.is_op)
+        meta_parts.append(f"仅看楼主 ({op_cnt}/{len(detail.floors)} 楼)")
+    if target_floor is not None:
+        meta_parts.append(f"目标楼层: #{target_floor}")
     lines.append(paint("  ".join(meta_parts), Style.DIM))
     lines.append(paint(f"链接: {detail.link}", Style.BLUE))
     lines.append(sep)
@@ -249,23 +342,53 @@ def render_post_detail(
         lines.append(paint(f"提示: {fallback_note}", Style.YELLOW))
         lines.append(thin)
 
+    if detail.lotteries:
+        lines.extend(
+            render_lottery_cards_cli(
+                detail.lotteries,
+                width=width,
+                logged_in=detail.current_user is not None,
+            )
+        )
+        lines.append(thin)
+
     if not detail.floors:
         lines.append(paint("（未能解析到正文内容，可能是页面结构变化或需要登录权限）", Style.YELLOW))
         return "\n".join(lines)
 
     rendered_img_ids: set[int] = set()
     floors_to_show = detail.floors if show_comments else detail.floors[:1]
+    if only_op:
+        floors_to_show = [fl for fl in floors_to_show if fl.is_op]
+
+    target_tag = f"#{target_floor}" if target_floor is not None else None
+    found_target = False
+
+    if not floors_to_show:
+        lines.append(
+            paint(
+                f"（第 {detail.page}/{detail.total_pages} 页暂无楼主发言，可翻页或移除 --only-op 查看全部回复）",
+                Style.YELLOW,
+            )
+        )
+        lines.append("")
+
     for idx, floor in enumerate(floors_to_show):
         if idx > 0:
             lines.append(thin)
+        is_target = bool(target_tag and floor.floor == target_tag)
+        if is_target:
+            found_target = True
+        prefix = paint("▸ ", Style.CYAN, Style.BOLD) if is_target else ""
         op_tag = paint(" [楼主]", Style.YELLOW, Style.BOLD) if floor.is_op else ""
+        target_badge = paint(" [目标楼层]", Style.CYAN, Style.BOLD) if is_target else ""
         like_tag = ""
         if floor.like_count > 0 or floor.liked:
             liked_mark = " 已投喂" if floor.liked else ""
             like_tag = "  " + paint(f"🍗 {floor.like_count}{liked_mark}", Style.YELLOW)
         floor_header = (
-            f"{paint(floor.floor, Style.BOLD, Style.MAGENTA)} "
-            f"{paint(floor.author, Style.GREEN, Style.BOLD)}{op_tag}"
+            f"{prefix}{paint(floor.floor, Style.BOLD, Style.MAGENTA)} "
+            f"{paint(floor.author, Style.GREEN, Style.BOLD)}{op_tag}{target_badge}"
         )
         if floor.time_str:
             floor_header += "  " + paint(floor.time_str, Style.DIM)
@@ -298,6 +421,14 @@ def render_post_detail(
         else:
             lines.append("  " + paint("（无文字内容）", Style.DIM))
         lines.append("")
+
+    if target_tag and not found_target:
+        lines.append(
+            paint(
+                f"提示: 第 {detail.page} 页未找到 {target_tag}（可能已被删除、尚未达到该楼层或被 --only-op 过滤）",
+                Style.YELLOW,
+            )
+        )
 
     if not show_comments and len(detail.floors) > 1:
         lines.append(paint(f"（已隐藏 {len(detail.floors) - 1} 条回复，移除 --no-comments 可查看）", Style.DIM))
