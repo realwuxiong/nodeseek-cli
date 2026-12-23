@@ -138,10 +138,15 @@ class ThemePalette:
             "info": self.magenta,
             "review": self.green,
             "trade": self.yellow,
+            "inside": self.magenta,
             "carpool": self.yellow,
+            "life": self.green,
             "dev": self.blue,
             "photo-share": self.magenta,
             "expose": self.red,
+            "promotion": self.yellow,
+            "sandbox": self.muted,
+            "meaningless": self.muted,
         }
         return mapping.get(slug.lower(), self.accent)
 
@@ -310,11 +315,63 @@ CATEGORY_TABS: list[tuple[str, str]] = [
     ("trade", "交易"),
     ("review", "测评"),
     ("info", "情报"),
+    ("inside", "内版"),
     ("carpool", "拼车"),
+    ("life", "生活"),
     ("dev", "开发"),
     ("photo-share", "贴图"),
     ("expose", "曝光"),
+    ("promotion", "推广"),
+    ("sandbox", "沙盒"),
+    ("meaningless", "水贴"),
 ]
+
+
+def compute_visible_tab_window(
+    tabs: list[tuple[str, str]],
+    active_idx: int,
+    scroll: int,
+    avail_w: int,
+) -> tuple[int, int]:
+    """Compute [start, end) slice of category tabs fitting in avail_w while keeping active_idx visible."""
+    n = len(tabs)
+    if n == 0:
+        return 0, 0
+    widths = [display_width(f" {label} ") for _, label in tabs]
+
+    def _window_width(s: int, e: int) -> int:
+        if e <= s:
+            return 0
+        total = sum(widths[s:e]) + (e - s - 1)
+        if s > 0:
+            total += 2  # "« "
+        if e < n:
+            total += 2  # " »"
+        return total
+
+    if _window_width(0, n) <= avail_w:
+        return 0, n
+
+    active = max(0, min(active_idx, n - 1))
+
+    def _max_end(s: int) -> int:
+        e = s + 1
+        while e < n and _window_width(s, e + 1) <= avail_w:
+            e += 1
+        return e
+
+    s = min(max(0, scroll), active)
+    e = _max_end(s)
+    while active >= e and s < active:
+        s += 1
+        e = _max_end(s)
+
+    # If anchored at the right edge, pull start left as far as fits to avoid trailing whitespace
+    if e == n:
+        while s > 0 and _window_width(s - 1, n) <= avail_w:
+            s -= 1
+
+    return s, e
 
 NOTIFY_TABS: list[tuple[str, str]] = [
     ("at_me", "@我"),
@@ -702,6 +759,7 @@ class NodeSeekTUI:
         self.all_posts: list[PostSummary] = []
         self.posts: list[PostSummary] = []
         self.tab_index: int = 0
+        self.tab_scroll: int = 0
         if initial_category:
             norm = normalize_category(initial_category)
             for idx, (slug, _) in enumerate(CATEGORY_TABS):
@@ -3041,7 +3099,8 @@ class NodeSeekTUI:
                     found_idx = idx
                     break
             if found_idx is None:
-                self._set_status(f"未知分类「{arg}」，可选: daily/tech/trade/review/info/carpool/dev/expose", "warn")
+                avail_cats = "/".join(slug for slug, _ in CATEGORY_TABS if slug)
+                self._set_status(f"未知分类「{arg}」，可选: {avail_cats}", "warn")
                 return
             self.tab_index = found_idx
             self.view = "list"
@@ -4647,24 +4706,42 @@ class NodeSeekTUI:
                 search_tag = f"{tag_prefix}:{truncate_display(self.search_keyword, 8)} · "
                 right_plain = f"{search_tag}{right_plain}"
             right_w = display_width(right_plain)
-            tab_avail = max(16, inner_w - right_w - 3)
+            tab_avail = max(10, inner_w - right_w - 3)
+            tab_start, tab_end = compute_visible_tab_window(
+                CATEGORY_TABS,
+                self.tab_index,
+                self.tab_scroll,
+                tab_avail,
+            )
+            self.tab_scroll = tab_start
             tab_chunks: list[str] = []
-            used_w = 0
+            tabs_plain_w = 0
             cur_col = 3  # '│' at col 1, space at col 2
-            for idx, (_, label) in enumerate(CATEGORY_TABS):
+            if tab_start > 0:
+                tab_chunks.append(f"{t.accent}{BOLD}«{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + 1, "tab", max(0, tab_start - 1)))
+                cur_col += 2
+                tabs_plain_w += 2
+            for pos, idx in enumerate(range(tab_start, tab_end)):
+                if pos > 0:
+                    cur_col += 1
+                    tabs_plain_w += 1
+                _, label = CATEGORY_TABS[idx]
                 cell_plain = f" {label} "
                 cw = display_width(cell_plain)
-                if used_w + cw + 1 > tab_avail:
-                    break
                 if idx == self.tab_index:
                     tab_chunks.append(f"{t.tab_active}{cell_plain}{RESET}")
                 else:
                     tab_chunks.append(f"{t.muted}{cell_plain}{RESET}")
                 self._hit_regions.append((2, cur_col, cur_col + cw - 1, "tab", idx))
-                cur_col += cw + 1
-                used_w += cw + 1
+                cur_col += cw
+                tabs_plain_w += cw
+            if tab_end < len(CATEGORY_TABS):
+                tab_chunks.append(f"{t.accent}{BOLD}»{RESET}")
+                self._hit_regions.append((2, cur_col, cur_col + 1, "tab", min(len(CATEGORY_TABS) - 1, tab_end)))
+                cur_col += 2
+                tabs_plain_w += 2
             tabs_str = " ".join(tab_chunks)
-            tabs_plain_w = max(0, used_w - 1) if tab_chunks else 0
             pad = max(1, inner_w - 2 - tabs_plain_w - right_w)
 
             right_start_col = 3 + tabs_plain_w + pad

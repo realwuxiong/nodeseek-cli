@@ -2270,6 +2270,61 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         self.assertEqual(app.compose_mode, "edit_post")
         self.assertEqual(app.compose_body_lines, ["主楼正文内容"])
 
+    def test_category_tabs_include_inside_and_scroll_window(self) -> None:
+        import re
+
+        from nodeseek_cli.parsers import CATEGORY_LABELS, clean_text
+        from nodeseek_cli.tui import CATEGORY_TABS, compute_visible_tab_window
+        from nodeseek_cli.ui import display_width
+
+        # Every known category in CATEGORY_LABELS must exist in CATEGORY_TABS
+        tab_slugs = {slug for slug, _ in CATEGORY_TABS if slug}
+        self.assertIn("inside", tab_slugs)
+        for slug in CATEGORY_LABELS:
+            self.assertIn(slug, tab_slugs)
+
+        # Wide terminal shows all tabs with no scroll arrows
+        s_wide, e_wide = compute_visible_tab_window(CATEGORY_TABS, 0, 0, 120)
+        self.assertEqual((s_wide, e_wide), (0, len(CATEGORY_TABS)))
+
+        # Narrower window keeps active tab visible and adjusts window smoothly
+        inside_idx = next(i for i, (slug, _) in enumerate(CATEGORY_TABS) if slug == "inside")
+        s_mid, e_mid = compute_visible_tab_window(CATEGORY_TABS, 0, 0, 56)
+        self.assertEqual(s_mid, 0)
+        self.assertLess(e_mid, len(CATEGORY_TABS))
+        self.assertLess(inside_idx, e_mid)  # 内版 visible on initial 80+ col screen
+
+        last_idx = len(CATEGORY_TABS) - 1
+        s_end, e_end = compute_visible_tab_window(CATEGORY_TABS, last_idx, 0, 56)
+        self.assertEqual(e_end, len(CATEGORY_TABS))
+        self.assertGreater(s_end, 0)
+        self.assertLessEqual(s_end, last_idx)
+
+        # TUI `/cat inside`, `/cat 内板`, `/cat 水贴` switch cleanly and render active tab even on 80 cols
+        app = NodeSeekTUI(theme_override="light")
+        with patch.object(app, "load_list_async"):
+            app._handle_slash_command("/cat 内板")
+            self.assertEqual(CATEGORY_TABS[app.tab_index][0], "inside")
+
+            app._handle_slash_command("/cat 水贴")
+            self.assertEqual(CATEGORY_TABS[app.tab_index][0], "meaningless")
+
+        for width in (80, 100, 150):
+            app._hit_regions = []
+            hdr = app._render_header(width)
+            mid_plain = clean_text(hdr[1])
+            self.assertIn("水贴", mid_plain)
+            self.assertEqual(display_width(re.sub(r"\x1b\[[0-9;]*m", "", hdr[1])), width)
+            if width == 80:
+                self.assertIn("«", mid_plain)
+                tab_hits = [r for r in app._hit_regions if r[3] == "tab"]
+                self.assertTrue(any(r[4] == last_idx for r in tab_hits))
+                self.assertTrue(any(r[4] == app.tab_scroll - 1 for r in tab_hits))
+            if width == 150:
+                self.assertNotIn("«", mid_plain)
+                self.assertNotIn("»", mid_plain)
+                self.assertIn("内版", mid_plain)
+
 
 if __name__ == "__main__":
     unittest.main()

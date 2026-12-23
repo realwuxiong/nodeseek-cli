@@ -60,10 +60,15 @@ CATEGORY_COLORS: dict[str, str] = {
     "info": Style.MAGENTA,
     "review": Style.GREEN,
     "trade": Style.YELLOW,
+    "inside": Style.MAGENTA,
     "carpool": Style.YELLOW,
+    "life": Style.GREEN,
     "dev": Style.BLUE,
     "photo-share": Style.MAGENTA,
     "expose": Style.RED,
+    "promotion": Style.YELLOW,
+    "sandbox": Style.GRAY,
+    "meaningless": Style.GRAY,
 }
 
 
