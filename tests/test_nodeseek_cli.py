@@ -2274,7 +2274,12 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         import re
 
         from nodeseek_cli.parsers import CATEGORY_LABELS, clean_text
-        from nodeseek_cli.tui import CATEGORY_TABS, compute_visible_tab_window
+        from nodeseek_cli.tui import (
+            CATEGORY_TABS,
+            COLLAPSED_CATEGORY_SLUGS,
+            KeyReader,
+            compute_visible_tab_window,
+        )
         from nodeseek_cli.ui import display_width
 
         # Every known category in CATEGORY_LABELS must exist in CATEGORY_TABS
@@ -2283,30 +2288,60 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         for slug in CATEGORY_LABELS:
             self.assertIn(slug, tab_slugs)
 
-        # Wide terminal shows all tabs with no scroll arrows
+        primary_count = len(CATEGORY_TABS) - len(COLLAPSED_CATEGORY_SLUGS)
+        self.assertEqual(COLLAPSED_CATEGORY_SLUGS, {"promotion", "sandbox", "meaningless"})
+
+        # Wide terminal folds promotion/sandbox/meaningless behind '»' by default
         s_wide, e_wide = compute_visible_tab_window(CATEGORY_TABS, 0, 0, 120)
-        self.assertEqual((s_wide, e_wide), (0, len(CATEGORY_TABS)))
+        self.assertEqual((s_wide, e_wide), (0, primary_count))
+
+        # Selecting a folded category expands it on wide terminal
+        last_idx = len(CATEGORY_TABS) - 1
+        s_exp, e_exp = compute_visible_tab_window(CATEGORY_TABS, last_idx, 0, 120)
+        self.assertEqual((s_exp, e_exp), (0, len(CATEGORY_TABS)))
 
         # Narrower window keeps active tab visible and adjusts window smoothly
         inside_idx = next(i for i, (slug, _) in enumerate(CATEGORY_TABS) if slug == "inside")
         s_mid, e_mid = compute_visible_tab_window(CATEGORY_TABS, 0, 0, 56)
         self.assertEqual(s_mid, 0)
-        self.assertLess(e_mid, len(CATEGORY_TABS))
+        self.assertLess(e_mid, primary_count)
         self.assertLess(inside_idx, e_mid)  # 内版 visible on initial 80+ col screen
 
-        last_idx = len(CATEGORY_TABS) - 1
         s_end, e_end = compute_visible_tab_window(CATEGORY_TABS, last_idx, 0, 56)
         self.assertEqual(e_end, len(CATEGORY_TABS))
         self.assertGreater(s_end, 0)
         self.assertLessEqual(s_end, last_idx)
 
-        # TUI `/cat inside`, `/cat 内板`, `/cat 水贴` switch cleanly and render active tab even on 80 cols
+        # Horizontal wheel escape sequences map cleanly
+        self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<66;10;2M"), ("key", "WHEEL_LEFT"))
+        self.assertEqual(KeyReader._map_escape_seq(b"\x1b[<67;10;2M"), ("key", "WHEEL_RIGHT"))
+
+        # Default header on 150 cols hides 推广/沙盒/水贴 behind '»' and shows 内版
         app = NodeSeekTUI(theme_override="light")
+        app._hit_regions = []
+        hdr_default = app._render_header(150)
+        mid_default = clean_text(hdr_default[1])
+        self.assertIn("内版", mid_default)
+        self.assertIn("曝光", mid_default)
+        self.assertIn("»", mid_default)
+        self.assertNotIn("推广", mid_default)
+        self.assertNotIn("沙盒", mid_default)
+        self.assertNotIn("水贴", mid_default)
+        self.assertEqual(display_width(re.sub(r"\x1b\[[0-9;]*m", "", hdr_default[1])), 150)
+
+        # TUI RIGHT arrow, WHEEL_RIGHT, header right-click, and `/cat` can reach folded tabs
         with patch.object(app, "load_list_async"):
             app._handle_slash_command("/cat 内板")
             self.assertEqual(CATEGORY_TABS[app.tab_index][0], "inside")
 
-            app._handle_slash_command("/cat 水贴")
+            app.tab_index = primary_count - 1  # expose
+            app._handle_event("key", "RIGHT")
+            self.assertEqual(CATEGORY_TABS[app.tab_index][0], "promotion")
+
+            app._handle_event("key", "WHEEL_RIGHT")
+            self.assertEqual(CATEGORY_TABS[app.tab_index][0], "sandbox")
+
+            app._handle_event("mouse_right_click", (20, 2))
             self.assertEqual(CATEGORY_TABS[app.tab_index][0], "meaningless")
 
         for width in (80, 100, 150):
@@ -2324,6 +2359,8 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
                 self.assertNotIn("«", mid_plain)
                 self.assertNotIn("»", mid_plain)
                 self.assertIn("内版", mid_plain)
+                self.assertIn("推广", mid_plain)
+                self.assertIn("沙盒", mid_plain)
 
 
 if __name__ == "__main__":

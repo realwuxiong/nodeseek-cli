@@ -321,10 +321,13 @@ CATEGORY_TABS: list[tuple[str, str]] = [
     ("dev", "开发"),
     ("photo-share", "贴图"),
     ("expose", "曝光"),
+    # Folded by default behind '»'; accessible via Right arrow, horizontal scroll, clicking '»', or /cat
     ("promotion", "推广"),
     ("sandbox", "沙盒"),
     ("meaningless", "水贴"),
 ]
+
+COLLAPSED_CATEGORY_SLUGS: frozenset[str] = frozenset({"promotion", "sandbox", "meaningless"})
 
 
 def compute_visible_tab_window(
@@ -332,11 +335,24 @@ def compute_visible_tab_window(
     active_idx: int,
     scroll: int,
     avail_w: int,
+    collapsed_slugs: frozenset[str] | set[str] | None = None,
 ) -> tuple[int, int]:
-    """Compute [start, end) slice of category tabs fitting in avail_w while keeping active_idx visible."""
+    """Compute [start, end) slice of category tabs fitting in avail_w while keeping active_idx visible.
+
+    Trailing tabs whose slugs are in collapsed_slugs remain hidden behind the right '»' indicator
+    unless one of them is currently active.
+    """
     n = len(tabs)
     if n == 0:
         return 0, 0
+    active = max(0, min(active_idx, n - 1))
+    collapsed = COLLAPSED_CATEGORY_SLUGS if collapsed_slugs is None else collapsed_slugs
+
+    primary_end = n
+    while primary_end > 0 and tabs[primary_end - 1][0] in collapsed:
+        primary_end -= 1
+    limit = primary_end if (primary_end > 0 and active < primary_end) else n
+
     widths = [display_width(f" {label} ") for _, label in tabs]
 
     def _window_width(s: int, e: int) -> int:
@@ -349,14 +365,12 @@ def compute_visible_tab_window(
             total += 2  # " »"
         return total
 
-    if _window_width(0, n) <= avail_w:
-        return 0, n
-
-    active = max(0, min(active_idx, n - 1))
+    if _window_width(0, limit) <= avail_w:
+        return 0, limit
 
     def _max_end(s: int) -> int:
         e = s + 1
-        while e < n and _window_width(s, e + 1) <= avail_w:
+        while e < limit and _window_width(s, e + 1) <= avail_w:
             e += 1
         return e
 
@@ -366,9 +380,9 @@ def compute_visible_tab_window(
         s += 1
         e = _max_end(s)
 
-    # If anchored at the right edge, pull start left as far as fits to avoid trailing whitespace
-    if e == n:
-        while s > 0 and _window_width(s - 1, n) <= avail_w:
+    # If anchored at the right edge of the visible range, pull start left as far as fits
+    if e == limit:
+        while s > 0 and _window_width(s - 1, limit) <= avail_w:
             s -= 1
 
     return s, e
@@ -698,6 +712,10 @@ class KeyReader:
                     return ("key", "WHEEL_UP")
                 if btn == 65:
                     return ("key", "WHEEL_DOWN")
+                if btn == 66:
+                    return ("key", "WHEEL_LEFT")
+                if btn == 67:
+                    return ("key", "WHEEL_RIGHT")
                 if is_press and (btn & 0x63) == 0:  # Left mouse button click (ignore motion/drag bit 32)
                     return ("mouse_click", (col, row))
                 if is_press and (btn & 0x63) == 2:  # Right mouse button click
@@ -3764,8 +3782,13 @@ class NodeSeekTUI:
             return
 
         if kind == "mouse_right_click":
+            col, row = payload
             if self.view != "list":
                 self._navigate_back()
+                self._dirty = True
+            elif row == 2:
+                self.tab_index = (self.tab_index + 1) % len(CATEGORY_TABS)
+                self.load_list_async(page=1, reset_cursor=True)
                 self._dirty = True
             return
 
@@ -4013,6 +4036,21 @@ class NodeSeekTUI:
             next_idx = (self.selected_floor_idx + 1) % n_floors if key == "TAB" else (self.selected_floor_idx - 1) % n_floors
             self._select_post_floor(next_idx, scroll_to_floor=True)
             self._dirty = True
+            return
+
+        # Horizontal wheel / trackpad swipe on list view switches category tabs
+        if key == "WHEEL_LEFT":
+            if self.view == "list":
+                self.tab_index = (self.tab_index - 1) % len(CATEGORY_TABS)
+                self.load_list_async(page=1, reset_cursor=True)
+                self._dirty = True
+            return
+
+        if key == "WHEEL_RIGHT":
+            if self.view == "list":
+                self.tab_index = (self.tab_index + 1) % len(CATEGORY_TABS)
+                self.load_list_async(page=1, reset_cursor=True)
+                self._dirty = True
             return
 
         # Left / Right arrow keys:
