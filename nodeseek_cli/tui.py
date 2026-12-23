@@ -1926,7 +1926,7 @@ class NodeSeekTUI:
                 target_floor = detail.floors[self.selected_floor_idx]
             else:
                 op_fl = detail.floors[0]
-                if op_fl.is_op and self._is_floor_owned_by_me(op_fl):
+                if op_fl.floor == "#0" and self._is_floor_owned_by_me(op_fl):
                     target_floor = op_fl
                 else:
                     # Pick user's own latest floor on the current page
@@ -1937,7 +1937,9 @@ class NodeSeekTUI:
                         self._set_status("当前页未找到你发布的帖子或评论（可用 /edit #楼层 指定）。", "warn")
                         return
 
-        is_post_floor = target_floor.is_op or target_floor.floor == "#0"
+        is_post_floor = (target_floor.floor == "#0") or (
+            detail.page == 1 and target_floor is detail.floors[0] and not target_floor.floor
+        )
         if not self._is_floor_owned_by_me(target_floor):
             who_msg = "帖子" if is_post_floor else f"{target_floor.floor} 评论"
             self._set_status(f"无法编辑他人发表的{who_msg}（作者: {target_floor.author}）。", "warn")

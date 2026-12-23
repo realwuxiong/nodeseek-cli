@@ -2191,6 +2191,85 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
             self.assertEqual(app.login_status.user.coin, 1999)
             self.assertIn("已给 #0(alice) 投喂鸡腿", app.status_msg)
 
+    def test_tui_edit_op_own_comment_does_not_overwrite_main_post(self) -> None:
+        from nodeseek_cli.client import EditResult, LoginStatus
+        from nodeseek_cli.parsers import PostDetail, PostFloor, UserProfile
+
+        app = NodeSeekTUI()
+        app.cfg = Config(cookie="s=1")
+        app.client.config = app.cfg
+        app.view = "post"
+        app.login_status = LoginStatus(
+            logged_in=True,
+            state="logged_in",
+            user=UserProfile(member_id=100, username="BurgerKing", rank=4, coin=2000),
+        )
+        # OP's own comment #10 also has is_op=True on NodeSeek
+        app.current_post = PostDetail(
+            post_id=1150256,
+            page=1,
+            title="[情报]Gemini4 Neon2要来了",
+            author="BurgerKing",
+            category="info",
+            link="https://www.nodeseek.com/post-1150256-1",
+            floors=[
+                PostFloor(
+                    floor="#0",
+                    author="BurgerKing",
+                    time_str="2026-12-23",
+                    content="主楼正文内容",
+                    raw_markdown="主楼正文内容",
+                    is_op=True,
+                    is_me=True,
+                    comment_id=15273401,
+                ),
+                PostFloor(
+                    floor="#10",
+                    author="BurgerKing",
+                    time_str="2026-12-23",
+                    content="@菩提 #9 搁着被元素周期表呢",
+                    raw_markdown="@菩提 #9 搁着被元素周期表呢",
+                    is_op=True,
+                    is_me=True,
+                    comment_id=15274596,
+                ),
+            ],
+        )
+
+        # 1. Selecting #10 and running `/edit` must open edit_comment (NOT edit_post)
+        app.selected_floor_idx = 1
+        app.open_edit_view("")
+        self.assertEqual(app.view, "compose")
+        self.assertEqual(app.compose_mode, "edit_comment")
+        self.assertEqual(app.compose_edit_comment_id, 15274596)
+        self.assertEqual(app.compose_edit_floor, "#10")
+        self.assertEqual(app.compose_body_lines, ["@菩提 #9 搁着被元素周期表呢"])
+
+        # 2. Inline `/edit #10 新内容` must call edit_comment (NOT open edit_post!)
+        app.view = "post"
+        app._run_async = lambda _label, fn: fn()  # type: ignore[method-assign]
+        with patch.object(
+            app.client,
+            "edit_comment",
+            return_value=EditResult("success", "ok", target="comment", post_id=1150256, comment_id=15274596),
+        ) as mock_edit_cmt, patch.object(app.client, "edit_post") as mock_edit_post, patch.object(
+            app, "open_post_async"
+        ):
+            app.open_edit_view("#10 @菩提 #9 搁这儿背元素周期表呢")
+            mock_edit_cmt.assert_called_once_with(
+                comment_id=15274596,
+                content="@菩提 #9 搁这儿背元素周期表呢",
+                post_id=1150256,
+                page=1,
+            )
+            mock_edit_post.assert_not_called()
+
+        # 3. Explicitly editing #0 still opens edit_post
+        app.view = "post"
+        app.open_edit_view("#0")
+        self.assertEqual(app.compose_mode, "edit_post")
+        self.assertEqual(app.compose_body_lines, ["主楼正文内容"])
+
 
 if __name__ == "__main__":
     unittest.main()
