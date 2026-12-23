@@ -115,6 +115,44 @@ class EditResult:
 
 
 @dataclass
+class FreeLikeQuota:
+    max_free_like: int = 0
+    free_like_used: int = 0
+    http_status: int = 200
+    raw: dict[str, Any] | None = None
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_free_like - self.free_like_used)
+
+    @property
+    def is_free(self) -> bool:
+        return self.remaining > 0
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["remaining"] = self.remaining
+        data["is_free"] = self.is_free
+        return data
+
+
+@dataclass
+class LikeResult:
+    status: str  # "success" | "already" | "unauthorized" | "error"
+    message: str
+    comment_id: int | None = None
+    post_id: int | None = None
+    current: int | None = None
+    coin: int | None = None
+    was_free: bool | None = None
+    http_status: int = 200
+    raw: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class LoginStatus:
     logged_in: bool
     state: str  # "logged_in" | "unconfigured" | "expired" | "cloudflare" | "error"
@@ -677,6 +715,87 @@ class NodeSeekClient:
             target="comment",
             post_id=int(post_id) if post_id is not None else None,
             comment_id=int(comment_id),
+        )
+
+    def fetch_free_like_quota(self, post_id: int | None = None) -> FreeLikeQuota:
+        """Query today's free drumstick tipping quota via /api/progress/today?scope=freelike."""
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "未配置 NodeSeek Cookie，无法查询免费投喂鸡腿额度。请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
+            )
+        url = f"{self.config.base_url}/api/progress/today?scope=freelike"
+        referer = (
+            f"{self.config.base_url}/post-{int(post_id)}-1"
+            if post_id is not None
+            else f"{self.config.base_url}/"
+        )
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "application/json, text/plain, */*",
+                "Referer": referer,
+            },
+        )
+        status, resp_headers, body = self._request(url, headers=headers)
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "查询免费投喂额度触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        return parse_freelike_quota_response(status, body)
+
+    def give_drumstick(
+        self,
+        *,
+        comment_id: int,
+        post_id: int | None = None,
+        page: int = 1,
+        was_free: bool | None = None,
+    ) -> LikeResult:
+        """Tip a drumstick ('加鸡腿') to a post (#0) or comment floor via /api/statistics/like."""
+        cookie = self.config.effective_cookie()
+        if not cookie:
+            raise AuthRequiredError(
+                "未配置 NodeSeek Cookie，无法投喂鸡腿。请先使用 `/login` 或 `nodeseek config import-curl` 登录。"
+            )
+        url = f"{self.config.base_url}/api/statistics/like"
+        payload = json.dumps(
+            {
+                "commentId": int(comment_id),
+                "action": "add",
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        referer = (
+            f"{self.config.base_url}/post-{int(post_id)}-{max(1, int(page))}"
+            if post_id is not None
+            else f"{self.config.base_url}/"
+        )
+        headers = self._base_headers(
+            include_cookie=True,
+            extra={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json",
+                "Origin": self.config.base_url,
+                "Referer": referer,
+            },
+        )
+        status, resp_headers, body = self._request(
+            url,
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if _is_cloudflare_challenge(status, resp_headers, body):
+            raise CloudflareChallengeError(
+                "投喂鸡腿触发了 Cloudflare 人机验证。请在浏览器刷新 NodeSeek 后使用 `/login` 更新 Cookie。"
+            )
+        return parse_like_response(
+            status,
+            body,
+            comment_id=int(comment_id),
+            post_id=int(post_id) if post_id is not None else None,
+            was_free=was_free,
         )
 
     def fetch_login_status(self, sample_post_id: int | None = None) -> LoginStatus:
@@ -1353,6 +1472,117 @@ def parse_checkin_response(http_status: int, body: str, *, random_mode: bool = T
         gain=gain,
         current=current,
         random_mode=random_mode,
+        http_status=http_status,
+        raw=payload,
+    )
+
+
+def parse_freelike_quota_response(http_status: int, body: str) -> FreeLikeQuota:
+    """Parse NodeSeek /api/progress/today?scope=freelike JSON response."""
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        payload = None
+
+    if http_status in (401, 403):
+        msg = (payload or {}).get("message") or f"HTTP {http_status}"
+        raise AuthRequiredError(f"Cookie 无效或已过期，无法查询免费投喂额度（{msg}）。")
+
+    if payload is None or payload.get("success") is False:
+        msg = str((payload or {}).get("message") or body.strip()[:200] or f"HTTP {http_status}")
+        if "未登录" in msg or "unauthorized" in msg.lower():
+            raise AuthRequiredError(f"Cookie 无效或已过期（{msg}）。")
+        raise NodeSeekError(f"查询免费投喂鸡腿额度失败（HTTP {http_status}）: {msg}")
+
+    max_free = payload.get("maxFreeLike")
+    used = payload.get("freeLikeUsed")
+    return FreeLikeQuota(
+        max_free_like=int(max_free) if isinstance(max_free, (int, float)) else 0,
+        free_like_used=int(used) if isinstance(used, (int, float)) else 0,
+        http_status=http_status,
+        raw=payload,
+    )
+
+
+def parse_like_response(
+    http_status: int,
+    body: str,
+    *,
+    comment_id: int | None = None,
+    post_id: int | None = None,
+    was_free: bool | None = None,
+) -> LikeResult:
+    """Parse NodeSeek /api/statistics/like JSON response into LikeResult."""
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        payload = None
+
+    message = ""
+    if payload is not None:
+        message = str(payload.get("message") or payload.get("msg") or "").strip()
+    if not message:
+        message = body.strip()[:200] or f"HTTP {http_status}"
+
+    current_val = payload.get("current") if payload else None
+    coin_val = payload.get("coin") if payload else None
+    current = int(current_val) if isinstance(current_val, (int, float)) else None
+    coin = int(coin_val) if isinstance(coin_val, (int, float)) else None
+
+    low_msg = message.lower()
+    if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
+        return LikeResult(
+            status="unauthorized",
+            message=f"Cookie 无效或已过期（{message}）",
+            comment_id=comment_id,
+            post_id=post_id,
+            current=current,
+            coin=coin,
+            was_free=was_free,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    if payload is not None and payload.get("success") is True:
+        return LikeResult(
+            status="success",
+            message=message if message != f"HTTP {http_status}" else "投喂鸡腿成功",
+            comment_id=comment_id,
+            post_id=post_id,
+            current=current,
+            coin=coin,
+            was_free=was_free,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    if "已经" in message or "重复" in message or "already" in low_msg:
+        return LikeResult(
+            status="already",
+            message=message,
+            comment_id=comment_id,
+            post_id=post_id,
+            current=current,
+            coin=coin,
+            was_free=was_free,
+            http_status=http_status,
+            raw=payload,
+        )
+
+    return LikeResult(
+        status="error",
+        message=message,
+        comment_id=comment_id,
+        post_id=post_id,
+        current=current,
+        coin=coin,
+        was_free=was_free,
         http_status=http_status,
         raw=payload,
     )

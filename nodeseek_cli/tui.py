@@ -337,6 +337,7 @@ class SlashCommand:
 SLASH_COMMANDS: list[SlashCommand] = [
     SlashCommand("/new", "/new [板块]", "发布新帖子（支持 Markdown、多行输入、选板块/权限与 $EDITOR）", aliases=("/post", "/compose", "/publish")),
     SlashCommand("/edit", "/edit [#楼层] [新内容]", "编辑自己的帖子或修改指定楼层评论（在帖子页使用）", aliases=("/modify",)),
+    SlashCommand("/like", "/like [#楼层] [y|quota]", "投喂鸡腿给当前帖子或指定楼层（/like quota 查免费额度）", aliases=("/tip", "/feed", "/jt", "/加鸡腿")),
     SlashCommand("/user", "/user [用户名或UID]", "查看用户主页、过往发帖与历史评论（也可直接点击用户名）", aliases=("/u", "/space", "/profile")),
     SlashCommand("/notify", "/notify [at|reply|msg|read|bell]", "查看通知中心（@我/回复/私信），支持未读实时提醒与标记已读", aliases=("/notif", "/inbox", "/msg", "/bell")),
     SlashCommand("/checkin", "/checkin", "每日签到（默认随机鸡腿；/checkin fixed 为固定 5 鸡腿）", aliases=("/qd", "/signin")),
@@ -813,6 +814,7 @@ class NodeSeekTUI:
         self.compose_scroll: int = 0
         self.compose_confirm_inside: bool = False
         self.compose_confirm_private: bool = False
+        self._like_confirm_cid: int | None = None
         self._pending_editor_launch: bool = False
 
         # Input box state
@@ -2047,6 +2049,170 @@ class NodeSeekTUI:
 
         self._run_async(f"正在保存 {floor_label or '评论'} 修改...", task)
 
+    def do_like_floor(self, arg: str = "") -> None:
+        if not self.cfg.effective_cookie():
+            self._set_status("请先使用 /login 配置登录 Cookie 后再投喂鸡腿。", "warn")
+            return
+
+        tokens = [tok.strip() for tok in arg.split() if tok.strip()]
+        if tokens and tokens[0].lower() in ("quota", "q", "额度", "免费"):
+            def quota_task() -> None:
+                try:
+                    post_id = self.current_post.post_id if self.current_post is not None else None
+                    quota = self.client.fetch_free_like_quota(post_id=post_id)
+                    if quota.is_free:
+                        self._set_status(
+                            f"🍗 今日免费投喂鸡腿额度: 剩余 {quota.remaining}/{quota.max_free_like} 次（已用 {quota.free_like_used} 次）",
+                            "ok",
+                        )
+                    else:
+                        self._set_status(
+                            f"🍗 今日免费投喂额度已用完（{quota.free_like_used}/{quota.max_free_like}），后续每次消耗 1 鸡腿。",
+                            "warn",
+                        )
+                except (AuthRequiredError, CloudflareChallengeError) as exc:
+                    self._set_status(str(exc), "warn")
+                except NodeSeekError as exc:
+                    self._set_status(f"查询免费投喂额度失败: {exc}", "err")
+
+            self._run_async("正在查询今日免费投喂额度...", quota_task)
+            return
+
+        if self.view != "post" or self.current_post is None:
+            self._set_status("请先打开帖子，再使用 /like（或 /like #楼层；查额度用 /like quota）。", "warn")
+            return
+        detail = self.current_post
+        if not detail.floors:
+            self._set_status("当前帖子暂无可投喂的楼层。", "warn")
+            return
+
+        force_yes = False
+        floor_token: str | None = None
+        for tok in tokens:
+            low = tok.lower()
+            if low in ("y", "yes", "-y", "--yes", "confirm", "确认"):
+                force_yes = True
+            elif floor_token is None:
+                floor_token = tok
+
+        target_floor: PostFloor | None = None
+        if floor_token is not None:
+            m_fl = re.match(r"^#?(\d+)$", floor_token)
+            if not m_fl:
+                self._set_status("用法: /like [#楼层] [y] 或 /like quota", "warn")
+                return
+            ftag = f"#{int(m_fl.group(1))}"
+            target_floor = next((f for f in detail.floors if f.floor == ftag), None)
+            if target_floor is None:
+                self._set_status(f"当前页未找到 {ftag} 楼（请先翻到对应评论页）。", "warn")
+                return
+        else:
+            if 0 <= self.selected_floor_idx < len(detail.floors):
+                target_floor = detail.floors[self.selected_floor_idx]
+            else:
+                target_floor = detail.floors[0]
+
+        if self._is_floor_owned_by_me(target_floor):
+            self._set_status(f"不能给自己发表的 {target_floor.floor} 楼投喂鸡腿。", "warn")
+            return
+        if target_floor.liked:
+            self._set_status(f"已经给 {target_floor.floor}（{target_floor.author}）投喂过鸡腿了。", "warn")
+            return
+        if target_floor.comment_id is None:
+            self._set_status(f"无法获取 {target_floor.floor} 的 commentId，请按 Ctrl+R 刷新帖子后重试。", "warn")
+            return
+
+        cid = target_floor.comment_id
+        post_id = detail.post_id
+        page = detail.page
+        floor_label = target_floor.floor
+        floor_author = target_floor.author
+
+        def task() -> None:
+            try:
+                quota = None
+                try:
+                    quota = self.client.fetch_free_like_quota(post_id=post_id)
+                except (AuthRequiredError, CloudflareChallengeError):
+                    raise
+                except NodeSeekError:
+                    quota = None
+
+                is_free = quota.is_free if quota is not None else False
+                with self._lock:
+                    already_confirmed = force_yes or (self._like_confirm_cid == cid)
+                    if not is_free and not already_confirmed:
+                        self._like_confirm_cid = cid
+                        if quota is not None:
+                            self.status_msg = (
+                                f"今日免费额度已用完（{quota.free_like_used}/{quota.max_free_like}），"
+                                f"给 {floor_label} 投喂将消耗 1 鸡腿；请再输入 /like {floor_label} 确认"
+                            )
+                        else:
+                            self.status_msg = (
+                                f"无法确认免费额度，给 {floor_label} 投喂可能消耗 1 鸡腿；"
+                                f"请再输入 /like {floor_label} 确认"
+                            )
+                        self.status_level = "warn"
+                        self._dirty = True
+                        return
+                    self._like_confirm_cid = None
+
+                res = self.client.give_drumstick(
+                    comment_id=cid,
+                    post_id=post_id,
+                    page=page,
+                    was_free=is_free if quota is not None else None,
+                )
+                if res.status == "success":
+                    with self._lock:
+                        if self.current_post is not None and self.current_post.post_id == post_id:
+                            for fl in self.current_post.floors:
+                                if fl.comment_id == cid or fl.floor == floor_label:
+                                    fl.liked = True
+                                    if res.current is not None:
+                                        fl.like_count = res.current
+                                    else:
+                                        fl.like_count += 1
+                                    break
+                            self.post_render_width = 0
+                        if self.login_status.user is not None and res.coin is not None:
+                            self.login_status.user.coin = res.coin
+                        cost_txt = (
+                            f"本次免费，剩 {max(0, quota.remaining - 1)}/{quota.max_free_like}"
+                            if (quota is not None and quota.is_free)
+                            else "消耗 1 鸡腿"
+                        )
+                        parts = [f"✓ 已给 {floor_label}({floor_author}) 投喂鸡腿（{cost_txt}）"]
+                        if res.current is not None:
+                            parts.append(f"🍗 {res.current}")
+                        if res.coin is not None:
+                            parts.append(f"余额 {res.coin}")
+                        self.status_msg = " · ".join(parts)
+                        self.status_level = "ok"
+                        self._dirty = True
+                elif res.status == "already":
+                    with self._lock:
+                        if self.current_post is not None and self.current_post.post_id == post_id:
+                            for fl in self.current_post.floors:
+                                if fl.comment_id == cid or fl.floor == floor_label:
+                                    fl.liked = True
+                                    break
+                            self.post_render_width = 0
+                        self.status_msg = f"• {res.message}"
+                        self.status_level = "warn"
+                        self._dirty = True
+                elif res.status == "unauthorized":
+                    self._set_status(f"投喂失败：{res.message}", "err")
+                else:
+                    self._set_status(f"投喂失败（HTTP {res.http_status}）：{res.message}", "err")
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                self._set_status(str(exc), "warn")
+            except NodeSeekError as exc:
+                self._set_status(f"投喂鸡腿失败: {exc}", "err")
+
+        self._run_async(f"正在给 {floor_label} 投喂鸡腿...", task)
+
     def do_publish_post_async(self) -> None:
         if not self.cfg.effective_cookie():
             self._set_status("请先使用 /login 配置登录 Cookie。", "warn")
@@ -2552,6 +2718,10 @@ class NodeSeekTUI:
 
         if cmd in ("/edit", "/modify"):
             self.open_edit_view(arg)
+            return
+
+        if cmd in ("/like", "/tip", "/feed", "/jt", "/加鸡腿"):
+            self.do_like_floor(arg)
             return
 
         if cmd in ("/user", "/u", "/space", "/profile"):
@@ -4033,13 +4203,17 @@ class NodeSeekTUI:
                 op_badge = f" {t.yellow}{BOLD}[楼主]{RESET}" if floor.is_op else ""
                 me_badge = f" {t.accent}[我]{RESET}" if floor.is_me else ""
                 reply_hint = f" {t.accent}[正在回复此楼]{RESET}" if is_sel else ""
+                like_badge = ""
+                if floor.like_count > 0 or floor.liked:
+                    liked_mark = "✓" if floor.liked else ""
+                    like_badge = f"  {t.yellow}🍗 {floor.like_count}{liked_mark}{RESET}"
                 time_part = f"  {t.muted}{floor.time_str}{RESET}" if floor.time_str else ""
                 a_c1 = 4 + display_width(floor.floor)
                 a_c2 = a_c1 + max(1, display_width(floor.author)) - 1
                 a_hit = (a_c1, a_c2, floor.author_id, floor.author) if floor.author and floor.author != "未知用户" else None
                 add_line(
                     f"{pointer} {t.magenta}{BOLD}{floor.floor}{RESET} "
-                    f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{me_badge}{time_part}{reply_hint}",
+                    f"{t.green}{BOLD}{floor.author}{RESET}{op_badge}{me_badge}{time_part}{like_badge}{reply_hint}",
                     idx,
                     author_hit=a_hit,
                 )

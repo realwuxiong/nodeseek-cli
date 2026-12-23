@@ -254,12 +254,18 @@ def render_post_detail(
         if idx > 0:
             lines.append(thin)
         op_tag = paint(" [楼主]", Style.YELLOW, Style.BOLD) if floor.is_op else ""
+        like_tag = ""
+        if floor.like_count > 0 or floor.liked:
+            liked_mark = " 已投喂" if floor.liked else ""
+            like_tag = "  " + paint(f"🍗 {floor.like_count}{liked_mark}", Style.YELLOW)
         floor_header = (
             f"{paint(floor.floor, Style.BOLD, Style.MAGENTA)} "
             f"{paint(floor.author, Style.GREEN, Style.BOLD)}{op_tag}"
         )
         if floor.time_str:
             floor_header += "  " + paint(floor.time_str, Style.DIM)
+        if like_tag:
+            floor_header += like_tag
         lines.append(floor_header)
         lines.append("")
         if floor.content:

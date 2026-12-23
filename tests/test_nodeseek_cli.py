@@ -25,10 +25,14 @@ from nodeseek_cli.autocheckin import (
 )
 from nodeseek_cli.client import (
     AuthRequiredError,
+    FreeLikeQuota,
+    LikeResult,
     NodeSeekClient,
     parse_checkin_response,
     parse_comment_response,
     parse_create_post_response,
+    parse_freelike_quota_response,
+    parse_like_response,
 )
 from nodeseek_cli.config import (
     MAX_TOTAL_LOG_BYTES,
@@ -1974,6 +1978,218 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
         self.assertIn("滚动", ansi_re.sub("", inp_lines[0]))
         footer = ansi_re.sub("", app._render_footer(80))
         self.assertIn("滚轮", footer)
+
+    def test_freelike_quota_and_like_response_parsing(self) -> None:
+        q_free = parse_freelike_quota_response(200, '{"success":true,"maxFreeLike":3,"freeLikeUsed":1}')
+        self.assertEqual(q_free.max_free_like, 3)
+        self.assertEqual(q_free.free_like_used, 1)
+        self.assertEqual(q_free.remaining, 2)
+        self.assertTrue(q_free.is_free)
+        self.assertTrue(q_free.to_dict()["is_free"])
+
+        q_used = parse_freelike_quota_response(200, '{"success":true,"maxFreeLike":3,"freeLikeUsed":3}')
+        self.assertEqual(q_used.remaining, 0)
+        self.assertFalse(q_used.is_free)
+
+        with self.assertRaises(AuthRequiredError):
+            parse_freelike_quota_response(401, '{"success":false,"message":"未登录"}')
+
+        ok = parse_like_response(
+            200,
+            '{"success":true,"current":5,"coin":2469}',
+            comment_id=15272606,
+            post_id=1150203,
+            was_free=True,
+        )
+        self.assertEqual(ok.status, "success")
+        self.assertEqual(ok.current, 5)
+        self.assertEqual(ok.coin, 2469)
+        self.assertTrue(ok.was_free)
+
+        dup = parse_like_response(200, '{"success":false,"message":"已经进行过加鸡腿操作"}')
+        self.assertEqual(dup.status, "already")
+
+        unauth = parse_like_response(401, '{"success":false,"message":"未登录"}')
+        self.assertEqual(unauth.status, "unauthorized")
+
+        err = parse_like_response(200, '{"success":false,"message":"鸡腿不足"}')
+        self.assertEqual(err.status, "error")
+        self.assertEqual(err.message, "鸡腿不足")
+
+    def test_client_give_drumstick_and_quota_request(self) -> None:
+        cfg = Config(cookie="session=abc", base_url="https://www.nodeseek.com")
+        client = NodeSeekClient(cfg)
+
+        calls: list[tuple[str, str, bytes | None, dict[str, str] | None]] = []
+
+        def fake_request(url: str, *, method: str = "GET", data: bytes | None = None, headers: dict[str, str] | None = None, **_kw):
+            calls.append((url, method, data, headers))
+            if "scope=freelike" in url:
+                return 200, {}, '{"success":true,"maxFreeLike":3,"freeLikeUsed":0}'
+            return 200, {}, '{"success":true,"current":4,"coin":2469}'
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            quota = client.fetch_free_like_quota(post_id=1150203)
+            self.assertEqual(quota.remaining, 3)
+            res = client.give_drumstick(comment_id=15272606, post_id=1150203, page=1, was_free=True)
+            self.assertEqual(res.status, "success")
+            self.assertEqual(res.current, 4)
+            self.assertEqual(res.coin, 2469)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "https://www.nodeseek.com/api/progress/today?scope=freelike")
+        self.assertEqual(calls[0][1], "GET")
+        self.assertEqual(calls[1][0], "https://www.nodeseek.com/api/statistics/like")
+        self.assertEqual(calls[1][1], "POST")
+        sent_body = json.loads((calls[1][2] or b"{}").decode("utf-8"))
+        self.assertEqual(sent_body, {"commentId": 15272606, "action": "add"})
+
+        no_cookie_client = NodeSeekClient(Config(cookie=""))
+        with self.assertRaises(AuthRequiredError):
+            no_cookie_client.give_drumstick(comment_id=15272606)
+
+    def test_post_html_parses_like_count_and_renders_drumstick(self) -> None:
+        embedded = {
+            "user": {"member_id": 100, "member_name": "me", "rank": 4, "coin": 2000},
+            "postData": {
+                "title": "鸡腿测试贴",
+                "category": "tech",
+                "comments": [
+                    {
+                        "floorIndex": 0,
+                        "commentId": 9001,
+                        "markdown": "主楼正文",
+                        "likeCount": 7,
+                        "liked": True,
+                        "poster": {"uid": 200, "isMe": False},
+                    }
+                ],
+            },
+        }
+        b64 = base64.b64encode(json.dumps(embedded).encode("utf-8")).decode("ascii")
+        html = (
+            "<html><body><h1>鸡腿测试贴</h1>"
+            f'<script id="temp-script" type="application/json">{b64}</script>'
+            '<div class="content-item"><a class="author-name">alice</a>'
+            '<a class="floor-link">#0</a><article class="post-content"><p>主楼正文</p></article></div>'
+            "</body></html>"
+        )
+        from nodeseek_cli.ui import render_post_detail
+
+        detail = parse_post_html(html, post_id=12345, page=1)
+        self.assertEqual(len(detail.floors), 1)
+        self.assertEqual(detail.floors[0].like_count, 7)
+        self.assertTrue(detail.floors[0].liked)
+        rendered = render_post_detail(detail)
+        self.assertIn("🍗 7", rendered)
+        self.assertIn("已投喂", rendered)
+
+    def test_cli_like_parser_and_flow(self) -> None:
+        from io import StringIO
+        from nodeseek_cli.cli import cmd_like
+        from nodeseek_cli.parsers import PostDetail, PostFloor
+
+        parser = build_parser()
+        ns = parser.parse_args(["like", "1150203", "-f", "2", "-y", "--json"])
+        self.assertEqual(ns.target, "1150203")
+        self.assertEqual(ns.floor, 2)
+        self.assertTrue(ns.yes)
+        self.assertTrue(ns.json)
+
+        ns_alias = parser.parse_args(["jt", "--quota", "--json"])
+        self.assertTrue(ns_alias.quota)
+
+        fake_detail = PostDetail(
+            post_id=1150203,
+            page=1,
+            title="测试帖",
+            author="alice",
+            category="tech",
+            link="https://www.nodeseek.com/post-1150203-1",
+            floors=[
+                PostFloor(floor="#0", author="alice", time_str="2026-12-23", content="hello", is_op=True, comment_id=5550, like_count=2, liked=False),
+                PostFloor(floor="#1", author="bob", time_str="2026-12-23", content="reply", is_op=False, comment_id=5551, like_count=0, liked=False),
+            ],
+        )
+
+        # 1. Free quota available -> succeeds without -y
+        args_free = parser.parse_args(["like", "https://www.nodeseek.com/post-1150203-1#1", "--json"])
+        buf = StringIO()
+        with patch("nodeseek_cli.cli.load_config", return_value=Config(cookie="s=1")), \
+             patch("nodeseek_cli.cli.NodeSeekClient.fetch_post", return_value=fake_detail), \
+             patch("nodeseek_cli.cli.NodeSeekClient.fetch_free_like_quota", return_value=FreeLikeQuota(3, 1)), \
+             patch("nodeseek_cli.cli.NodeSeekClient.give_drumstick", return_value=LikeResult("success", "ok", comment_id=5551, post_id=1150203, current=1, coin=2469, was_free=True)) as mock_give, \
+             patch("sys.stdout", buf):
+            rc = cmd_like(args_free)
+        self.assertEqual(rc, 0)
+        mock_give.assert_called_once_with(comment_id=5551, post_id=1150203, page=1, was_free=True)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "success")
+        self.assertEqual(payload["current"], 1)
+
+        # 2. Paid (free quota exhausted) without -y in non-tty -> confirm_required
+        args_paid = parser.parse_args(["like", "1150203", "--json"])
+        buf2 = StringIO()
+        with patch("nodeseek_cli.cli.load_config", return_value=Config(cookie="s=1")), \
+             patch("nodeseek_cli.cli.NodeSeekClient.fetch_post", return_value=fake_detail), \
+             patch("nodeseek_cli.cli.NodeSeekClient.fetch_free_like_quota", return_value=FreeLikeQuota(3, 3)), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", buf2):
+            rc2 = cmd_like(args_paid)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(json.loads(buf2.getvalue())["status"], "confirm_required")
+
+    def test_tui_like_slash_command_free_and_paid_confirm(self) -> None:
+        from nodeseek_cli.client import LoginStatus
+        from nodeseek_cli.parsers import PostDetail, PostFloor, UserProfile
+        from nodeseek_cli.tui import match_slash_commands
+
+        matches = match_slash_commands("/like")
+        self.assertTrue(any(c.name == "/like" for c in matches))
+        self.assertTrue(any(c.name == "/like" for c in match_slash_commands("/jt")))
+
+        app = NodeSeekTUI()
+        app.cfg = Config(cookie="s=1")
+        app.client.config = app.cfg
+        app.view = "post"
+        app.login_status = LoginStatus(
+            logged_in=True,
+            state="logged_in",
+            user=UserProfile(member_id=100, username="me", rank=4, coin=2000),
+        )
+        app.current_post = PostDetail(
+            post_id=1150203,
+            page=1,
+            title="测试帖",
+            author="alice",
+            category="tech",
+            link="https://www.nodeseek.com/post-1150203-1",
+            floors=[
+                PostFloor(floor="#0", author="alice", time_str="2026-12-23", content="body", is_op=True, comment_id=7001, like_count=1, liked=False),
+            ],
+        )
+        app.selected_floor_idx = 0
+
+        # Run async tasks synchronously for deterministic testing
+        def run_sync(_label, fn):
+            fn()
+
+        app._run_async = run_sync  # type: ignore[method-assign]
+
+        # Paid quota exhausted -> first call asks for confirmation, second call tips!
+        with patch.object(app.client, "fetch_free_like_quota", return_value=FreeLikeQuota(3, 3)), \
+             patch.object(app.client, "give_drumstick", return_value=LikeResult("success", "ok", comment_id=7001, post_id=1150203, current=2, coin=1999, was_free=False)) as mock_give:
+            app._handle_slash_command("/like")
+            mock_give.assert_not_called()
+            self.assertEqual(app._like_confirm_cid, 7001)
+            self.assertIn("消耗 1 鸡腿", app.status_msg)
+
+            app._handle_slash_command("/like #0")
+            mock_give.assert_called_once()
+            self.assertTrue(app.current_post.floors[0].liked)
+            self.assertEqual(app.current_post.floors[0].like_count, 2)
+            self.assertEqual(app.login_status.user.coin, 1999)
+            self.assertIn("已给 #0(alice) 投喂鸡腿", app.status_msg)
 
 
 if __name__ == "__main__":

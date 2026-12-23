@@ -747,6 +747,8 @@ class PostFloor:
     raw_markdown: str = ""
     is_me: bool = False
     author_id: int | None = None
+    like_count: int = 0
+    liked: bool = False
 
     def editable_markdown(self) -> str:
         return self.raw_markdown if self.raw_markdown else self.content
@@ -761,6 +763,8 @@ class PostFloor:
             "comment_id": self.comment_id,
             "is_me": self.is_me,
             "author_id": self.author_id,
+            "like_count": self.like_count,
+            "liked": self.liked,
         }
         if self.raw_markdown:
             data["raw_markdown"] = self.raw_markdown
@@ -1832,6 +1836,8 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
             cid = None
             raw_md = ""
             is_me = False
+            like_count = 0
+            liked = False
             author_id: int | None = item.get("author_id")
             ec_obj: dict[str, Any] | None = None
             fm = re.search(r"(\d+)", floor_label)
@@ -1847,6 +1853,12 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                     cid = int(raw_cid)
                 if isinstance(ec_obj.get("markdown"), str):
                     raw_md = ec_obj["markdown"]
+                raw_like_count = ec_obj.get("likeCount")
+                if isinstance(raw_like_count, (int, float)):
+                    like_count = max(0, int(raw_like_count))
+                elif isinstance(raw_like_count, str) and raw_like_count.isdigit():
+                    like_count = int(raw_like_count)
+                liked = bool(ec_obj.get("liked", False))
                 poster_obj = ec_obj.get("poster")
                 if isinstance(poster_obj, dict):
                     is_me = bool(poster_obj.get("isMe", False))
@@ -1876,6 +1888,8 @@ def parse_post_html(html_text: str, post_id: int, page: int = 1, base_url: str =
                     raw_markdown=raw_md,
                     is_me=is_me,
                     author_id=author_id,
+                    like_count=like_count,
+                    liked=liked,
                 )
             )
     elif parser.standalone_articles:

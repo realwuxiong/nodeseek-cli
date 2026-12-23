@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -1379,6 +1380,289 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0 if res.status == "success" else (2 if res.status == "unauthorized" else 1)
 
 
+def cmd_like(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    client = NodeSeekClient(cfg, timeout=args.timeout)
+    as_json = bool(getattr(args, "json", False))
+    check_quota_only = bool(getattr(args, "quota", False))
+    raw_target = getattr(args, "target", None)
+    raw_cid = getattr(args, "comment_id", None)
+
+    if check_quota_only and not raw_target and raw_cid is None:
+        try:
+            quota = client.fetch_free_like_quota()
+        except AuthRequiredError as exc:
+            if as_json:
+                print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            if as_json:
+                print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            if as_json:
+                print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(json.dumps({"status": "ok", "quota": quota.to_dict()}, ensure_ascii=False, indent=2))
+        else:
+            if quota.is_free:
+                print(
+                    paint(
+                        f"🍗 今日免费投喂鸡腿额度: 剩余 {quota.remaining} / {quota.max_free_like} 次（已用 {quota.free_like_used} 次）",
+                        Style.GREEN,
+                        Style.BOLD,
+                    )
+                )
+            else:
+                print(
+                    paint(
+                        f"🍗 今日免费投喂鸡腿额度已用完（{quota.free_like_used} / {quota.max_free_like}），后续投喂每次消耗 1 个鸡腿。",
+                        Style.YELLOW,
+                        Style.BOLD,
+                    )
+                )
+        return 0
+
+    if not raw_target and raw_cid is None:
+        print(
+            paint("错误: 请指定要投喂鸡腿的帖子编号/ID/链接（或使用 --comment-id / --quota）。", Style.RED),
+            file=sys.stderr,
+        )
+        return 1
+
+    post_id: int | None = None
+    parsed_page: int | None = None
+    anchor_floor: int | None = None
+    if raw_target:
+        m_anchor = re.search(r"#(\d+)\s*$", raw_target.strip())
+        if m_anchor and ("post-" in raw_target or "http" in raw_target):
+            anchor_floor = int(m_anchor.group(1))
+        post_id, parsed_page, _ = _resolve_target(raw_target)
+        if post_id is None and raw_cid is None:
+            print(paint(f"错误: 无法识别帖子编号或链接 '{raw_target}'。", Style.RED), file=sys.stderr)
+            return 1
+
+    raw_floor = getattr(args, "floor", None)
+    if raw_floor is not None:
+        target_floor_num = max(0, int(raw_floor))
+    elif anchor_floor is not None:
+        target_floor_num = max(0, anchor_floor)
+    else:
+        target_floor_num = 0
+
+    page_num = (
+        floor_to_page(target_floor_num)
+        if target_floor_num > 0
+        else max(1, parsed_page or 1)
+    )
+    comment_id: int | None = int(raw_cid) if raw_cid is not None else None
+    target_author = ""
+    target_floor_label = f"#{target_floor_num}"
+
+    if comment_id is None:
+        if post_id is None:
+            print(paint("错误: 无法确定目标帖子 ID。", Style.RED), file=sys.stderr)
+            return 1
+        try:
+            detail = client.fetch_post(post_id, page=page_num)
+        except AuthRequiredError as exc:
+            if as_json:
+                print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 2
+        except CloudflareChallengeError as exc:
+            if as_json:
+                print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        except NodeSeekError as exc:
+            if as_json:
+                print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+            return 1
+
+        found_floor = next((f for f in detail.floors if f.floor == target_floor_label), None)
+        if found_floor is None and target_floor_num == 0 and detail.floors and page_num == 1:
+            found_floor = detail.floors[0]
+        if found_floor is None:
+            msg = f"在帖子 #{post_id} 第 {page_num} 页未找到 {target_floor_label} 楼。"
+            if as_json:
+                print(json.dumps({"status": "error", "message": msg}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {msg}", Style.RED), file=sys.stderr)
+            return 1
+
+        target_author = found_floor.author
+        target_floor_label = found_floor.floor
+        if found_floor.is_me:
+            msg = f"不能给自己发表的 {target_floor_label} 楼投喂鸡腿。"
+            if as_json:
+                print(json.dumps({"status": "error", "message": msg}, ensure_ascii=False))
+            else:
+                print(paint(f"提示: {msg}", Style.YELLOW), file=sys.stderr)
+            return 1
+        if found_floor.liked:
+            msg = f"已经给帖子 #{post_id} 的 {target_floor_label} 楼（{target_author}）投喂过鸡腿了。"
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "already",
+                            "message": msg,
+                            "post_id": post_id,
+                            "comment_id": found_floor.comment_id,
+                            "current": found_floor.like_count,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(paint(f"• {msg}", Style.YELLOW))
+            return 0
+        comment_id = found_floor.comment_id
+        if comment_id is None:
+            msg = f"无法获取帖子 #{post_id} {target_floor_label} 楼的 commentId，请确认已登录且页面完整。"
+            if as_json:
+                print(json.dumps({"status": "error", "message": msg}, ensure_ascii=False))
+            else:
+                print(paint(f"错误: {msg}", Style.RED), file=sys.stderr)
+            return 1
+
+    quota = None
+    try:
+        quota = client.fetch_free_like_quota(post_id=post_id)
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError:
+        quota = None
+
+    was_free: bool | None = quota.is_free if quota is not None else None
+    if was_free is not True and not getattr(args, "yes", False):
+        if quota is not None:
+            prompt_msg = (
+                f"注意: 今日免费投喂额度已用完（{quota.free_like_used}/{quota.max_free_like}），"
+                f"本次投喂将消耗 1 个鸡腿，是否继续？[y/N]: "
+            )
+            non_tty_msg = (
+                f"今日免费投喂额度已用完（{quota.free_like_used}/{quota.max_free_like}），"
+                "本次投喂将消耗 1 个鸡腿；非交互模式下请添加 -y/--yes 确认。"
+            )
+        else:
+            prompt_msg = "注意: 无法确认今日免费投喂额度，本次投喂可能消耗 1 个鸡腿，是否继续？[y/N]: "
+            non_tty_msg = "无法确认今日免费投喂额度，本次投喂可能消耗 1 个鸡腿；非交互模式下请添加 -y/--yes 确认。"
+
+        if sys.stdin.isatty() and not as_json:
+            try:
+                ans = input(paint(prompt_msg, Style.YELLOW)).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n已取消。")
+                return 1
+            if ans not in ("y", "yes"):
+                print("已取消投喂。")
+                return 0
+        else:
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "confirm_required",
+                            "message": non_tty_msg,
+                            "quota": quota.to_dict() if quota else None,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(paint(f"错误: {non_tty_msg}", Style.YELLOW), file=sys.stderr)
+            return 1
+
+    try:
+        res = client.give_drumstick(
+            comment_id=comment_id,
+            post_id=post_id,
+            page=page_num,
+            was_free=was_free,
+        )
+    except AuthRequiredError as exc:
+        if as_json:
+            print(json.dumps({"status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 2
+    except CloudflareChallengeError as exc:
+        if as_json:
+            print(json.dumps({"status": "cloudflare_challenge", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+        return 3
+    except NodeSeekError as exc:
+        if as_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if as_json:
+        out = res.to_dict()
+        if quota is not None:
+            out["quota_before"] = quota.to_dict()
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif res.status == "success":
+        cost_note = (
+            f"本次免费，今日剩余 {max(0, quota.remaining - 1)}/{quota.max_free_like} 次"
+            if (quota is not None and quota.is_free)
+            else "消耗 1 鸡腿"
+        )
+        who = f"（{target_author}）" if target_author else ""
+        print(paint(f"✓ 投喂鸡腿成功！({cost_note})", Style.GREEN, Style.BOLD))
+        details: list[str] = []
+        if post_id is not None:
+            details.append(f"目标: #{post_id} {target_floor_label}{who}")
+        else:
+            details.append(f"commentId: {comment_id}")
+        if res.current is not None:
+            details.append(f"该楼鸡腿: 🍗 {res.current}")
+        if res.coin is not None:
+            details.append(f"我的鸡腿余额: {res.coin}")
+        if details:
+            print("  " + " · ".join(details))
+        if post_id is not None:
+            anchor = f"#{target_floor_num}" if target_floor_num > 0 else ""
+            loc = f"{cfg.base_url}/post-{post_id}-{page_num}{anchor}"
+            print(f"  链接: {paint(loc, Style.BLUE)}")
+    elif res.status == "already":
+        print(paint(f"• {res.message}", Style.YELLOW, Style.BOLD))
+    elif res.status == "unauthorized":
+        print(paint(f"✗ 投喂失败: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+    else:
+        print(paint(f"✗ 投喂失败（HTTP {res.http_status}）: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
+
+    if res.status in ("success", "already"):
+        return 0
+    return 2 if res.status == "unauthorized" else 1
+
+
 def cmd_user(args: argparse.Namespace) -> int:
     cfg = load_config()
     client = NodeSeekClient(cfg, timeout=args.timeout)
@@ -2013,6 +2297,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  nodeseek post 1                 # 查看列表中第 1 篇帖子详情与评论\n"
             "  nodeseek new -c tech -t 标题 正文 # 发布新帖子（支持 -f 文件 / --editor）\n"
             "  nodeseek comment 1147531 前排支持 # 对指定帖子发表评论\n"
+            "  nodeseek like 1147531           # 给指定帖子主楼投喂鸡腿（-f 2 给 #2 楼）\n"
             "  nodeseek notify                 # 查看未读通知（@我 / 主题回复 / 私信）\n"
             "  nodeseek notify watch           # 后台实时监听新通知并响铃提醒\n"
             "  nodeseek whoami                 # 查看当前账号登录状态与鸡腿\n"
@@ -2173,6 +2458,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_edit.add_argument("-y", "--yes", action="store_true", help="跳过交互确认（如公开帖改为私有扣 10 鸡腿提示）")
     p_edit.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_edit.set_defaults(func=cmd_edit)
+
+    # like / tip / feed (投喂鸡腿)
+    p_like = sub.add_parser(
+        "like",
+        aliases=["tip", "feed", "chicken", "jt"],
+        help="给帖子或指定楼层投喂鸡腿（加鸡腿，支持免费额度查询）",
+    )
+    p_like.add_argument(
+        "target",
+        nargs="?",
+        help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接（支持 #楼层 锚点）",
+    )
+    p_like.add_argument(
+        "-f",
+        "--floor",
+        type=int,
+        help="投喂指定楼层（如 -f 2；省略或 0 表示主楼 #0）",
+    )
+    p_like.add_argument("--comment-id", type=int, help="直接指定目标楼层的 commentId")
+    p_like.add_argument(
+        "-q",
+        "--quota",
+        action="store_true",
+        help="仅查询今日剩余免费投喂鸡腿次数",
+    )
+    p_like.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="免费额度用完后跳过消耗 1 鸡腿的确认提示",
+    )
+    p_like.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_like.set_defaults(func=cmd_like)
 
     # whoami / status
     p_whoami = sub.add_parser("whoami", aliases=["me", "status"], help="查看当前登录账号状态、等级与鸡腿")
