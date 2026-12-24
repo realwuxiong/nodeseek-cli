@@ -15,6 +15,7 @@ images = ["Pillow>=10.0"]
 
 [project.scripts]
 nodeseek = "nodeseek_cli.cli:main"
+ns = "nodeseek_cli.cli:main"
 nscli = "nodeseek_cli.cli:main"
 
 [tool.setuptools.packages.find]

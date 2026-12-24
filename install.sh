@@ -502,8 +502,15 @@ do_uninstall() {
         fi
     fi
 
+    local removed_names=("${BIN_DIR}/nodeseek" "${BIN_DIR}/nscli")
+    if [[ -L "${BIN_DIR}/ns" || -e "${BIN_DIR}/ns" ]]; then
+        if grep -q "nodeseek_cli\.cli" "${BIN_DIR}/ns" 2>/dev/null; then
+            rm -f "${BIN_DIR}/ns"
+            removed_names+=("${BIN_DIR}/ns")
+        fi
+    fi
     rm -f "${BIN_DIR}/nodeseek" "${BIN_DIR}/nscli"
-    ok "已移除命令入口: ${BIN_DIR}/nodeseek, ${BIN_DIR}/nscli"
+    ok "已移除命令入口: ${removed_names[*]}"
 
     if [[ -d "$INSTALL_DIR" && -d "$INSTALL_DIR/nodeseek_cli" ]]; then
         rm -rf "$INSTALL_DIR"
@@ -625,7 +632,17 @@ write_launchers() {
             *) use_deps=1 ;;
         esac
     fi
-    for name in nodeseek nscli; do
+    local installed_names=()
+    for name in nodeseek ns nscli; do
+        local target="${BIN_DIR}/${name}"
+        # Never follow or clobber a foreign symlink/binary for short alias `ns`
+        if [[ "$name" == "ns" ]] && { [[ -L "$target" ]] || [[ -e "$target" ]]; }; then
+            if ! grep -q "nodeseek_cli\.cli" "$target" 2>/dev/null; then
+                warn "检测到 ${target} 已存在且属于其他程序，已保留原命令；请使用 nodeseek 或 nscli 启动。"
+                continue
+            fi
+        fi
+        rm -f "$target"
         {
             printf '#!%s\n' "${PYTHON_BIN}"
             printf 'import sys\n\n'
@@ -636,10 +653,11 @@ write_launchers() {
             printf '\nfrom nodeseek_cli.cli import main\n\n'
             printf 'if __name__ == "__main__":\n'
             printf '    raise SystemExit(main())\n'
-        } > "${BIN_DIR}/${name}"
-        chmod +x "${BIN_DIR}/${name}"
+        } > "$target"
+        chmod +x "$target"
+        installed_names+=("${target}")
     done
-    ok "已安装命令入口: ${BIN_DIR}/nodeseek 与 ${BIN_DIR}/nscli"
+    ok "已安装命令入口: ${installed_names[*]}"
 }
 
 main() {
@@ -673,7 +691,7 @@ main() {
     ok "安装完成！当前版本: ${ver}"
     echo ""
     echo "常用命令:"
-    echo "  nodeseek                       # 启动全屏交互界面"
+    echo "  nodeseek                       # 启动全屏交互界面（也可直接用 ns / nscli）"
     echo "  nodeseek config import-curl    # 导入浏览器 Cookie"
     echo "  nodeseek auto-checkin enable   # 开启每天 00:00 + 0~30分随机自动签到"
     echo "  nodeseek update                # 检查并一键更新到最新版本"
