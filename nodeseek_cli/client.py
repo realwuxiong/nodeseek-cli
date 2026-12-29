@@ -1018,17 +1018,15 @@ class NodeSeekClient:
             raise AuthRequiredError(f"Cookie 已失效或未登录，无法执行{action_label}。")
         if status != 200:
             raise NodeSeekError(f"{action_label}失败（HTTP {status}）")
-        try:
-            obj = json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise NodeSeekError(f"解析{action_label}响应失败: {exc}") from exc
-        if not isinstance(obj, dict):
+        obj, msg = _operation_response(status, body)
+        if obj is None:
             raise NodeSeekError(f"{action_label}返回数据格式异常。")
-        if obj.get("success") is False:
-            msg = str(obj.get("message") or obj.get("msg") or "请求失败").strip()
+        if obj.get("success", not is_post) is not True:
             low = msg.lower()
             if "未登录" in msg or "unauthorized" in low or "user not found" in low:
                 raise AuthRequiredError(f"Cookie 已失效或未登录（{msg}）")
+            if is_post and obj.get("success") is not False:
+                raise NodeSeekError(f"无法确认{action_label}结果，请先刷新核对。")
             raise NodeSeekError(f"{action_label}失败：{msg}")
         return obj
 
@@ -1039,7 +1037,10 @@ class NodeSeekClient:
             method="GET",
             action_label="获取未读通知数",
         )
-        return parse_unread_counts(data.get("unreadCount"))
+        raw = data.get("unreadCount", data.get("unViewedCount"))
+        if not isinstance(raw, dict) and _integer(raw) is None:
+            raise NodeSeekError("未读通知数返回数据格式异常。")
+        return parse_unread_counts(raw)
 
     def fetch_unread_count(self) -> int | None:
         """Best-effort unread total count (returns None on any error)."""
@@ -1149,8 +1150,7 @@ class NodeSeekClient:
             },
             action_label="发送私信",
         )
-        msg = str(data.get("message") or data.get("msg") or "发送成功").strip()
-        return True, msg
+        return True, _operation_message(data, "发送成功")
 
     def fetch_account_dashboard(
         self,
@@ -1209,13 +1209,17 @@ def _operation_response(http_status: int, body: str) -> tuple[dict[str, Any] | N
     except (ValueError, RecursionError):
         parsed = None
     payload = parsed if isinstance(parsed, dict) else None
+    return payload, _operation_message(payload, f"HTTP {http_status}")
+
+
+def _operation_message(payload: dict[str, Any] | None, default: str) -> str:
     message = (payload.get("message") or payload.get("msg")) if payload else None
     if isinstance(message, str):
         text = " ".join(message.split())
         text = "".join(ch for ch in text if ch.isprintable())
         if text:
-            return payload, text[:500]
-    return payload, f"HTTP {http_status}"
+            return text[:500]
+    return default
 
 
 def _integer(value: Any) -> int | None:

@@ -182,6 +182,19 @@ class TestHTTP(unittest.TestCase):
             self.assertEqual("csrf-token" in headers, path.startswith("/api/content/"))
             self.assertIsInstance(json.loads(body), dict)
 
+    def test_incomplete_notification_responses_are_not_success_or_zero(self) -> None:
+        self.responses["/api/notification/message/send"] = (200, {}, b"{}")
+        self.responses["/api/notification/reply-to-me/markViewed"] = (200, {}, b'{"success":"false"}')
+        with self.assertRaisesRegex(NodeSeekError, "无法确认"):
+            self.client.send_private_message(2, "text")
+        with self.assertRaisesRegex(NodeSeekError, "无法确认"):
+            self.client.mark_notifications_read("reply", ids=[1])
+        with self.assertRaises(NodeSeekError):
+            self.client.fetch_unread_counts()
+        self.responses["/api/notification/unread-count"] = (200, {}, b'{"unViewedCount":2}')
+        self.assertEqual(self.client.fetch_unread_counts().total, 2)
+        self.assertEqual(len(self.requests), 4)
+
     def test_public_resources_have_no_forum_headers_even_after_redirects(self) -> None:
         self.responses["/feed"] = (301, {"Location": self.other + "/rss"}, b"")
         rss = b"<rss><channel><item><guid>12</guid></item></channel></rss>"
