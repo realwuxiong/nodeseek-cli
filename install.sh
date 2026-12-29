@@ -14,6 +14,7 @@ CUSTOM_INSTALL_DIR=""
 CUSTOM_BIN_DIR=""
 PYTHON_BIN=""
 INSTALLED_METHOD=""
+TARBALL_TMP_DIR=""
 
 info()  { printf "\033[1;36m==>\033[0m %s\n" "$*"; }
 ok()    { printf "\033[1;32m✓\033[0m %s\n" "$*"; }
@@ -117,12 +118,19 @@ detect_default_dirs() {
 download_file() {
     local url="$1"
     local out="$2"
+    local agent="NodeSeek-Updater"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$out"
+        curl -fsSL -A "$agent" "$url" -o "$out"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$out" "$url"
+        wget -U "$agent" -qO "$out" "$url"
     elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$url" "$out"
+        python3 - "$url" "$out" "$agent" <<'PY'
+import shutil, sys, urllib.request
+
+request = urllib.request.Request(sys.argv[1], headers={"User-Agent": sys.argv[3]})
+with urllib.request.urlopen(request, timeout=30) as src, open(sys.argv[2], "wb") as dst:
+    shutil.copyfileobj(src, dst)
+PY
     else
         err "未找到 curl / wget，无法下载文件: $url"
         return 1
@@ -538,25 +546,10 @@ install_from_git() {
         git -C "$INSTALL_DIR" checkout --quiet --force -B "$BRANCH" FETCH_HEAD || return 1
     else
         info "正在从 GitHub 克隆 ${REPO} (${BRANCH}) 到 ${INSTALL_DIR} ..."
-        local saved_runtime=""
-        local rt
-        for rt in .python .venv .deps; do
-            if [[ -d "${INSTALL_DIR}/${rt}" ]]; then
-                [[ -z "$saved_runtime" ]] && saved_runtime="$(mktemp -d)"
-                mv "${INSTALL_DIR}/${rt}" "${saved_runtime}/${rt}"
-            fi
-        done
-        mkdir -p "$(dirname "$INSTALL_DIR")"
-        rm -rf "$INSTALL_DIR"
-        git clone --depth=1 --branch "$BRANCH" "$repo_url" "$INSTALL_DIR"
-        if [[ -n "$saved_runtime" ]]; then
-            for rt in .python .venv .deps; do
-                if [[ -d "${saved_runtime}/${rt}" ]]; then
-                    mv "${saved_runtime}/${rt}" "${INSTALL_DIR}/${rt}"
-                fi
-            done
-            rm -rf "$saved_runtime"
-        fi
+        # Called in an || list, where Bash disables errexit inside this function.
+        # Leave existing runtime directories in place for the tarball fallback.
+        mkdir -p "$(dirname "$INSTALL_DIR")" || return 1
+        git clone --depth=1 --branch "$BRANCH" "$repo_url" "$INSTALL_DIR" || return 1
     fi
     INSTALLED_METHOD="git"
 }
@@ -565,18 +558,16 @@ install_from_tarball() {
     local tar_url="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
     local tmp_dir
     tmp_dir="$(mktemp -d)"
+    TARBALL_TMP_DIR="$tmp_dir"
+    trap 'rm -rf -- "$TARBALL_TMP_DIR"' EXIT
 
     info "正在下载源码包 ${tar_url} ..."
-    if ! download_file "$tar_url" "$tmp_dir/src.tar.gz"; then
-        rm -rf "$tmp_dir"
-        exit 1
-    fi
+    download_file "$tar_url" "$tmp_dir/src.tar.gz" || exit 1
     tar -xzf "$tmp_dir/src.tar.gz" -C "$tmp_dir"
 
     local extracted
     extracted="$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    if [[ -z "$extracted" || ! -d "$extracted/nodeseek_cli" ]]; then
-        rm -rf "$tmp_dir"
+    if [[ -z "$extracted" || ! -f "$extracted/nodeseek_cli/cli.py" ]]; then
         err "解压源码包失败，未找到 nodeseek_cli 目录。"
         exit 1
     fi
@@ -588,29 +579,22 @@ install_from_tarball() {
     for f in README.md pyproject.toml install.sh .gitignore; do
         [[ -f "$extracted/$f" ]] && cp "$extracted/$f" "$INSTALL_DIR/"
     done
-    rm -rf "$tmp_dir"
     INSTALLED_METHOD="tarball"
 }
 
 write_tarball_meta() {
     [[ "$INSTALLED_METHOD" == "tarball" ]] || return 0
-    "${PYTHON_BIN}" - "$REPO" "$BRANCH" "$INSTALL_DIR" <<'PY'
-import json, sys, urllib.request
+    "${PYTHON_BIN}" - "$REPO" "$BRANCH" "$INSTALL_DIR" "$TARBALL_TMP_DIR/src.tar.gz" <<'PY'
+import json, re, sys, tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 repo, branch, inst_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-commit = ""
-try:
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/commits/{branch}",
-        headers={"User-Agent": "nodeseek-cli-installer", "Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        commit = str(data.get("sha") or "")
-except Exception:
-    pass
+# Git archives record the exact commit, even if the branch has since moved.
+with tarfile.open(sys.argv[4], "r:gz") as archive:
+    commit = archive.pax_headers.get("comment", "").strip()
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", commit):
+        commit = ""
 
 meta = {
     "repo": repo,
@@ -668,17 +652,21 @@ main() {
         exit 0
     fi
 
-    if command -v git >/dev/null 2>&1; then
-        if [[ -e "$INSTALL_DIR/.git" ]]; then
-            install_from_git
-        else
-            install_from_git || {
-                warn "git 克隆失败，自动回退为源码压缩包安装..."
-                install_from_tarball
-            }
-        fi
-    else
+    if [[ -d "$INSTALL_DIR" && ! -f "$INSTALL_DIR/nodeseek_cli/cli.py" ]] &&
+       [[ -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name .venv ! -name .python ! -name .deps -print -quit)" ]]; then
+        err "安装目录包含其他文件，请用 --dir 指定空目录或已有的 NodeSeek 安装目录。"
+        exit 1
+    fi
+
+    if [[ -e "$INSTALL_DIR/.git" ]]; then
+        install_from_git
+    elif [[ -f "$INSTALL_DIR/.install_meta.json" ]] || ! command -v git >/dev/null 2>&1; then
         install_from_tarball
+    else
+        install_from_git || {
+            warn "git 克隆失败，自动回退为源码压缩包安装..."
+            install_from_tarball
+        }
     fi
 
     ensure_python
@@ -687,7 +675,10 @@ main() {
     write_launchers
 
     local ver
-    ver="$("${BIN_DIR}/nodeseek" --version 2>/dev/null || echo "nodeseek-cli")"
+    if ! ver="$("${BIN_DIR}/nodeseek" --version)"; then
+        err "安装后启动检查失败，请检查 Python 环境和安装目录。"
+        exit 1
+    fi
     ok "安装完成！当前版本: ${ver}"
     echo ""
     echo "常用命令:"
