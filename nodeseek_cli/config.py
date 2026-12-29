@@ -532,13 +532,18 @@ def load_checkin_history(path: Path | None = None) -> list[dict[str, Any]]:
         return []
 
 
-def save_list_cache(items: list[dict[str, Any]], path: Path | None = None) -> None:
+def save_list_cache(items: list[dict[str, Any]], path: Path | None = None) -> bool:
+    """An unwritable optional cache must not prevent browsing."""
     cache_path = path or get_list_cache_path()
     payload = {
         "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "items": items,
     }
-    _write_json(cache_path, payload)
+    try:
+        _write_json(cache_path, payload)
+    except OSError:
+        return False
+    return True
 
 
 def load_list_cache(path: Path | None = None) -> list[dict[str, Any]]:
@@ -548,6 +553,12 @@ def load_list_cache(path: Path | None = None) -> list[dict[str, Any]]:
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         items = data.get("items", []) if isinstance(data, dict) else []
-        return items if isinstance(items, list) else []
+        # Dropping individual rows would silently change numbered post targets.
+        if not isinstance(items, list) or not all(
+            isinstance(row, dict) and type(row.get("post_id")) is int and row["post_id"] > 0
+            and isinstance(row.get("pub_timestamp", 0), (int, float)) for row in items
+        ):
+            return []
+        return items
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []

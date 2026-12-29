@@ -22,11 +22,12 @@ from nodeseek_cli.config import (
     get_list_cache_path,
     get_log_path,
     load_config,
+    load_list_cache,
     parse_login_input,
     save_config,
     save_list_cache,
 )
-from nodeseek_cli.parsers import MessageThread, PostDetail
+from nodeseek_cli.parsers import MessageThread, PostDetail, PostSummary
 from nodeseek_cli.tui import NodeSeekTUI
 
 
@@ -216,6 +217,37 @@ class TestPrivacy(unittest.TestCase):
                 save_config(Config(cookie="session=changed"))
         self.assertEqual(load_config().cookie, "session=saved")
         self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_browsing_survives_a_failed_cache_write_and_keeps_stdout_json(self) -> None:
+        post = PostSummary(500, "Example", "author", "tech", "/post-500-1", "")
+        app = NodeSeekTUI()
+        app.all_posts = [post]
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            patch("nodeseek_cli.config.os.replace", side_effect=OSError("disk full")),
+            patch("nodeseek_cli.cli.NodeSeekClient.fetch_rss", return_value=[post]),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            self.assertEqual(main(["list", "--rss", "--json"]), 0)
+            app._apply_filters()
+        self.assertEqual(app.posts, [post])
+        self.assertIn("列表缓存未更新", app._render_status_line(100))
+        self.assertIn("列表缓存未更新", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["posts"][0]["post_id"], 500)
+
+    def test_invalid_cache_never_renumbers_posts(self) -> None:
+        path = get_list_cache_path()
+        path.parent.mkdir(parents=True)
+        path.write_text('{"items":[{"post_id":1},null,{"post_id":5}]}')
+        self.assertEqual(load_list_cache(), [])
+
+    def test_failed_login_save_reports_an_error_without_echoing_input(self) -> None:
+        with patch("nodeseek_cli.config.os.replace", side_effect=OSError("disk full")):
+            code, output = self.run_cli("config", "import-curl", stdin=f"curl {DEFAULT_BASE_URL} -b session=secret")
+            self.assertEqual(code, 1)
+            self.assertNotIn("secret", output)
+            self.assertEqual(self.run_cli("config", "set", "--no-update-check")[0], 1)
 
     def test_owner_only_permissions_even_under_permissive_umask(self) -> None:
         old = os.umask(0)

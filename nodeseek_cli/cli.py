@@ -307,7 +307,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     if args.limit and args.limit > 0:
         filtered = filtered[: args.limit]
 
-    save_list_cache([p.to_dict() for p in filtered])
+    items = [p.to_dict() for p in filtered]
+    if not save_list_cache(items):
+        print("警告：列表缓存未更新，编号可能已过期，请用帖子链接或 ID。", file=sys.stderr)
 
     if args.json:
         payload = {
@@ -316,7 +318,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             "page": page_num,
             "total_pages": total_pages,
             "count": len(filtered),
-            "posts": [p.to_dict() for p in filtered],
+            "posts": items,
         }
         if keyword:
             payload["keyword"] = keyword
@@ -2277,7 +2279,11 @@ def cmd_config_set(args: argparse.Namespace) -> int:
         print("错误：请使用有效的 HTTP(S) 地址，主站地址不能带账号密码、查询参数或片段。", file=sys.stderr)
         return 1
 
-    path = save_config(cfg)
+    try:
+        path = save_config(cfg)
+    except OSError:
+        print("错误：无法保存配置，请检查目录权限和剩余空间。", file=sys.stderr)
+        return 1
     print(paint(f"✓ 配置已保存到 {path}（权限 600）", Style.GREEN))
     if args.cookie is not None or not has_explicit_flag:
         _print_cookie_diagnostics(cfg.cookie)
@@ -2327,7 +2333,11 @@ def cmd_config_import_curl(args: argparse.Namespace) -> int:
     cfg.cookie = cookie
     if ua:
         cfg.user_agent = ua
-    path = save_config(cfg)
+    try:
+        path = save_config(cfg)
+    except OSError:
+        print("错误：无法保存登录信息，请检查目录权限和剩余空间。", file=sys.stderr)
+        return 1
 
     print(paint(f"✓ 已从 cURL 导入配置并保存到 {path}", Style.GREEN))
     _print_cookie_diagnostics(cookie)

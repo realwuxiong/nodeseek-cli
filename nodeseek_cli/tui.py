@@ -814,6 +814,7 @@ class NodeSeekTUI:
         self.list_total_pages: int = 1
         self.list_source: str = "web"  # "web" | "search" | "rss"
         self._list_req_id: int = 0
+        self._list_cache_ok = True
 
         # Post detail view state
         self.current_post: PostDetail | None = None
@@ -1009,7 +1010,7 @@ class NodeSeekTUI:
         else:
             self.selected_idx = 0
             self.list_scroll = 0
-        save_list_cache([p.to_dict() for p in self.posts])
+        self._list_cache_ok = save_list_cache([p.to_dict() for p in self.posts])
 
     def load_list_async(self, *, page: int | None = None, reset_cursor: bool = False) -> None:
         target_page = max(1, page if page is not None else self.list_page)
@@ -6673,6 +6674,8 @@ class NodeSeekTUI:
                 op_cnt = sum(1 for fl in self.current_post.floors if fl.is_op)
                 op_prefix = f"只看楼主({op_cnt}/{len(self.current_post.floors)})  "
             extra_right = f"{op_prefix}滚动 {pct}%  第 {self.current_post.page}/{self.current_post.total_pages} 页"
+        elif self.view == "list" and not self._list_cache_ok:
+            extra_right = "列表缓存未更新"
         elif self.view == "help" and self._help_total_lines > 0:
             vh = self._viewport_height()
             total = self._help_total_lines
