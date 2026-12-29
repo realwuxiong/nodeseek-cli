@@ -33,6 +33,7 @@ from nodeseek_cli.autocheckin import (
 from nodeseek_cli.client import (
     AuthRequiredError,
     CloudflareChallengeError,
+    ForumAccessDeniedError,
     NodeSeekClient,
     NodeSeekError,
 )
@@ -226,77 +227,43 @@ def cmd_list(args: argparse.Namespace) -> int:
     fallback_note = ""
     current_user = None
 
-    if args.rss or args.rss_url:
-        source = "rss"
-        try:
+    try:
+        if args.rss or args.rss_url:
+            source = "rss"
             posts = client.fetch_rss(rss_url=args.rss_url)
-        except NodeSeekError as exc:
-            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
-            return 1
-    elif keyword:
-        try:
-            page_data = client.search_posts(
-                keyword,
-                category=cat_norm,
-                page=page_num,
-                sort_by=sort_used,
-            )
-            posts = page_data.posts
-            total_pages = page_data.total_pages
-            sort_used = page_data.sort_by
-            current_user = page_data.current_user
-            source = "search"
-        except AuthRequiredError as exc:
-            # Graceful fallback to current-page local filtering when not logged in
+        else:
             try:
+                if keyword:
+                    page_data = client.search_posts(keyword, category=cat_norm, page=page_num, sort_by=sort_used)
+                    source = "search"
+                else:
+                    page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
+            except AuthRequiredError as exc:
+                if not keyword:
+                    raise
                 page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
-                posts = page_data.posts
-                total_pages = page_data.total_pages
-                sort_used = page_data.sort_by
-                current_user = page_data.current_user
-                source = "web"
                 fallback_note = f"{exc} 已回退为仅筛选当前页（登录后启用官方全站搜索）。"
-            except CloudflareChallengeError as cf_exc:
-                try:
-                    posts = client.fetch_rss()
-                    source = "rss"
-                    fallback_note = f"{cf_exc} 已自动回退至官方 RSS 本地筛选。"
-                except NodeSeekError:
-                    print(paint(f"错误: {cf_exc}", Style.YELLOW), file=sys.stderr)
-                    return 3
-            except NodeSeekError as exc2:
-                print(paint(f"错误: {exc2}", Style.RED), file=sys.stderr)
-                return 1
-        except CloudflareChallengeError as exc:
-            try:
-                posts = client.fetch_rss()
-                source = "rss"
-                fallback_note = f"{exc} 已自动回退至官方 RSS 本地筛选。"
-            except NodeSeekError:
-                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
-                return 3
-        except NodeSeekError as exc:
-            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
-            return 1
-    else:
-        try:
-            page_data = client.fetch_post_list(category=cat_norm, page=page_num, sort_by=sort_used)
             posts = page_data.posts
             total_pages = page_data.total_pages
             sort_used = page_data.sort_by
             current_user = page_data.current_user
-        except CloudflareChallengeError as exc:
-            # Graceful fallback to RSS if main site challenges
-            try:
-                posts = client.fetch_rss()
-                source = "rss"
-                fallback_note = f"{exc} 已自动回退至官方 RSS。"
-            except NodeSeekError:
-                print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
-                return 3
-        except NodeSeekError as exc:
-            print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
-            return 1
+    except ForumAccessDeniedError as exc:
+        if source == "rss":
+            print(paint(f"错误: {exc}", Style.YELLOW), file=sys.stderr)
+            return 3
+        try:
+            posts = client.fetch_rss()
+        except NodeSeekError as rss_error:
+            print(paint(f"错误: {exc} RSS 读取失败：{rss_error}", Style.YELLOW), file=sys.stderr)
+            return 3
+        source = "rss"
+        fallback_note = f"{exc} 已回退至 RSS 公开摘要。" + ("关键词仅筛选摘要列表。" if keyword else "")
+    except NodeSeekError as exc:
+        print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
+        return 1
+
+    if source == "rss":
+        page_num = 1
 
     filtered = _filter_posts(
         posts,
@@ -460,7 +427,7 @@ def cmd_post(args: argparse.Namespace) -> int:
             my_uid = detail.current_user.member_id if detail.current_user is not None else None
             for lt in detail.lotteries:
                 client.resolve_lottery_status(lt, my_uid=my_uid)
-    except (CloudflareChallengeError, AuthRequiredError) as exc:
+    except (ForumAccessDeniedError, AuthRequiredError) as exc:
         summary = cached_summary
         if summary is None:
             try:
@@ -472,9 +439,7 @@ def cmd_post(args: argparse.Namespace) -> int:
                 pass
         if summary is not None:
             detail = _post_detail_from_summary(summary)
-            fallback_note = (
-                f"{exc} 当前仅展示 RSS 摘要；导入有效 Cookie 后可查看完整正文与回复。"
-            )
+            fallback_note = f"{exc} 当前仅展示摘要，未获取主站正文和回复。"
         else:
             print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
             print(paint(f"帖子链接: {cfg.base_url}/post-{post_id}-{page}", Style.BLUE), file=sys.stderr)

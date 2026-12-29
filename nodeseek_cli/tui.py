@@ -33,6 +33,7 @@ from nodeseek_cli.autocheckin import (
 from nodeseek_cli.client import (
     AuthRequiredError,
     CloudflareChallengeError,
+    ForumAccessDeniedError,
     LoginStatus,
     NodeSeekClient,
     NodeSeekError,
@@ -1018,16 +1019,24 @@ class NodeSeekTUI:
         with self._lock:
             self._list_req_id += 1
             req_id = self._list_req_id
+            client = self.client
             kw = self.search_keyword.strip()
             self.list_page = target_page
             if reset_cursor:
                 self.selected_idx = 0
                 self.list_scroll = 0
 
-        def _fallback_rss_locked(req_id_local: int, warn_prefix: str) -> None:
-            fetched = self.client.fetch_rss()
+        def fallback_rss(reason: ForumAccessDeniedError) -> None:
+            if req_id != self._list_req_id:
+                return
+            try:
+                fetched = client.fetch_rss()
+            except NodeSeekError as exc:
+                if req_id == self._list_req_id:
+                    self._set_status(f"{reason} RSS 读取失败：{exc}", "err")
+                return
             with self._lock:
-                if req_id_local != self._list_req_id:
+                if req_id != self._list_req_id:
                     return
                 self.all_posts = fetched
                 self.list_page = 1
@@ -1037,17 +1046,18 @@ class NodeSeekTUI:
                 if self.cfg.effective_cookie():
                     self.login_status = LoginStatus(
                         logged_in=False,
-                        state="cloudflare",
-                        message="触发 Cloudflare 验证，请用 /login 更新 Cookie",
+                        state="cloudflare" if isinstance(reason, CloudflareChallengeError) else "error",
+                        message=str(reason),
                     )
-                self.status_msg = f"{warn_prefix}（当前展示 {len(self.posts)} 篇）；输入 /login 更新 Cookie 恢复主站全量"
+                source = "RSS 摘要本地筛选" if kw else "RSS 公开摘要"
+                self.status_msg = f"已回退至 {source}（共 {len(self.posts)} 篇）。{reason}"
                 self.status_level = "warn"
                 self._dirty = True
 
         def task() -> None:
             if kw:
                 try:
-                    page_data = self.client.search_posts(
+                    page_data = client.search_posts(
                         kw,
                         category=cat_slug,
                         page=target_page,
@@ -1091,7 +1101,7 @@ class NodeSeekTUI:
                 except AuthRequiredError:
                     # Fall back to current-page local filtering when not logged in / cookie expired
                     try:
-                        page_data = self.client.fetch_post_list(
+                        page_data = client.fetch_post_list(
                             category=cat_slug,
                             page=target_page,
                             sort_by=self.sort_by,
@@ -1116,26 +1126,20 @@ class NodeSeekTUI:
                             )
                             self.status_level = "warn"
                             self._dirty = True
-                    except CloudflareChallengeError:
-                        try:
-                            _fallback_rss_locked(req_id, f"未登录且主站触发 Cloudflare，已回退 RSS 本地筛选「{kw}」")
-                        except NodeSeekError as exc2:
-                            self._set_status(f"拉取列表失败: {exc2}", "err")
+                    except ForumAccessDeniedError as exc:
+                        fallback_rss(exc)
                     except NodeSeekError as exc2:
                         self._set_status(f"回退拉取列表失败: {exc2}", "err")
                     return
-                except CloudflareChallengeError:
-                    try:
-                        _fallback_rss_locked(req_id, f"官方搜索触发 Cloudflare 验证，已临时回退 RSS 本地筛选「{kw}」")
-                    except NodeSeekError as exc2:
-                        self._set_status(f"拉取列表失败: {exc2}", "err")
+                except ForumAccessDeniedError as exc:
+                    fallback_rss(exc)
                     return
                 except NodeSeekError as exc:
                     self._set_status(f"官方全站搜索失败: {exc}", "err")
                     return
 
             try:
-                page_data = self.client.fetch_post_list(
+                page_data = client.fetch_post_list(
                     category=cat_slug,
                     page=target_page,
                     sort_by=self.sort_by,
@@ -1174,12 +1178,8 @@ class NodeSeekTUI:
                         )
                         self.status_level = "ok"
                     self._dirty = True
-            except CloudflareChallengeError:
-                # Graceful fallback to RSS if main site triggers Cloudflare verification
-                try:
-                    _fallback_rss_locked(req_id, "主站触发 Cloudflare 验证，已临时回退 RSS")
-                except NodeSeekError as exc2:
-                    self._set_status(f"拉取列表失败: {exc2}", "err")
+            except ForumAccessDeniedError as exc:
+                fallback_rss(exc)
             except NodeSeekError as exc:
                 self._set_status(f"拉取主站列表失败: {exc}", "err")
 
@@ -1855,7 +1855,7 @@ class NodeSeekTUI:
                     self._dirty = True
                 if detail.lotteries:
                     self._refresh_post_lotteries_async(detail, force=False)
-            except (CloudflareChallengeError, AuthRequiredError) as exc:
+            except (ForumAccessDeniedError, AuthRequiredError) as exc:
                 if req_id != self._post_req_id:
                     return
                 if summary_fallback is not None:
@@ -1887,7 +1887,7 @@ class NodeSeekTUI:
                         self.post_render_width = 0
                         self._pending_target_floor = None
                         self._pending_scroll_to_last_floor = False
-                        self.status_msg = "主站触发验证，仅显示 RSS 摘要（输入 /login 更新 Cookie 查看完整评论）"
+                        self.status_msg = f"当前仅显示摘要。{exc}"
                         self.status_level = "warn"
                         self._dirty = True
                 else:

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import threading
 import unittest
 import urllib.request
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+from nodeseek_cli.cli import main
 from nodeseek_cli.client import (
     AuthRequiredError,
     CloudflareChallengeError,
@@ -26,6 +29,7 @@ from nodeseek_cli.client import (
 from nodeseek_cli.config import Config
 from nodeseek_cli.transport import _RedirectHandler, http_origin
 from nodeseek_cli.images import ImageRenderError, fetch_image
+from nodeseek_cli.tui import NodeSeekTUI
 from nodeseek_cli.updater import UpdateError, _http_get_bytes
 
 
@@ -164,6 +168,68 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(headers["content-type"], "application/json")
         self.assertTrue(headers["csrf-token"])
         self.assertEqual(json.loads(data)["content"], "测试")
+
+    def test_denied_list_or_search_only_falls_back_to_public_summaries(self) -> None:
+        self.cfg.rss_url = self.other + "/feed"
+        self.responses["/feed"] = (200, {}, b"<rss><channel><item><guid>42</guid><title>test</title></item></channel></rss>")
+        for args, path in (
+            (["list", "-p", "4"], "/page-4"),
+            (["search", "test"], "/search?q=test&page=1"),
+        ):
+            self.requests.clear()
+            self.responses[path] = (403, {}, b"denied")
+            out = io.StringIO()
+            with (
+                self.subTest(path=path),
+                patch("nodeseek_cli.cli.load_config", return_value=self.cfg),
+                patch("nodeseek_cli.cli.save_list_cache", return_value=True),
+                redirect_stdout(out),
+            ):
+                self.assertEqual(main([*args, "--json"]), 0)
+                result = json.loads(out.getvalue())
+                self.assertEqual((result["source"], result["page"], result["count"]), ("rss", 1, 1))
+                self.assertIn("HTTP 403", result["note"])
+                self.assertEqual([r[2] for r in self.requests], [path, "/feed"])
+                self.assert_public(self.requests[1][3])
+
+    def test_tui_distinguishes_access_denial_from_a_challenge(self) -> None:
+        self.cfg.rss_url = self.other + "/feed"
+        self.responses["/feed"] = (200, {}, b"<rss><channel/></rss>")
+        with patch("nodeseek_cli.tui.load_config", return_value=self.cfg):
+            app = NodeSeekTUI()
+        for headers, state in (({}, "error"), ({"cf-mitigated": "challenge"}, "cloudflare")):
+            self.requests.clear()
+            self.responses["/page-1"] = (403, headers, b"denied")
+            with (
+                self.subTest(state=state),
+                patch.object(app, "_run_async", side_effect=lambda label, task: task()),
+                patch("nodeseek_cli.tui.save_list_cache", return_value=True),
+            ):
+                app.load_list_async()
+                self.assertEqual(app.list_source, "rss")
+                self.assertEqual(app.login_status.state, state)
+                self.assertEqual([r[2] for r in self.requests], ["/page-1", "/feed"])
+                self.assert_public(self.requests[1][3])
+
+    def test_denied_post_can_show_a_cached_summary_without_another_request(self) -> None:
+        self.responses["/post-500-1"] = (403, {}, b"denied")
+        out = io.StringIO()
+        with (
+            patch("nodeseek_cli.cli.load_config", return_value=self.cfg),
+            patch("nodeseek_cli.cli.load_list_cache", return_value=[{"post_id": 500, "description": "preview"}]),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(main(["post", "500", "--json"]), 0)
+        result = json.loads(out.getvalue())
+        self.assertIn("HTTP 403", result["note"])
+        self.assertEqual(result["floors"][0]["content"], "preview")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_drand_uses_only_the_public_transport(self) -> None:
+        with patch.object(self.client, "_request", return_value=(200, {}, '{"randomness":"demo"}')) as request:
+            self.assertEqual(self.client.fetch_drand_randomness(1798027200000), "demo")
+        self.assertTrue(request.call_args.kwargs["public"])
+        self.assertEqual(request.call_args.kwargs["headers"], {"Accept": "application/json"})
 
     def test_api_header_and_body_contracts(self) -> None:
         self.client.checkin(random_mode=False)

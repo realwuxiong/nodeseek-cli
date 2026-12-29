@@ -59,7 +59,11 @@ class NodeSeekError(Exception):
     """Base error for NodeSeek CLI operations."""
 
 
-class CloudflareChallengeError(NodeSeekError):
+class ForumAccessDeniedError(NodeSeekError):
+    """Forum content was denied. Only public summaries may be available."""
+
+
+class CloudflareChallengeError(ForumAccessDeniedError):
     """Raised when NodeSeek responds with a Cloudflare verification challenge."""
 
 
@@ -357,6 +361,8 @@ class NodeSeekClient:
             method="GET",
             headers=headers,
         )
+        if status == 403:
+            raise ForumAccessDeniedError("主站拒绝了列表请求（HTTP 403）。")
         if status == 404:
             raise NodeSeekError(f"板块或页码不存在（HTTP 404: {url}）。")
         if status != 200:
@@ -416,6 +422,8 @@ class NodeSeekClient:
             raise NodeSeekError(f"官方搜索返回重定向（HTTP {status}）。")
         if status == 401:
             raise AuthRequiredError("官方全站搜索需要登录，请先配置有效的 Cookie。")
+        if status == 403:
+            raise ForumAccessDeniedError("主站拒绝了搜索请求（HTTP 403）。")
         if status == 404:
             # NodeSeek returns HTTP 404 for /search when no posts match the query (or page exceeds results)
             if "temp-script" in body:
@@ -456,6 +464,8 @@ class NodeSeekClient:
             raise NodeSeekError(f"帖子 #{post_id} 不存在或已被删除（HTTP 404）。")
         if status == 401:
             raise AuthRequiredError("该帖子需要登录查看，请先配置有效的 Cookie。")
+        if status == 403:
+            raise ForumAccessDeniedError("主站拒绝了帖子请求（HTTP 403）。")
         if status != 200:
             raise NodeSeekError(f"获取帖子失败（HTTP {status}）")
         return parse_post_html(body, post_id=post_id, page=page, base_url=self.config.base_url)
