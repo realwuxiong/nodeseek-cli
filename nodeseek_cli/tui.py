@@ -817,7 +817,7 @@ class NodeSeekTUI:
         self.post_scroll: int = 0
         self.post_only_op: bool = False
         self._pending_scroll_to_last_floor: bool = False
-        self._op_scan_req_id: int = 0
+        self._post_req_id: int = 0
         self._post_lotteries_cache: dict[int, list[LotteryInfo]] = {}
         self._lottery_req_id: int = 0
         self.post_rendered_lines: list[str] = []
@@ -968,13 +968,15 @@ class NodeSeekTUI:
 
     def _run_async(self, label: str, fn: Callable[[], None]) -> None:
         with self._lock:
+            client = self.client
             self.busy_count += 1
             self.busy_label = label
             self._dirty = True
 
         def worker() -> None:
             try:
-                fn()
+                if client is self.client:
+                    fn()
             finally:
                 with self._lock:
                     self.busy_count = max(0, self.busy_count - 1)
@@ -1189,6 +1191,8 @@ class NodeSeekTUI:
         first_seen = not self._unread_initialized
         self.unread_counts = counts
         self._unread_initialized = True
+        # A fresh page or manual refresh also satisfies the next scheduled poll.
+        self._last_unread_poll = time.monotonic()
         if self.login_status.user is not None:
             self.login_status.user.unread_counts = counts
             self.login_status.user.unread_count = counts.total
@@ -1221,32 +1225,40 @@ class NodeSeekTUI:
 
     def poll_unread_async(self) -> None:
         """Lightweight background unread-count poll for live notification reminders."""
-        if not self.cfg.effective_cookie():
-            return
         with self._lock:
-            if self._unread_poll_inflight:
+            if self._unread_poll_inflight or not self.login_status.logged_in or not self.cfg.effective_cookie():
                 return
+            client = self.client
             self._unread_poll_inflight = True
-            self._last_unread_poll = time.monotonic()
+            started = self._last_unread_poll = time.monotonic()
 
         def worker() -> None:
             refresh_view = False
             try:
-                counts = self.client.fetch_unread_counts()
+                counts = client.fetch_unread_counts()
                 with self._lock:
+                    if client is not self.client or started != self._last_unread_poll:
+                        return
                     prev_total = self.unread_counts.total
                     alerted = self._apply_unread_counts_locked(counts, notify_user=True)
                     if alerted or counts.total != prev_total:
                         self._dirty = True
                         if alerted and self.view == "notifications":
                             refresh_view = True
-            except Exception:
-                pass
+            except (AuthRequiredError, CloudflareChallengeError) as exc:
+                with self._lock:
+                    if client is self.client and started == self._last_unread_poll:
+                        state = "expired" if isinstance(exc, AuthRequiredError) else "cloudflare"
+                        self.login_status = LoginStatus(logged_in=False, state=state, message=str(exc))
+                        self._set_status("通知轮询已暂停，请检查登录状态并用 /login 更新凭证。", "warn")
+            except NodeSeekError:
+                return  # Retry transient errors at the next regular interval.
             finally:
                 with self._lock:
-                    self._unread_poll_inflight = False
-            if refresh_view:
-                self.open_notifications_async(open_view=False, auto_pick_unread=False)
+                    if client is self.client:
+                        self._unread_poll_inflight = False
+            if refresh_view and client is self.client:
+                self.open_notifications_async(open_view=False, auto_pick_unread=False, known_counts=counts)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1272,6 +1284,7 @@ class NodeSeekTUI:
         tab: str | None = None,
         open_view: bool = True,
         auto_pick_unread: bool = True,
+        known_counts: UnreadCounts | None = None,
     ) -> None:
         if not self.cfg.effective_cookie():
             self._set_status("请先使用 /login 配置登录 Cookie 后再查看通知。", "warn")
@@ -1305,18 +1318,23 @@ class NodeSeekTUI:
                 self.notify_selected_idx = 0
                 self.notify_scroll = 0
 
+        client = self.client
+        my_uid = self.login_status.user.member_id if self.login_status.user else None
+
         def task() -> None:
             try:
-                counts = self.client.fetch_unread_counts()
-                at_me = self.client.fetch_at_me_notifications()
-                replies = self.client.fetch_reply_notifications()
-                my_uid = self.login_status.user.member_id if self.login_status.user else None
-                convs = self.client.fetch_message_conversations(my_uid=my_uid)
+                counts = known_counts or client.fetch_unread_counts()
+                at_me = client.fetch_at_me_notifications()
+                replies = client.fetch_reply_notifications()
+                convs = client.fetch_message_conversations(my_uid=my_uid)
                 with self._lock:
+                    if client is not self.client:
+                        return
                     self.notify_at_me = at_me
                     self.notify_replies = replies
                     self.notify_conversations = convs
-                    self._apply_unread_counts_locked(counts, notify_user=False)
+                    if known_counts is None:
+                        self._apply_unread_counts_locked(counts, notify_user=False)
                     if open_view and tab_idx_override is None and auto_pick_unread and counts.total > 0:
                         if counts.at_me > 0:
                             self.notify_tab_idx = 0
@@ -1346,14 +1364,18 @@ class NodeSeekTUI:
         item_id: int | None = None,
         silent: bool = False,
     ) -> None:
+        client = self.client
+
         def task() -> None:
             try:
                 if item_id is not None:
-                    self.client.mark_notifications_read(kind, ids=[item_id])
+                    client.mark_notifications_read(kind, ids=[item_id])
                 else:
-                    self.client.mark_notifications_read(kind, mark_all=True)
-                counts = self.client.fetch_unread_counts()
+                    client.mark_notifications_read(kind, mark_all=True)
+                counts = client.fetch_unread_counts()
                 with self._lock:
+                    if client is not self.client:
+                        return
                     self._apply_unread_counts_locked(counts, notify_user=False)
                     if kind in ("at_me", "all"):
                         for it in self.notify_at_me:
@@ -1406,10 +1428,14 @@ class NodeSeekTUI:
             self.open_message_thread_async(conv.peer_id)
 
     def open_message_thread_async(self, peer_uid: int) -> None:
+        client = self.client
+        my_uid = self.login_status.user.member_id if self.login_status.user else None
+
         def task() -> None:
             try:
-                thread = self.client.fetch_message_thread(peer_uid)
-                my_uid = self.login_status.user.member_id if self.login_status.user else None
+                thread = client.fetch_message_thread(peer_uid)
+                if client is not self.client:
+                    return
                 unread_ids = [
                     m.id
                     for m in thread.messages
@@ -1417,7 +1443,7 @@ class NodeSeekTUI:
                 ]
                 if unread_ids:
                     try:
-                        self.client.mark_notifications_read("message", ids=unread_ids)
+                        client.mark_notifications_read("message", ids=unread_ids)
                         for m in thread.messages:
                             if m.id in unread_ids:
                                 m.viewed = True
@@ -1425,10 +1451,12 @@ class NodeSeekTUI:
                         pass
                 counts = None
                 try:
-                    counts = self.client.fetch_unread_counts()
+                    counts = client.fetch_unread_counts()
                 except NodeSeekError:
                     pass
                 with self._lock:
+                    if client is not self.client:
+                        return
                     self.current_thread = thread
                     self.view = "message_thread"
                     self.thread_render_width = 0
@@ -1637,12 +1665,18 @@ class NodeSeekTUI:
             self.open_post_async(cmt.post_id, page=cmt.page)
 
     def send_dm_async(self, peer_uid: int, content: str) -> None:
+        client = self.client
+
         def task() -> None:
             try:
-                _, msg = self.client.send_private_message(peer_uid, content, markdown=True)
+                _, msg = client.send_private_message(peer_uid, content, markdown=True)
+                if client is not self.client:
+                    return
                 self._set_status(f"私信已发送（{msg}），正在刷新对话...", "ok")
-                thread = self.client.fetch_message_thread(peer_uid)
+                thread = client.fetch_message_thread(peer_uid)
                 with self._lock:
+                    if client is not self.client:
+                        return
                     self.current_thread = thread
                     self.thread_render_width = 0
                     self.thread_scroll = 999999
@@ -1656,19 +1690,15 @@ class NodeSeekTUI:
 
         self._run_async("正在发送私信...", task)
 
-    def _check_login_sync(self, sample_post_id: int | None = None) -> None:
-        st = self.client.fetch_login_status(sample_post_id=sample_post_id)
-        with self._lock:
-            self.login_status = st
-            if st.logged_in and st.user:
-                self._apply_unread_counts_locked(st.user.unread_counts, notify_user=True)
-            self._dirty = True
-
     def check_login_async(self, *, announce: bool = False) -> None:
+        client = self.client
+
         def task() -> None:
             sample_id = self.all_posts[0].post_id if self.all_posts else None
-            st = self.client.fetch_login_status(sample_post_id=sample_id)
+            st = client.fetch_login_status(sample_post_id=sample_id)
             with self._lock:
+                if client is not self.client:
+                    return
                 self.login_status = st
                 if st.logged_in and st.user:
                     self._apply_unread_counts_locked(st.user.unread_counts, notify_user=not announce)
@@ -1687,6 +1717,7 @@ class NodeSeekTUI:
         self._run_async("正在检测账号登录状态...", task)
 
     def load_dashboard_async(self, *, open_view: bool = True) -> None:
+        client = self.client
         if open_view:
             if self.view not in ("help", "history", "login", "status", "autocheckin", "notifications", "message_thread"):
                 self.prev_view = self.view
@@ -1696,12 +1727,14 @@ class NodeSeekTUI:
         def task() -> None:
             sample_id = self.all_posts[0].post_id if self.all_posts else None
             try:
-                st, dash = self.client.fetch_account_dashboard(
+                st, dash = client.fetch_account_dashboard(
                     known_user=self.login_status.user,
                     sample_post_id=sample_id,
                 )
                 auto_st = get_auto_checkin_status(self.cfg)
                 with self._lock:
+                    if client is not self.client:
+                        return
                     self.login_status = st
                     self.auto_checkin_status = auto_st
                     if st.logged_in and st.user:
@@ -1738,16 +1771,23 @@ class NodeSeekTUI:
             is_new_post = self.current_post is None or self.current_post.post_id != post_id
             if is_new_post:
                 self.post_only_op = False
-            self._op_scan_req_id += 1
-            if scroll_to_last_floor:
-                self._pending_scroll_to_last_floor = True
+            self._post_req_id += 1
+            req_id = self._post_req_id
+            client = self.client
+            self._pending_scroll_to_last_floor = scroll_to_last_floor
 
         def task() -> None:
             try:
-                detail = self.client.fetch_post(post_id, page=page)
+                if req_id != self._post_req_id:
+                    return
+                detail = client.fetch_post(post_id, page=page)
+                if req_id != self._post_req_id:
+                    return
                 if go_last_page and detail.total_pages > detail.page:
-                    detail = self.client.fetch_post(post_id, page=detail.total_pages)
+                    detail = client.fetch_post(post_id, page=detail.total_pages)
                 with self._lock:
+                    if req_id != self._post_req_id:
+                        return
                     if detail.lotteries:
                         cached_lts = self._post_lotteries_cache.get(detail.post_id)
                         if cached_lts and len(cached_lts) == len(detail.lotteries):
@@ -1812,6 +1852,8 @@ class NodeSeekTUI:
                 if detail.lotteries:
                     self._refresh_post_lotteries_async(detail, force=False)
             except (CloudflareChallengeError, AuthRequiredError) as exc:
+                if req_id != self._post_req_id:
+                    return
                 if summary_fallback is not None:
                     detail = PostDetail(
                         post_id=summary_fallback.post_id,
@@ -1851,6 +1893,8 @@ class NodeSeekTUI:
                     self._set_status(str(exc), "warn")
             except NodeSeekError as exc:
                 with self._lock:
+                    if req_id != self._post_req_id:
+                        return
                     self._pending_target_floor = None
                     self._pending_scroll_to_last_floor = False
                 self._set_status(f"打开帖子失败: {exc}", "err")
@@ -1904,8 +1948,8 @@ class NodeSeekTUI:
 
         with self._lock:
             self.post_only_op = True
-            self._op_scan_req_id += 1
-            req_id = self._op_scan_req_id
+            self._post_req_id += 1
+            req_id = self._post_req_id
 
         post_id = detail0.post_id
         total_pages = detail0.total_pages
@@ -1919,7 +1963,7 @@ class NodeSeekTUI:
             try:
                 while 1 <= cur_p <= max_pages and scanned < max_scan_pages:
                     with self._lock:
-                        if req_id != self._op_scan_req_id:
+                        if req_id != self._post_req_id:
                             return
                     d = self.client.fetch_post(post_id, page=cur_p)
                     last_detail = d
@@ -1937,7 +1981,7 @@ class NodeSeekTUI:
             if target_detail is None:
                 return
             with self._lock:
-                if req_id != self._op_scan_req_id:
+                if req_id != self._post_req_id:
                     return
                 self.current_post = target_detail
                 self.view = "post"
@@ -2943,12 +2987,14 @@ class NodeSeekTUI:
             self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
             self._list_req_id += 1
             self._lottery_req_id += 1
-            self._op_scan_req_id += 1
+            self._post_req_id += 1
             self._post_lotteries_cache.clear()
             self._like_confirm_cid = None
             self.dashboard = None
             self.unread_counts = UnreadCounts()
             self._unread_initialized = False
+            self._unread_poll_inflight = False
+            self._last_unread_poll = time.monotonic()
             self._pending_bell = False
             self.notify_at_me = []
             self.notify_replies = []
@@ -6968,7 +7014,7 @@ class NodeSeekTUI:
                 poll_interval = self.cfg.effective_notify_interval()
                 if (
                     poll_interval > 0
-                    and self.cfg.effective_cookie()
+                    and self.login_status.logged_in
                     and not self._unread_poll_inflight
                     and (now - self._last_unread_poll) >= poll_interval
                 ):

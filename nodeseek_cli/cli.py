@@ -74,6 +74,7 @@ from nodeseek_cli.parsers import (
     PostFloor,
     PostImage,
     PostSummary,
+    UnreadCounts,
     category_short,
     extract_post_id,
     extract_post_target_floor,
@@ -1855,6 +1856,12 @@ def _resolve_my_uid(client: NodeSeekClient) -> int | None:
     return None
 
 
+def _unread_sources(counts: UnreadCounts) -> tuple[bool, bool, bool]:
+    # Legacy responses report only a total. Check all categories if it is incomplete.
+    unknown = counts.total > counts.at_me + counts.reply + counts.message
+    return counts.at_me > 0 or unknown, counts.reply > 0 or unknown, counts.message > 0 or unknown
+
+
 def cmd_notify(args: argparse.Namespace) -> int:
     action = getattr(args, "notify_action", None) or "list"
     cfg = load_config()
@@ -1867,12 +1874,14 @@ def cmd_notify(args: argparse.Namespace) -> int:
         as_json = bool(getattr(args, "json", False))
         try:
             counts = client.fetch_unread_counts()
-            at_me = client.fetch_at_me_notifications() if kind in ("all", "at", "at_me") else None
-            replies = client.fetch_reply_notifications() if kind in ("all", "reply") else None
-            convs = None
+            need_at, need_reply, need_msg = _unread_sources(counts) if unread_only else (True, True, True)
+            at_me = replies = convs = None
+            if kind in ("all", "at", "at_me"):
+                at_me = client.fetch_at_me_notifications() if need_at else []
+            if kind in ("all", "reply"):
+                replies = client.fetch_reply_notifications() if need_reply else []
             if kind in ("all", "message", "msg"):
-                my_uid = _resolve_my_uid(client)
-                convs = client.fetch_message_conversations(my_uid=my_uid)
+                convs = client.fetch_message_conversations(my_uid=_resolve_my_uid(client)) if need_msg else []
         except AuthRequiredError as exc:
             if as_json:
                 print(json.dumps({"ok": False, "status": "unauthorized", "message": str(exc)}, ensure_ascii=False))
@@ -2032,17 +2041,22 @@ def cmd_notify(args: argparse.Namespace) -> int:
         seen_at: set[int] = set()
         seen_reply: set[int] = set()
         seen_msg: dict[int, int] = {}
-        my_uid = _resolve_my_uid(client)
+        my_uid = None
+        uid_checked = False
         first_round = True
 
         try:
             while True:
                 try:
                     counts = client.fetch_unread_counts()
+                    need_at, need_reply, need_msg = _unread_sources(counts)
+                    if need_msg and not uid_checked:
+                        my_uid = _resolve_my_uid(client)
+                        uid_checked = True
+                    at_items = client.fetch_at_me_notifications() if need_at else []
+                    rp_items = client.fetch_reply_notifications() if need_reply else []
+                    cv_items = client.fetch_message_conversations(my_uid=my_uid) if need_msg else []
                     if first_round:
-                        at_items = client.fetch_at_me_notifications()
-                        rp_items = client.fetch_reply_notifications()
-                        cv_items = client.fetch_message_conversations(my_uid=my_uid)
                         seen_at.update(i.id for i in at_items)
                         seen_reply.update(i.id for i in rp_items)
                         for c in cv_items:
@@ -2067,38 +2081,35 @@ def cmd_notify(args: argparse.Namespace) -> int:
                         first_round = False
                     else:
                         new_lines: list[str] = []
-                        if counts.at_me > 0:
-                            for item in reversed(client.fetch_at_me_notifications()):
-                                if not item.viewed and item.id not in seen_at:
-                                    seen_at.add(item.id)
-                                    ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
-                                    print(
-                                        f"{paint(ts_s, Style.DIM)} {paint('[@我]', Style.MAGENTA, Style.BOLD)} "
-                                        f"{paint(item.commenter_name, Style.GREEN)} 在《{paint(item.title, Style.BOLD)}》#{item.floor_id} @了你 "
-                                        f"{paint(item.link(cfg.base_url), Style.BLUE)}"
-                                    )
-                                    new_lines.append(f"{item.commenter_name} 在《{item.title}》@了你")
-                        if counts.reply > 0:
-                            for item in reversed(client.fetch_reply_notifications()):
-                                if not item.viewed and item.id not in seen_reply:
-                                    seen_reply.add(item.id)
-                                    ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
-                                    print(
-                                        f"{paint(ts_s, Style.DIM)} {paint('[回复]', Style.CYAN, Style.BOLD)} "
-                                        f"{paint(item.commenter_name, Style.GREEN)} 回复了《{paint(item.title, Style.BOLD)}》#{item.floor_id} "
-                                        f"{paint(item.link(cfg.base_url), Style.BLUE)}"
-                                    )
-                                    new_lines.append(f"{item.commenter_name} 回复了《{item.title}》")
-                        if counts.message > 0:
-                            for conv in reversed(client.fetch_message_conversations(my_uid=my_uid)):
-                                if not conv.viewed and seen_msg.get(conv.peer_id, 0) < conv.latest_id:
-                                    seen_msg[conv.peer_id] = conv.latest_id
-                                    ts_s = conv.time_local[11:] if len(conv.time_local) >= 19 else "刚刚"
-                                    print(
-                                        f"{paint(ts_s, Style.DIM)} {paint('[私信]', Style.YELLOW, Style.BOLD)} "
-                                        f"{paint(conv.peer_name, Style.GREEN)}(UID:{conv.peer_id}): {conv.latest_preview}"
-                                    )
-                                    new_lines.append(f"私信 {conv.peer_name}: {conv.latest_preview[:60]}")
+                        for item in reversed(at_items):
+                            if not item.viewed and item.id not in seen_at:
+                                seen_at.add(item.id)
+                                ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
+                                print(
+                                    f"{paint(ts_s, Style.DIM)} {paint('[@我]', Style.MAGENTA, Style.BOLD)} "
+                                    f"{paint(item.commenter_name, Style.GREEN)} 在《{paint(item.title, Style.BOLD)}》#{item.floor_id} @了你 "
+                                    f"{paint(item.link(cfg.base_url), Style.BLUE)}"
+                                )
+                                new_lines.append(f"{item.commenter_name} 在《{item.title}》@了你")
+                        for item in reversed(rp_items):
+                            if not item.viewed and item.id not in seen_reply:
+                                seen_reply.add(item.id)
+                                ts_s = item.time_local[11:] if len(item.time_local) >= 19 else "刚刚"
+                                print(
+                                    f"{paint(ts_s, Style.DIM)} {paint('[回复]', Style.CYAN, Style.BOLD)} "
+                                    f"{paint(item.commenter_name, Style.GREEN)} 回复了《{paint(item.title, Style.BOLD)}》#{item.floor_id} "
+                                    f"{paint(item.link(cfg.base_url), Style.BLUE)}"
+                                )
+                                new_lines.append(f"{item.commenter_name} 回复了《{item.title}》")
+                        for conv in reversed(cv_items):
+                            if not conv.viewed and seen_msg.get(conv.peer_id, 0) < conv.latest_id:
+                                seen_msg[conv.peer_id] = conv.latest_id
+                                ts_s = conv.time_local[11:] if len(conv.time_local) >= 19 else "刚刚"
+                                print(
+                                    f"{paint(ts_s, Style.DIM)} {paint('[私信]', Style.YELLOW, Style.BOLD)} "
+                                    f"{paint(conv.peer_name, Style.GREEN)}(UID:{conv.peer_id}): {conv.latest_preview}"
+                                )
+                                new_lines.append(f"私信 {conv.peer_name}: {conv.latest_preview[:60]}")
                         if new_lines:
                             if use_bell:
                                 sys.stdout.write("\a")
@@ -2111,6 +2122,9 @@ def cmd_notify(args: argparse.Namespace) -> int:
                 except AuthRequiredError as exc:
                     print(paint(f"[错误] {exc}", Style.RED), file=sys.stderr)
                     return 2
+                except CloudflareChallengeError as exc:
+                    print(paint(f"[暂停] {exc}", Style.YELLOW), file=sys.stderr)
+                    return 3
                 except NodeSeekError as exc:
                     print(paint(f"[警告] 检测通知失败: {exc}", Style.YELLOW), file=sys.stderr)
 
