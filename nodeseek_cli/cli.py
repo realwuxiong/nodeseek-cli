@@ -2412,6 +2412,26 @@ def cmd_config_path(args: argparse.Namespace) -> int:
     return 0
 
 
+class _CommandParser(argparse.ArgumentParser):
+    """Allow options within a multi-word body on all supported Python versions."""
+
+    def __init__(self, *args, intermix_text: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._intermix_text = intermix_text
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extra = super().parse_known_args(args, namespace)
+        if not extra or not self._intermix_text:
+            return parsed, extra
+        # In Python 3.10/3.11 even 'edit ID -t TITLE BODY' leaves BODY
+        # unparsed. Their intermixed parser calls parse_known_args twice.
+        self._intermix_text = False
+        try:
+            return self.parse_known_intermixed_args(args, namespace)
+        finally:
+            self._intermix_text = True
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nodeseek",
@@ -2447,7 +2467,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="默认排序方式：post/最新发布(新帖子) 或 reply/最新更新(新评论)",
     )
 
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", parser_class=_CommandParser)
 
     # list
     p_list = sub.add_parser("list", aliases=["ls", "posts"], help="查看帖子列表（默认主站全量分页，支持 --rss）")
@@ -2464,7 +2484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=cmd_list)
 
     # search
-    p_search = sub.add_parser("search", aliases=["find", "s"], help="调用 NodeSeek 官方 /search 全站搜索帖子（支持板块、排序与翻页）")
+    p_search = sub.add_parser("search", aliases=["find", "s"], intermix_text=True, help="调用 NodeSeek 官方 /search 全站搜索帖子（支持板块、排序与翻页）")
     p_search.add_argument("keyword", nargs="+", help="搜索关键词")
     p_search.add_argument("-c", "--category", help="限定板块（如 daily/tech/trade/review 或 日常/技术/交易）")
     p_search.add_argument("-p", "--page", type=int, default=1, help="页码（默认第 1 页）")
@@ -2557,7 +2577,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_browse.set_defaults(func=cmd_browse)
 
     # comment / reply
-    p_comment = sub.add_parser("comment", aliases=["reply"], help="在指定帖子发表评论/回复")
+    p_comment = sub.add_parser("comment", aliases=["reply"], intermix_text=True, help="在指定帖子发表评论/回复")
     p_comment.add_argument("target", help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接")
     p_comment.add_argument("content", nargs="+", help="评论正文内容")
     p_comment.add_argument("-f", "--floor", type=int, help="回复指定楼层号（例如 -f 2 自动 @对应作者 #2）")
@@ -2566,7 +2586,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comment.set_defaults(func=cmd_comment)
 
     # new / publish
-    p_new = sub.add_parser("new", aliases=["publish", "create", "compose"], help="发布新帖子（支持 Markdown、文件或外部编辑器）")
+    p_new = sub.add_parser("new", aliases=["publish", "create", "compose"], intermix_text=True, help="发布新帖子（支持 Markdown、文件或外部编辑器）")
     p_new.add_argument("-c", "--category", help="发帖板块（如 daily/tech/trade/review/info 或 日常/技术/交易）")
     p_new.add_argument("-t", "--title", help="帖子标题")
     p_new.add_argument("content", nargs="*", help="帖子正文内容（留空则可配合 -f / --editor / 标准输入编写）")
@@ -2578,7 +2598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.set_defaults(func=cmd_new)
 
     # edit / modify
-    p_edit = sub.add_parser("edit", aliases=["modify"], help="编辑自己的帖子或修改指定楼层评论")
+    p_edit = sub.add_parser("edit", aliases=["modify"], intermix_text=True, help="编辑自己的帖子或修改指定楼层评论")
     p_edit.add_argument("target", help="列表编号（如 1）、帖子 ID（如 1147531）或帖子链接")
     p_edit.add_argument("content", nargs="*", help="新的正文/评论内容（留空配合 -e/--editor 打开外部编辑器并预填原 Markdown）")
     p_edit.add_argument("-f", "--floor", type=int, help="修改指定楼层评论（如 -f 2；省略或 0 表示编辑主楼帖子）")
@@ -2670,7 +2690,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_n_talk.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_n_talk.set_defaults(func=cmd_notify, notify_action="talk")
 
-    p_n_send = notify_sub.add_parser("send", help="向指定 UID 发送私信")
+    p_n_send = notify_sub.add_parser("send", intermix_text=True, help="向指定 UID 发送私信")
     p_n_send.add_argument("uid", type=int, help="对方 UID")
     p_n_send.add_argument("content", nargs="+", help="私信正文内容")
     p_n_send.add_argument("--plain", action="store_true", help="按纯文本发送（关闭 Markdown）")

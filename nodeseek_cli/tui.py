@@ -524,7 +524,7 @@ class KeyReader:
         self._buf = bytearray()
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._in_paste = False
-        self._paste_buf: list[str] = []
+        self._paste_buf = bytearray()
         self._in_osc = False
         self._osc_buf = bytearray()
         self._osc_started_at = 0.0
@@ -582,10 +582,10 @@ class KeyReader:
             if self._in_paste:
                 end_idx = self._buf.find(b"\x1b[201~")
                 if end_idx != -1:
-                    data = bytes(self._buf[:end_idx])
+                    self._paste_buf.extend(self._buf[:end_idx])
                     del self._buf[: end_idx + 6]
-                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
-                    pasted = "".join(self._paste_buf)
+                    # A multi-byte character can span two terminal reads.
+                    pasted = self._paste_buf.decode("utf-8", errors="replace")
                     self._paste_buf.clear()
                     self._in_paste = False
                     events.append(("paste", pasted))
@@ -593,9 +593,8 @@ class KeyReader:
                 # Wait briefly if escape tail could be split
                 if len(self._buf) > 6:
                     keep = 6
-                    data = bytes(self._buf[:-keep])
+                    self._paste_buf.extend(self._buf[:-keep])
                     del self._buf[:-keep]
-                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
                 break
 
             b0 = self._buf[0]

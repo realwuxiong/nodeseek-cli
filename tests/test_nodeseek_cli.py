@@ -1183,6 +1183,17 @@ class TestCreatePost(unittest.TestCase):
         self.assertTrue(app.compose_confirm_inside)
         self.assertIn("5 鸡腿", app.status_msg)
 
+    def test_bracketed_paste_keeps_utf8_across_terminal_reads(self) -> None:
+        text = "终端粘贴📌\n第二行"
+        rest = text.encode() + b"\x1b[201~"
+        for split in range(len(rest) + 1):
+            with self.subTest(split=split):
+                reader = KeyReader(-1)
+                reader._buf.extend(b"\x1b[200~" + rest[:split])
+                events = reader._drain()
+                reader._buf.extend(rest[split:] + b"a")
+                self.assertEqual(events + reader._drain(), [("paste", text), ("char", "a")])
+
     def test_keyreader_consumes_osc11_reply_even_when_split(self) -> None:
         reader = KeyReader(-1)
         # Split OSC 11 reply arriving across multiple SSH packets followed by normal char 'a'
@@ -1709,6 +1720,25 @@ class TestEditPostAndComment(unittest.TestCase):
         self.assertEqual(ok_cmt.status, "success")
         unauth = parse_edit_response(403, '{"success": false, "message": "无权限"}', target="comment", comment_id=1001)
         self.assertEqual(unauth.status, "unauthorized")
+
+    def test_options_within_multiline_and_multiword_arguments(self) -> None:
+        from nodeseek_cli.cli import build_parser
+
+        parser = build_parser()
+        for command in (
+            "edit 777 第一行 -r 1 第二行",
+            "reply 777 第一行 -f 2 第二行",
+            "new -t 标题 第一行 -c tech 第二行",
+            "notify send 123 第一行 --plain 第二行",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(parser.parse_args(command.split()).content, ["第一行", "第二行"])
+        self.assertEqual(parser.parse_args("search a -c tech b".split()).keyword, ["a", "b"])
+        escaped = parser.parse_args("edit 777 -f 2 -- --json".split())
+        self.assertFalse(escaped.json)
+        self.assertEqual(escaped.content, ["--json"])
+        _, extra = parser.parse_known_args("edit 777 -t title body --invalid".split())
+        self.assertEqual(extra, ["--invalid"])
 
     def test_cli_edit_parser_and_tui_edit_modes(self) -> None:
         from nodeseek_cli.cli import build_parser
