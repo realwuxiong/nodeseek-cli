@@ -1488,7 +1488,7 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         self.assertEqual(detect_image_format(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", url="https://x/a.jpg"), "avif")
         self.assertEqual(detect_image_format(b"BM\x00\x00\x00\x00", url="https://x/a.bmp"), "bmp")
 
-        # fetch_image retries without Referer on HTTP 403 and omits image/avif in Accept
+        # Image requests omit forum headers and do not ask for AVIF.
         import io as _io
         import urllib.error as _uerr
         from unittest.mock import patch
@@ -1521,9 +1521,9 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         with patch("urllib.request.build_opener", return_value=_FakeOpener()):
             got = fetch_image("https://img.example.com/photo.jpg", Config(), use_cache=False)
         self.assertEqual(got.fmt, "jpeg")
-        self.assertEqual(len(seen_headers), 2)
+        self.assertEqual(len(seen_headers), 1)
         self.assertNotIn("avif", seen_headers[0].get("accept", "").lower())
-        self.assertNotIn("referer", seen_headers[1])
+        self.assertNotIn("referer", seen_headers[0])
 
         # Pillow JPEG decoding handles RGB, CMYK, and truncated JPEGs cleanly
         if has_pillow():

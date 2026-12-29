@@ -6,6 +6,7 @@ import base64
 import ctypes
 import ctypes.util
 import hashlib
+import http.client
 import io
 import os
 import re
@@ -24,9 +25,9 @@ import urllib.request
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from nodeseek_cli.config import Config, get_cache_dir
+from nodeseek_cli.transport import build_opener, http_origin, read_bounded
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024      # 15 MiB per image download limit
 MAX_IMAGE_CACHE_BYTES = 50 * 1024 * 1024  # 50 MiB total local image cache cap
@@ -261,6 +262,10 @@ def _enforce_image_cache_limit(cache_dir: Path, max_bytes: int = MAX_IMAGE_CACHE
             pass
 
 
+def _looks_like_html(data: bytes) -> bool:
+    return data[:512].lstrip().lower().startswith((b"<!doctype", b"<html"))
+
+
 def fetch_image(
     url: str,
     config: Config,
@@ -268,10 +273,12 @@ def fetch_image(
     timeout: int = 15,
     use_cache: bool = True,
 ) -> FetchedImage:
-    """Download an image with disk caching, reusing proxy/UA/Referer."""
+    """Download an image without forwarding the forum session or referring page."""
     clean_url = (url or "").strip()
-    if not clean_url or not clean_url.startswith(("http://", "https://")):
-        raise ImageRenderError(f"不支持的图片地址: {clean_url}")
+    try:
+        http_origin(clean_url)
+    except ValueError:
+        raise ImageRenderError("图片地址无效，仅支持 HTTP(S)。") from None
 
     cache_dir = get_image_cache_dir()
     key = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:32]
@@ -279,74 +286,40 @@ def fetch_image(
 
     if use_cache and cache_path.exists():
         try:
-            data = cache_path.read_bytes()
-            if data:
-                fmt = detect_image_format(data, url=clean_url)
-                if not (fmt == "unknown" and data.lstrip().lower().startswith((b"<!doctype", b"<html"))):
+            if 0 < cache_path.stat().st_size <= MAX_IMAGE_BYTES:
+                data = cache_path.read_bytes()
+                if data and not _looks_like_html(data):
+                    fmt = detect_image_format(data, url=clean_url)
                     os.utime(cache_path, None)
                     return FetchedImage(url=clean_url, data=data, content_type="", fmt=fmt, cached=True)
         except OSError:
             pass
 
-    handlers: list[urllib.request.BaseHandler] = []
-    proxy = config.effective_proxy()
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    opener = urllib.request.build_opener(*handlers)
-
-    base_headers = {
-        "User-Agent": config.effective_user_agent(),
-        # Omit image/avif so CDNs serve widely-supported PNG/JPEG/WebP instead of AVIF
-        "Accept": "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8",
-    }
-    parsed_img = urllib.parse.urlparse(clean_url)
-    img_origin = f"{parsed_img.scheme}://{parsed_img.netloc}/" if parsed_img.scheme and parsed_img.netloc else ""
-    header_attempts = [
-        {**base_headers, "Referer": f"{config.base_url}/"},
-        dict(base_headers),  # Retry without Referer for anti-hotlink hosts (e.g. Sina/Weibo/OSS)
-    ]
-    if img_origin and img_origin.rstrip("/") != config.base_url.rstrip("/"):
-        header_attempts.append({**base_headers, "Referer": img_origin})
-
-    data = b""
-    ct = ""
-    last_http_err: urllib.error.HTTPError | None = None
-    for idx_attempt, headers in enumerate(header_attempts):
+    opener = build_opener(config.effective_proxy(), redirects="public")
+    # Omit image/avif so CDNs prefer formats supported without optional codecs.
+    headers = {"Accept": "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8"}
+    try:
         req = urllib.request.Request(clean_url, headers=headers, method="GET")
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                ct = resp.headers.get("Content-Type") or ""
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    buf = resp.read(65536)
-                    if not buf:
-                        break
-                    total += len(buf)
-                    if total > MAX_IMAGE_BYTES:
-                        raise ImageRenderError(f"图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 大小限制")
-                    chunks.append(buf)
-                data = b"".join(chunks)
-                last_http_err = None
-                break
-        except urllib.error.HTTPError as exc:
-            last_http_err = exc
-            if exc.code in (401, 403) and idx_attempt + 1 < len(header_attempts):
-                continue
-            raise ImageRenderError(f"下载图片失败（HTTP {exc.code}）") from exc
-        except urllib.error.URLError as exc:
-            raise ImageRenderError(f"下载图片失败: {exc.reason}") from exc
-        except TimeoutError as exc:
-            raise ImageRenderError("下载图片超时") from exc
-    if last_http_err is not None:
-        raise ImageRenderError(f"下载图片失败（HTTP {last_http_err.code}）") from last_http_err
+        with opener.open(req, timeout=timeout) as resp:
+            ct = resp.headers.get("Content-Type") or ""
+            data = read_bounded(resp, MAX_IMAGE_BYTES)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise ImageRenderError(f"下载图片失败（HTTP {exc.code}）") from exc
+    except urllib.error.URLError as exc:
+        raise ImageRenderError(f"下载图片失败: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise ImageRenderError("下载图片超时") from exc
+    except (OSError, ValueError, http.client.HTTPException):
+        raise ImageRenderError("图片地址无效或连接中断。") from None
 
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ImageRenderError(f"图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 大小限制")
     if not data:
         raise ImageRenderError("图片响应为空")
-
-    fmt = detect_image_format(data, content_type=ct, url=clean_url)
-    if fmt == "unknown" and ("text/html" in ct.lower() or data.lstrip().lower().startswith((b"<!doctype", b"<html"))):
+    if "text/html" in ct.lower() or _looks_like_html(data):
         raise ImageRenderError("目标返回了网页而非图片（可能需要浏览器验证）")
+    fmt = detect_image_format(data, content_type=ct, url=clean_url)
 
     if use_cache:
         try:
@@ -455,8 +428,8 @@ def _extract_webp_first_frame(data: bytes) -> bytes | None:
                 if alph_chunk is not None:
                     # Build a minimal VP8X static container with alpha flag (0x10)
                     # Frame width-1 / height-1 are 24-bit little-endian at ANMF offset 6..12
-                    w_minus1 = sub_w = data[payload_start + 6 : payload_start + 9]
-                    h_minus1 = sub_h = data[payload_start + 9 : payload_start + 12]
+                    w_minus1 = data[payload_start + 6 : payload_start + 9]
+                    h_minus1 = data[payload_start + 9 : payload_start + 12]
                     vp8x_body = b"\x10\x00\x00\x00" + w_minus1 + h_minus1
                     body = b"VP8X" + struct.pack("<I", 10) + vp8x_body + alph_chunk + vp8_chunk
                 else:

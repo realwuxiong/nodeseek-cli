@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from typing import Any
 
 from nodeseek_cli import __version__
 from nodeseek_cli.config import Config, append_cli_log, get_cache_dir, load_config
+from nodeseek_cli.transport import build_opener
 
 DEFAULT_REPO = "realwuxiong/nodeseek-cli"
 DEFAULT_BRANCH = "master"
@@ -92,20 +94,12 @@ def extract_version_from_init(source_text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _build_opener(cfg: Config | None) -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = []
-    proxy = cfg.effective_proxy() if cfg is not None else ""
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    return urllib.request.build_opener(*handlers)
-
-
 def _http_get_bytes(url: str, *, cfg: Config | None = None, timeout: int = 12, accept: str = "*/*") -> bytes:
-    opener = _build_opener(cfg)
+    opener = build_opener(cfg.effective_proxy() if cfg else "", redirects="public")
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": f"nodeseek-cli/{__version__}",
+            "User-Agent": "NodeSeek-Updater",
             "Accept": accept,
         },
         method="GET",
@@ -114,11 +108,14 @@ def _http_get_bytes(url: str, *, cfg: Config | None = None, timeout: int = 12, a
         with opener.open(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        raise UpdateError(f"请求失败（HTTP {exc.code}）: {url}") from exc
+        exc.close()
+        raise UpdateError(f"请求失败（HTTP {exc.code}）") from exc
     except urllib.error.URLError as exc:
         raise UpdateError(f"网络连接失败: {exc.reason}") from exc
     except TimeoutError as exc:
         raise UpdateError("检查更新超时，请检查网络或代理设置。") from exc
+    except (OSError, ValueError, http.client.HTTPException):
+        raise UpdateError("更新地址无效或连接中断。") from None
 
 
 def _run_git(install_dir: Path, args: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
