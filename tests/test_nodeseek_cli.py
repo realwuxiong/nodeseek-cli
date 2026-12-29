@@ -68,6 +68,7 @@ from nodeseek_cli.markdown_render import (
     strip_ansi,
 )
 from nodeseek_cli.parsers import (
+    LotteryInfo,
     MessageConversation,
     MessageThread,
     NotificationItem,
@@ -1739,6 +1740,7 @@ class TestEditPostAndComment(unittest.TestCase):
             category="tech",
             link="https://www.nodeseek.com/post-777-1",
             rank=2,
+            lotteries=[LotteryInfo(post_id=777, reveal_time_ms=2_000_000_000_000, count=1)],
             floors=[
                 PostFloor(floor="#0", author="alice", time_str="", content="主楼", is_op=True, comment_id=1000, raw_markdown="主楼 **原MD**", is_me=True),
                 PostFloor(floor="#1", author="bob", time_str="", content="他人评论", is_op=False, comment_id=1001, raw_markdown="他人评论", is_me=False),
@@ -2164,6 +2166,7 @@ class TestMarkAllReadAndUserSpace(unittest.TestCase):
             author="alice",
             category="tech",
             link="https://www.nodeseek.com/post-1150203-1",
+            lotteries=[LotteryInfo(post_id=1150203, reveal_time_ms=2_000_000_000_000, count=1)],
             floors=[
                 PostFloor(floor="#0", author="alice", time_str="2026-12-23", content="body", is_op=True, comment_id=7001, like_count=1, liked=False),
             ],

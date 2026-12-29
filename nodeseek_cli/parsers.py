@@ -1526,12 +1526,6 @@ class _HtmlToMarkdownParser(HTMLParser):
             href = amap.get("href", "").strip()
             if href and not href.startswith("javascript:"):
                 self._link_stack.append((href, []))
-        elif tag == "span" and self._in_pre > 0:
-            ansicode = (attr_map.get("data-ansicode") or "").strip()
-            if ansicode == "27":
-                self._emit("\x1b")
-            elif ansicode == "8":
-                self._emit("\x08")
         elif tag == "img":
             src = (amap.get("src") or amap.get("data-src") or "").strip()
             alt = amap.get("alt", "").strip()
