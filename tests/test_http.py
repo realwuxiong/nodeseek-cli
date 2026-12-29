@@ -26,7 +26,7 @@ from nodeseek_cli.client import (
 from nodeseek_cli.config import Config
 from nodeseek_cli.transport import _RedirectHandler, http_origin
 from nodeseek_cli.images import ImageRenderError, fetch_image
-from nodeseek_cli.updater import _http_get_bytes
+from nodeseek_cli.updater import UpdateError, _http_get_bytes
 
 
 class TestAPIResponses(unittest.TestCase):
@@ -199,6 +199,14 @@ class TestHTTP(unittest.TestCase):
         headers = self.requests[0][3].copy()
         self.assertEqual(headers.pop("user-agent"), "NodeSeek-Updater")
         self.assert_public(headers)
+
+    def test_updater_rejects_oversize_or_truncated_downloads(self) -> None:
+        self.responses["/large"] = (200, {}, b"x" * 65)
+        self.responses["/short"] = (200, {"Content-Length": "20"}, b"short")
+        with patch("nodeseek_cli.updater.MAX_DOWNLOAD_BYTES", 64):
+            for path in ("/large", "/short"):
+                with self.subTest(path=path), self.assertRaises(UpdateError):
+                    _http_get_bytes(self.other + path, cfg=self.cfg)
 
     def test_rejected_images_do_not_retry_or_treat_html_as_jpeg(self) -> None:
         for code in (403, 200):

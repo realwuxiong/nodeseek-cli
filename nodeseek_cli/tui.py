@@ -2121,7 +2121,7 @@ class NodeSeekTUI:
                 with self._lock:
                     self.update_info = info
                     if info.has_update and self.status_level != "err":
-                        self.status_msg = f"发现新版本 {info.latest_label()}（输入 /update now 一键更新）"
+                        self.status_msg = f"发现新版本 {info.latest_label()}（{info.upgrade_hint(tui=True)}）"
                         self.status_level = "warn"
                         self._dirty = True
 
@@ -2136,7 +2136,7 @@ class NodeSeekTUI:
                     if info.has_update:
                         msg_part = f"（{info.latest_commit_message}）" if info.latest_commit_message else ""
                         self.status_msg = (
-                            f"发现新版本 {info.latest_label()}{msg_part}，输入 /update now 一键更新"
+                            f"发现新版本 {info.latest_label()}{msg_part}，{info.upgrade_hint(tui=True)}"
                         )
                         self.status_level = "warn"
                     else:

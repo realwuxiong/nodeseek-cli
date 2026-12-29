@@ -807,7 +807,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(f"  最新提交  : {info.latest_commit_message}")
         print(f"  安装目录  : {info.install_dir} ({info.install_method})")
         if info.has_update:
-            print(paint("  状态      : ▲ 发现新版本，运行 `nodeseek update` 即可一键更新", Style.YELLOW, Style.BOLD))
+            print(paint(f"  状态      : ▲ 发现新版本，{info.upgrade_hint()}", Style.YELLOW, Style.BOLD))
         else:
             print(paint("  状态      : ✓ 当前已是最新版本", Style.GREEN))
         return 0

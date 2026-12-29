@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import re
@@ -14,18 +15,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from nodeseek_cli import __version__
-from nodeseek_cli.config import Config, append_cli_log, get_cache_dir, load_config, write_private_file
-from nodeseek_cli.transport import build_opener
+from nodeseek_cli.config import (
+    Config,
+    append_cli_log,
+    get_cache_dir,
+    load_config,
+    write_private_file,
+)
+from nodeseek_cli.transport import build_opener, read_bounded
 
 DEFAULT_REPO = "realwuxiong/nodeseek-cli"
 DEFAULT_BRANCH = "master"
 UPDATE_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours for background TUI check
+MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+COMMIT_PATTERN = re.compile(r"[a-f0-9]{40}")
 
 
 class UpdateError(Exception):
@@ -42,7 +52,7 @@ class UpdateInfo:
     latest_commit_date: str = ""
     has_update: bool = False
     install_dir: str = ""
-    install_method: str = "unknown"  # "git" | "tarball" | "unknown"
+    install_method: str = "unknown"  # "git" | "tarball" | "package" | "unknown"
     repo: str = DEFAULT_REPO
     branch: str = DEFAULT_BRANCH
     checked_at: str = ""
@@ -57,6 +67,11 @@ class UpdateInfo:
         ver = self.latest_version or self.current_version
         c = f" ({self.latest_commit[:7]})" if self.latest_commit else ""
         return f"v{ver}{c}"
+
+    def upgrade_hint(self, *, tui: bool = False) -> str:
+        if self.install_method == "package":
+            return "请使用原包管理器升级"
+        return "输入 /update now 一键更新" if tui else "运行 nodeseek update 一键更新"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -106,7 +121,10 @@ def _http_get_bytes(url: str, *, cfg: Config | None = None, timeout: int = 12, a
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return resp.read()
+            data = read_bounded(resp, MAX_DOWNLOAD_BYTES)
+            if len(data) > MAX_DOWNLOAD_BYTES:
+                raise UpdateError("更新响应过大，已停止下载。")
+            return data
     except urllib.error.HTTPError as exc:
         exc.close()
         raise UpdateError(f"请求失败（HTTP {exc.code}）") from exc
@@ -119,13 +137,19 @@ def _http_get_bytes(url: str, *, cfg: Config | None = None, timeout: int = 12, a
 
 
 def _run_git(install_dir: Path, args: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(install_dir), *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", "-C", str(install_dir), *args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise UpdateError("Git 操作超时，请检查网络或代理设置。") from exc
+    except OSError as exc:
+        raise UpdateError("无法运行 Git，请检查安装环境。") from exc
 
 
 def _detect_local_install(install_dir: Path) -> tuple[str, str, str, str]:
@@ -146,6 +170,9 @@ def _detect_local_install(install_dir: Path) -> tuple[str, str, str, str]:
                 repo = m.group(1)
         return "git", commit, repo, branch
 
+    if install_dir.name in ("site-packages", "dist-packages") or any(install_dir.glob("nodeseek_cli-*.dist-info")):
+        return "package", "", repo, branch
+
     meta_path = install_dir / ".install_meta.json"
     if meta_path.exists():
         try:
@@ -157,7 +184,7 @@ def _detect_local_install(install_dir: Path) -> tuple[str, str, str, str]:
                     str(meta.get("repo") or repo),
                     str(meta.get("branch") or branch),
                 )
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
     return "tarball", "", repo, branch
@@ -170,7 +197,7 @@ def _load_update_cache(cache_path: Path | None = None) -> dict[str, Any] | None:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
@@ -204,13 +231,17 @@ def check_for_updates(
     if use_cache:
         cached = _load_update_cache(cache_path)
         if cached:
-            ts = float(cached.get("checked_ts") or 0.0)
+            ts = cached.get("checked_ts")
             raw_info = cached.get("info")
             if (
-                time.time() - ts < cache_ttl
+                isinstance(ts, (int, float))
+                and 0 <= time.time() - ts < cache_ttl
                 and isinstance(raw_info, dict)
                 and raw_info.get("current_version") == __version__
                 and raw_info.get("current_commit") == local_commit
+                and raw_info.get("repo") == repo
+                and raw_info.get("branch") == branch
+                and raw_info.get("install_dir") == str(inst_dir)
             ):
                 try:
                     info = UpdateInfo(**{k: v for k, v in raw_info.items() if k in UpdateInfo.__dataclass_fields__})
@@ -237,13 +268,16 @@ def check_for_updates(
         )
         data = json.loads(raw_api.decode("utf-8", errors="replace"))
         if isinstance(data, dict):
-            latest_commit = str(data.get("sha") or "").strip()
+            sha = str(data.get("sha") or "").strip().lower()
+            if not COMMIT_PATTERN.fullmatch(sha):
+                raise UpdateError("GitHub 返回的提交号无效。")
+            latest_commit = sha
             commit_obj = data.get("commit") if isinstance(data.get("commit"), dict) else {}
             raw_msg = str(commit_obj.get("message") or "").strip()
             latest_msg = raw_msg.splitlines()[0].strip() if raw_msg else ""
             committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
             latest_date = str(committer.get("date") or "").strip()
-    except Exception as exc:
+    except (UpdateError, json.JSONDecodeError) as exc:
         api_err = exc
 
     # Branch URLs may be cached independently of the commit API.
@@ -269,11 +303,13 @@ def check_for_updates(
     if not latest_ver:
         raise UpdateError("无法从远端 nodeseek_cli/__init__.py 读取版本号。")
 
-    has_update = False
-    if is_newer_version(latest_ver, __version__):
-        has_update = True
-    elif latest_commit and local_commit and latest_commit != local_commit:
-        has_update = True
+    has_update = is_newer_version(latest_ver, __version__)
+    if latest_commit and local_commit and latest_commit != local_commit:
+        # A checkout can already contain the remote commit plus local work.
+        # An unknown object in a shallow clone still warrants an update check.
+        has_update = method != "git" or _run_git(
+            inst_dir, ["merge-base", "--is-ancestor", latest_commit, "HEAD"]
+        ).returncode != 0
 
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     if has_update:
@@ -305,6 +341,38 @@ def check_for_updates(
     return info
 
 
+def _unpack_source(raw: bytes, target: Path, info: UpdateInfo) -> Path:
+    """Validate the downloaded source before replacing any installed files."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            commit = archive.pax_headers.get("comment", "").strip().lower()
+            if COMMIT_PATTERN.fullmatch(commit):
+                if info.latest_commit and info.latest_commit != commit:
+                    raise UpdateError("源码包与检查时的提交号不一致，请重新检查更新。")
+                info.latest_commit = commit
+            size = 0
+            for index, member in enumerate(archive):
+                path = Path(member.name)
+                if path.anchor or ".." in path.parts or not (member.isfile() or member.isdir()):
+                    raise UpdateError("更新包包含不支持的路径或链接。")
+                size += member.size
+                if index >= 4096 or size > 64 * 1024 * 1024:
+                    raise UpdateError("更新包解压后过大。")
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(target, filter="data")
+            else:  # Older Python 3.10 builds only have the checks above.
+                archive.extractall(target)
+        roots = list(target.iterdir())
+        if len(roots) != 1 or not (roots[0] / "nodeseek_cli" / "cli.py").is_file():
+            raise UpdateError("源码包中缺少 nodeseek_cli/cli.py。")
+        init = (roots[0] / "nodeseek_cli" / "__init__.py").read_text(encoding="utf-8")
+        if extract_version_from_init(init) != info.latest_version:
+            raise UpdateError("源码包版本与检查结果不一致，请重新检查更新。")
+        return roots[0]
+    except (OSError, UnicodeError, tarfile.TarError, EOFError, zlib.error) as exc:
+        raise UpdateError("无法读取或解压更新包。") from exc
+
+
 def perform_update(
     *,
     cfg: Config | None = None,
@@ -316,6 +384,8 @@ def perform_update(
     inst_dir = install_dir or get_install_dir()
 
     method, local_commit, repo, branch = _detect_local_install(inst_dir)
+    if method == "package":
+        raise UpdateError("请使用安装此软件的包管理器升级 nodeseek-cli。")
     if method == "git":
         info = UpdateInfo(
             current_version=__version__, current_commit=local_commit, install_dir=str(inst_dir),
@@ -354,39 +424,12 @@ def perform_update(
             return False, f"当前已是最新版本 {info.current_label()}，无需更新。", info
         before_label = info.current_label()
         # Tarball update (no git required)
-        tar_url = f"https://github.com/{info.repo}/archive/refs/heads/{info.branch}.tar.gz"
+        ref = info.latest_commit or f"refs/heads/{info.branch}"
+        tar_url = f"https://github.com/{info.repo}/archive/{ref}.tar.gz"
         raw_tar = _http_get_bytes(tar_url, cfg=cfg, timeout=timeout)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=inst_dir) as tmp:
             tmp_path = Path(tmp)
-            tar_file = tmp_path / "src.tar.gz"
-            tar_file.write_bytes(raw_tar)
-            with tarfile.open(tar_file, "r:gz") as tf:
-                try:
-                    tf.extractall(tmp_path, filter="data")
-                except TypeError:
-                    tf.extractall(tmp_path)
-            dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
-            if not dirs or not (dirs[0] / "nodeseek_cli").is_dir():
-                raise UpdateError("下载的更新包结构异常，未找到 nodeseek_cli 目录。")
-            src_root = dirs[0]
-            pkg_dst = inst_dir / "nodeseek_cli"
-            pkg_tmp = inst_dir / ".nodeseek_cli_new"
-            if pkg_tmp.exists():
-                shutil.rmtree(pkg_tmp)
-            shutil.copytree(src_root / "nodeseek_cli", pkg_tmp)
-            if pkg_dst.exists():
-                shutil.rmtree(pkg_dst)
-            pkg_tmp.rename(pkg_dst)
-
-            for extra in ("README.md", "pyproject.toml", "install.sh", ".gitignore"):
-                if (src_root / extra).exists():
-                    shutil.copy2(src_root / extra, inst_dir / extra)
-            if (src_root / "tests").is_dir():
-                tests_dst = inst_dir / "tests"
-                if tests_dst.exists():
-                    shutil.rmtree(tests_dst)
-                shutil.copytree(src_root / "tests", tests_dst)
-
+            src_root = _unpack_source(raw_tar, tmp_path, info)
             meta = {
                 "repo": info.repo,
                 "branch": info.branch,
@@ -394,9 +437,33 @@ def perform_update(
                 "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "method": "tarball",
             }
-            (inst_dir / ".install_meta.json").write_text(
+            (src_root / ".install_meta.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
+            # Stage on the same filesystem. Renames avoid copying the unpacked
+            # tree again and keep the previous files available for rollback.
+            backup = Path(tempfile.mkdtemp(dir=tmp))
+            changes: list[Path] = []
+            try:
+                for name in (
+                    "nodeseek_cli", "tests", "README.md", "pyproject.toml",
+                    "install.sh", ".gitignore", ".install_meta.json",
+                ):
+                    src, dst = src_root / name, inst_dir / name
+                    if not src.exists():
+                        continue
+                    if dst.exists() or dst.is_symlink():
+                        dst.rename(backup / name)
+                    changes.append(dst)
+                    src.rename(dst)
+            except OSError as exc:
+                for dst in reversed(changes):
+                    if dst.exists():
+                        dst.rename(src_root / dst.name)
+                    old = backup / dst.name
+                    if old.exists() or old.is_symlink():
+                        old.rename(dst)
+                raise UpdateError("无法替换安装文件，已恢复原文件。") from exc
 
     # Re-read updated local version & commit
     new_ver = extract_version_from_init((inst_dir / "nodeseek_cli" / "__init__.py").read_text(encoding="utf-8"))
