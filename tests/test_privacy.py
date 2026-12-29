@@ -113,6 +113,8 @@ class TestPrivacy(unittest.TestCase):
                 "curl 'https://www.nodeseek.com/' --data 'cookie=a=b'",
                 "curl 'https://www.nodeseek.com/' --data-raw '-bunexpected=data'",
                 "curl 'https://www.nodeseek.com.attacker.invalid' -b 'session=wrong'",
+                "curl 'unrelated.example' -b 'session=wrong'",
+                "curl 'file:///other' -b 'session=wrong'",
                 "curl 'https://www.nodeseek.com:444/' --cookie=bad=test",
                 "curl 'https://www.nodeseek.com/' -b '/tmp/cookiefile'",
                 "curl 'https://www.nodeseek.com/' -b 'session=incomplete",
@@ -174,6 +176,11 @@ class TestPrivacy(unittest.TestCase):
             for view in ("list", "post", "message_thread", "compose"):
                 app.view = view
                 app._handle_event("paste", "curl 'https://www.nodeseek.com' -b 'session=private_value'")
+                self.assertEqual(app.input_text, "")
+                app._handle_event("paste", "sortBy=postTime; session=private_value")
+                self.assertEqual(app.input_text, "")
+                app.input_text = "/reply #2 session=private_value"
+                app._execute_input()
                 self.assertEqual(app.input_text, "")
                 app.input_text = "session=private_value"
                 app._execute_input()

@@ -273,6 +273,7 @@ def extract_headers_from_curl(curl_text: str, *, base_url: str | None = None) ->
 
     cookie = ""
     user_agent = ""
+    has_url = False
     for token in tokens:
         if token in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-e", "--referer"):
             next(tokens, None)
@@ -295,6 +296,7 @@ def extract_headers_from_curl(curl_text: str, *, base_url: str | None = None) ->
                         return "", ""
                 except ValueError:
                     return "", ""
+            has_url = True
             continue
         if opt in ("-H", "--header"):
             name, sep, value = value.partition(":")
@@ -308,6 +310,10 @@ def extract_headers_from_curl(curl_text: str, *, base_url: str | None = None) ->
         elif opt in ("-A", "--user-agent", "user-agent"):
             user_agent = value.strip()
 
+    # A full cURL command must identify its origin. Bare Cookie headers
+    # remain valid input when the user supplies them directly.
+    if base_url is not None and not has_url and re.match(r"^curl(?:\.exe)?\s", normalized, re.I):
+        return "", ""
     if not valid_cookie(cookie) or not valid_header_value(user_agent):
         return "", ""
     return cookie, user_agent

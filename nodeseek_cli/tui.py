@@ -465,7 +465,9 @@ COMPOSE_SLASH_COMMANDS: list[SlashCommand] = [
 def _looks_like_credentials(text: str) -> bool:
     """Recognize common accidental login pastes before sending text to the forum."""
     text = text.lstrip()
-    if re.match(r"^(?:cookie\s*:|(?:session|cf_clearance)\s*=)", text, re.I):
+    if re.match(r"^/(?:login|auth)\s+", text, re.I):
+        return False
+    if re.match(r"^cookie\s*:", text, re.I) or re.search(r"(?:^|[\s;])(?:session|cf_clearance)\s*=", text, re.I):
         return True
     return bool(
         re.match(r"^curl(?:\.exe)?\s", text, re.I)
