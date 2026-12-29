@@ -103,7 +103,7 @@ nodeseek   # 也可使用快捷命令 ns 或 nscli
 #### 登录信息和网络请求
 
 - 完整 cURL 的请求地址必须与配置的主站同源，即协议、主机和端口一致。切换到其他来源时，请先退出登录并取消 `NODESEEK_COOKIE` 环境变量。主站的登录请求不会跟随跨站重定向，提交评论、签到等写入请求不会自动重定向。
-- RSS、帖子图片和开奖使用的 drand 请求都不带论坛 Cookie、User-Agent 或 Referer。部分需要来源信息的图片可能无法预览。图片服务仍可看到访问的地址和来源 IP，主站也能通过网络和请求行为识别客户端。
+- RSS、帖子图片和开奖使用的 drand 请求都不带论坛 Cookie、配置中的 User-Agent 或 Referer。请求 `https://cdn.nodeimage.com` 的图片时使用固定的通用浏览器 User-Agent。部分需要来源信息的图片可能无法预览。图片服务仍可看到访问的地址和来源 IP，主站也能通过网络和请求行为识别客户端。
 - 启动 TUI 默认不访问 GitHub 检查更新。可用 `ns config set --update-check` 开启，也可用 `NODESEEK_UPDATE_CHECK=1` 临时开启。更新检查使用 `NodeSeek-Updater` 作为 User-Agent，不发送本机版本号或论坛登录信息。GitHub 仍可看到请求的仓库和分支。
 - Cookie 保存在本地明文配置中，写入权限为 `0600`。用 `ns config path` 查看路径，`ns config show` 会隐藏 Cookie 值和代理密码。推荐使用交互式导入，避免 `--cookie` 的值出现在命令历史或进程参数里。
 - `/logout` 会清除本地 Cookie，保留主题等偏好。如果在外部终端设置过 `NODESEEK_COOKIE`，请在该终端执行 `unset NODESEEK_COOKIE`，以免下次启动再次使用。

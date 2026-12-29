@@ -1518,6 +1518,7 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         import io as _io
         import urllib.error as _uerr
         from unittest.mock import patch
+        from nodeseek_cli.config import DEFAULT_USER_AGENT
         from nodeseek_cli.images import fetch_image, has_pillow, prepare_png_bytes
 
         seen_headers: list[dict[str, str]] = []
@@ -1544,12 +1545,18 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
                     raise _uerr.HTTPError(req.full_url, 403, "Forbidden", {}, None)  # type: ignore[attr-defined]
                 return _FakeResp(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16)
 
+        cfg = Config(cookie="session=private", user_agent="forum-browser")
         with patch("urllib.request.build_opener", return_value=_FakeOpener()):
-            got = fetch_image("https://img.example.com/photo.jpg", Config(), use_cache=False)
-        self.assertEqual(got.fmt, "jpeg")
-        self.assertEqual(len(seen_headers), 1)
-        self.assertNotIn("avif", seen_headers[0].get("accept", "").lower())
-        self.assertNotIn("referer", seen_headers[0])
+            for host in ("img.example.com", "cdn.nodeimage.com"):
+                got = fetch_image(f"https://{host}/photo.jpg", cfg, use_cache=False)
+                self.assertEqual(got.fmt, "jpeg")
+        external_headers, cdn_headers = seen_headers
+        for headers in seen_headers:
+            self.assertNotIn("avif", headers.get("accept", "").lower())
+            self.assertNotIn("referer", headers)
+            self.assertNotIn("cookie", headers)
+        self.assertNotIn("user-agent", external_headers)
+        self.assertEqual(cdn_headers["user-agent"], DEFAULT_USER_AGENT)
 
         # Pillow JPEG decoding handles RGB, CMYK, and truncated JPEGs cleanly
         if has_pillow():

@@ -26,7 +26,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from nodeseek_cli.config import Config, get_cache_dir, write_private_file
+from nodeseek_cli.config import DEFAULT_USER_AGENT, Config, get_cache_dir, write_private_file
 from nodeseek_cli.transport import build_opener, http_origin, read_bounded
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024      # 15 MiB per image download limit
@@ -276,7 +276,7 @@ def fetch_image(
     """Download an image without forwarding the forum session or referring page."""
     clean_url = (url or "").strip()
     try:
-        http_origin(clean_url)
+        origin = http_origin(clean_url)
     except ValueError:
         raise ImageRenderError("图片地址无效，仅支持 HTTP(S)。") from None
 
@@ -298,6 +298,8 @@ def fetch_image(
     opener = build_opener(config.effective_proxy(), redirects="public")
     # Omit image/avif so CDNs prefer formats supported without optional codecs.
     headers = {"Accept": "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8"}
+    if origin == ("https", "cdn.nodeimage.com", 443):
+        headers["User-Agent"] = DEFAULT_USER_AGENT
     try:
         req = urllib.request.Request(clean_url, headers=headers, method="GET")
         with opener.open(req, timeout=timeout) as resp:
