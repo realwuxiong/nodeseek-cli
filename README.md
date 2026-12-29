@@ -12,7 +12,7 @@
 - **通知中心 & 实时未读提醒**：支持查看 `@我`、`主题回复`、`私信 / 系统通知`，支持一键跳转至通知对应帖子及精确楼层、查看并回复私信对话、单条/分类/全部标记已读；TUI 内默认每 60 秒后台静默轮询未读数，收到新通知时在顶部徽标与状态栏实时高亮并触发终端响铃提醒（可用 `/notify bell` 开关），也支持命令行 `nodeseek notify watch` 持续监听与桌面提醒
 - **看帖子 & 发新帖 & 发评论**：支持查看主楼及全部评论楼层、**Markdown 富文本终端渲染**（标题、粗斜体、删除线、行内代码、代码块边框、引用块、列表/任务列表、Unicode 表格、OSC 8 可点击链接与 `/jump?to=` 还原）与**原生终端图片协议高清看图**（自动检测 Kitty / iTerm2 / Sixel，不支持时回退链接；一键安装脚本默认自动安装 `Pillow` 解码 WebP/JPEG/GIF/PNG）；支持多页评论翻页、直接输入内容回车发表评论、回复指定楼层（`/reply #2 内容` 或按 `Tab` 选楼层）；支持发布新帖子（TUI `/new` 交互编辑器与命令行 `nodeseek new`，支持选板块、可见权限、Markdown 多行正文、文件/管道输入与 `$EDITOR` 外部编辑器）
 - **每日签到 & 后台定时自动签到**：支持 `/checkin`（随机鸡腿）与 `/checkin fixed`（固定 5 鸡腿）；支持基于 `systemd timer` 的零常驻后台定时自动签到（默认每天北京时间 `00:00` + `0~30` 分钟随机延迟），TUI 内支持 `/autocheckin` 快捷查看与一键开关，所有本地日志总大小严格限制在 20 MB 以内
-- **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（默认在隔离环境中自动安装 `Pillow` 以支持高清看图，也可加 `--no-pillow` 保持零第三方依赖），内置 `nodeseek update` 与 TUI 启动静默更新检查（`/update`）
+- **一键安装 & 更新检查**：提供 `install.sh` 一键安装/升级/卸载脚本（默认在隔离环境中自动安装 `Pillow` 以支持高清看图，也可加 `--no-pillow` 保持零第三方依赖），用 `ns update --check` 或 TUI 的 `/update` 手动检查更新，启动时的后台检查默认关闭
 - **命令行子命令模式**：同样保留 `list` / `search` / `post` / `new` / `comment` / `notify` / `checkin` / `auto-checkin` / `update` / `whoami` / `watch` / `config`，方便脚本与定时任务调用
 
 ## 一键安装
@@ -40,6 +40,8 @@ nodeseek update                                                                 
 curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall          # 卸载程序与定时任务（保留本地配置）
 curl -fsSL https://raw.githubusercontent.com/realwuxiong/nodeseek-cli/master/install.sh | bash -s -- --uninstall --purge  # 彻底卸载（含配置、Cookie、日志与缓存）
 ```
+
+Git 安装的 `ns update` 会将安装目录中受 Git 管理的文件同步到远端分支，覆盖本地修改。开发时请先备份改动，或只运行 `ns update --check`。通过 pip 等包管理器安装的版本，请用原包管理器升级。
 
 ## 快速开始
 
@@ -94,9 +96,23 @@ nodeseek   # 也可使用快捷命令 ns 或 nscli
 ### 2. 登录配置（签到、发表评论、显示登录状态）
 
 1. 在浏览器打开 `https://www.nodeseek.com` 并登录。
-2. 按 `F12` 打开开发者工具 -> `Network`，刷新页面，右键任意 `nodeseek.com` 请求 -> **Copy -> Copy as cURL (bash)**。
+2. 按 `F12` 打开开发者工具 -> `Network`，刷新页面，右键 `https://www.nodeseek.com` 主站页面请求 -> **Copy -> Copy as cURL (bash)**。
 3. 在 `nodeseek` 交互界面中输入 `/login`，直接粘贴（支持多行粘贴）后按 `Enter` 即可自动提取 Cookie 和 User-Agent 并立即刷新顶部登录状态。
-   （也可以在终端外部运行 `nodeseek config import-curl` 导入。）
+   也可以运行 `ns config import-curl`，粘贴后按回车，再按 `Ctrl+D`。终端会隐藏输入。程序只解析 Cookie 和 User-Agent，不执行粘贴的命令。
+
+#### 登录信息和网络请求
+
+- 完整 cURL 的请求地址必须与配置的主站同源，即协议、主机和端口一致。切换到其他来源时，请先退出登录并取消 `NODESEEK_COOKIE` 环境变量。主站的登录请求不会跟随跨站重定向，提交评论、签到等写入请求不会自动重定向。
+- RSS、帖子图片和开奖使用的 drand 请求都不带论坛 Cookie、User-Agent 或 Referer。部分需要来源信息的图片可能无法预览。图片服务仍可看到访问的地址和来源 IP，主站也能通过网络和请求行为识别客户端。
+- 启动 TUI 默认不访问 GitHub 检查更新。可用 `ns config set --update-check` 开启，也可用 `NODESEEK_UPDATE_CHECK=1` 临时开启。更新检查使用 `NodeSeek-Updater` 作为 User-Agent，不发送本机版本号或论坛登录信息。GitHub 仍可看到请求的仓库和分支。
+- Cookie 保存在本地明文配置中，写入权限为 `0600`。用 `ns config path` 查看路径，`ns config show` 会隐藏 Cookie 值和代理密码。推荐使用交互式导入，避免 `--cookie` 的值出现在命令历史或进程参数里。
+- `/logout` 会清除本地 Cookie，保留主题等偏好。如果在外部终端设置过 `NODESEEK_COOKIE`，请在该终端执行 `unset NODESEEK_COOKIE`，以免下次启动再次使用。
+
+```bash
+ns config set --no-update-check    # 关闭启动查更新，仍可手动检查
+ns config set --notify-interval 0  # 关闭 TUI 未读通知轮询，默认每 60 秒一次
+ns config set --image-protocol off # 关闭原生图片预览，保留链接
+```
 
 ### 3. 非交互命令行用法（适合脚本/定时任务）
 
@@ -129,4 +145,13 @@ nodeseek auto-checkin disable      # 关闭并移除后台定时任务
 nodeseek update --check            # 检查是否有新版本
 nodeseek update                    # 一键更新到最新版本
 nodeseek watch -c trade -k 绿云    # 监控新帖
+```
+
+## 开发验证
+
+在仓库根目录使用 Python 3.10 或更新版本运行测试。网络请求测试使用本机临时 HTTP 服务和模拟响应，无需配置论坛账号。
+
+```bash
+python3 -m unittest discover -s tests
+bash -n install.sh
 ```
