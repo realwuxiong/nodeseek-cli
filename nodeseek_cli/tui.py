@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
 import os
 import re
 import select
@@ -108,6 +107,10 @@ from nodeseek_cli.updater import (
     perform_update,
 )
 
+
+InlineImageKey = tuple[str, str, int, int]  # URL, protocol, columns, rows
+MAX_INLINE_IMAGES = 12
+MAX_IMAGE_WORKERS = 3
 
 # ANSI Styling & Adaptive Light/Dark Theme Palettes
 ESC = "\x1b"
@@ -522,7 +525,6 @@ class KeyReader:
     def __init__(self, fd: int) -> None:
         self.fd = fd
         self._buf = bytearray()
-        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._in_paste = False
         self._paste_buf = bytearray()
         self._in_osc = False
@@ -830,10 +832,10 @@ class NodeSeekTUI:
         # Native terminal image viewer & inline post image state
         self.image_protocol_mode: str = self.cfg.effective_image_protocol()
         self._probed_image_protocol: str | None = None
-        self._inline_images: dict[tuple[str, str, int, int], EncodedImage] = {}
+        self._inline_targets: dict[InlineImageKey, PostImage] = {}
+        self._inline_images: dict[InlineImageKey, EncodedImage] = {}
         self._inline_image_errors: dict[tuple[str, str], str] = {}
-        self._inline_image_loading: set[tuple[str, str, int, int]] = set()
-        self._inline_img_sem = threading.Semaphore(3)
+        self._inline_image_loading: set[InlineImageKey] = set()
         self._post_inline_placements: list[tuple[int, int, PostImage, EncodedImage]] = []
         self._post_inline_box: tuple[int, int] = (0, 0)
         self._frame_graphics: list[tuple[int, int, str, str]] = []  # (row, col, key, payload)
@@ -931,7 +933,6 @@ class NodeSeekTUI:
         self.busy_label: str = ""
         self._spinner_tick: int = 0
         self._lock = threading.RLock()
-        self._pending_inline_prefetch: PostDetail | None = None
         self._pending_viewer_reload: bool = False
         self._dirty = True
         self._running = True
@@ -952,6 +953,8 @@ class NodeSeekTUI:
             self.input_text = ""
             self.cursor_pos = 0
             self.cmd_popup_idx = 0
+        if value == "list" and self._view != "list":
+            self._clear_inline_images()
         self._view = value
 
     @staticmethod
@@ -1847,7 +1850,6 @@ class NodeSeekTUI:
                         self.status_level = "ok"
                     self._last_body_signature = None
                     self._dirty = True
-                self._prefetch_post_inline_images(detail)
                 if detail.lotteries:
                     self._refresh_post_lotteries_async(detail, force=False)
             except (CloudflareChallengeError, AuthRequiredError) as exc:
@@ -2010,7 +2012,6 @@ class NodeSeekTUI:
                     )
                     self.status_level = "warn"
                 self._dirty = True
-            self._prefetch_post_inline_images(target_detail)
 
         dir_txt = "向后" if step > 0 else "向前"
         self._run_async(f"正在{dir_txt}查找楼主发言（最多扫描 {max_scan_pages} 页）...", task)
@@ -2988,6 +2989,7 @@ class NodeSeekTUI:
             self._lottery_req_id += 1
             self._post_req_id += 1
             self._post_lotteries_cache.clear()
+            self._clear_inline_images()
             self._like_confirm_cid = None
             self.dashboard = None
             self.unread_counts = UnreadCounts()
@@ -3872,7 +3874,6 @@ class NodeSeekTUI:
                     self._load_viewer_image_async()
                 elif self.view == "post" and self.current_post is not None:
                     self._clear_graphics_next_frame = True
-                    self._prefetch_post_inline_images(self.current_post)
                 return
             if self.view in ("post", "image_viewer") and self.current_post is not None:
                 imgs = self.current_post.all_images()
@@ -3949,61 +3950,62 @@ class NodeSeekTUI:
         max_rows = max(4, min(14, base_vh - 4))
         return max_cols, max_rows
 
-    def _prefetch_post_inline_images(self, detail: PostDetail | None = None) -> None:
-        target = detail or self.current_post
-        if target is None:
-            return
-        proto = self._effective_image_protocol()
-        if proto == "none":
-            return
-        imgs = target.all_images()[:12]
-        if not imgs:
-            return
-        max_cols, max_rows = self._inline_image_box()
+    def _clear_inline_images(self) -> None:
+        with self._lock:
+            self._inline_targets.clear()
+            self._inline_images.clear()
+            self._inline_image_errors.clear()
+            self._post_inline_placements.clear()
+            self.post_render_width = 0
 
-        for img in imgs:
-            key = (img.url, proto, max_cols, max_rows)
-            err_key = (img.url, proto)
-            with self._lock:
-                if key in self._inline_images or key in self._inline_image_loading or err_key in self._inline_image_errors:
+    def _prefetch_post_inline_images(self, post: PostDetail) -> None:
+        """Start only work for the images in the current rendered post."""
+        with self._lock:
+            if self.view != "post" or self.current_post is not post:
+                return
+            for key, img in self._inline_targets.items():
+                if len(self._inline_image_loading) >= MAX_IMAGE_WORKERS:
+                    break  # Completion schedules another frame for the remaining images.
+                if key in self._inline_images or key in self._inline_image_loading or key[:2] in self._inline_image_errors:
                     continue
                 self._inline_image_loading.add(key)
+                threading.Thread(
+                    target=self._load_inline_image, args=(post, key, img), daemon=True,
+                ).start()
 
-            def _worker(
-                im: PostImage = img,
-                k: tuple[str, str, int, int] = key,
-                ek: tuple[str, str] = err_key,
-                pr: str = proto,
-                mc: int = max_cols,
-                mr: int = max_rows,
-            ) -> None:
-                with self._inline_img_sem:
-                    try:
-                        fetched = fetch_image(im.url, self.cfg, timeout=self.timeout)
-                        enc = encode_image_with_metrics(
-                            fetched,
-                            pr,
-                            max_cols=mc,
-                            max_rows=mr,
-                            filename=im.label(),
-                        )
-                        with self._lock:
-                            self._inline_images[k] = enc
-                            self._inline_image_errors.pop(ek, None)
-                            self.post_render_width = 0
-                            self._last_body_signature = None
-                            self._dirty = True
-                    except ImageRenderError as exc:
-                        with self._lock:
-                            self._inline_image_errors[ek] = str(exc)
-                            self.post_render_width = 0
-                            self._last_body_signature = None
-                            self._dirty = True
-                    finally:
-                        with self._lock:
-                            self._inline_image_loading.discard(k)
+    def _load_inline_image(self, post: PostDetail, key: InlineImageKey, img: PostImage) -> None:
+        def active() -> bool:
+            return (
+                self.view == "post" and self.current_post is post
+                and key in self._inline_targets and self._effective_image_protocol() == key[1]
+            )
 
-            threading.Thread(target=_worker, daemon=True).start()
+        try:
+            with self._lock:
+                if not active():
+                    return
+            fetched = fetch_image(img.url, self.cfg, timeout=self.timeout)
+            with self._lock:
+                if not active():
+                    return
+            enc = encode_image_with_metrics(
+                fetched, key[1], max_cols=key[2], max_rows=key[3], filename=img.label(),
+            )
+            with self._lock:
+                if active():
+                    self._inline_images[key] = enc
+                    self._inline_image_errors.pop(key[:2], None)
+        except ImageRenderError as exc:
+            with self._lock:
+                if active():
+                    self._inline_image_errors[key[:2]] = str(exc)
+        finally:
+            with self._lock:
+                self._inline_image_loading.discard(key)
+                if self.view == "post":
+                    self.post_render_width = 0
+                    self._last_body_signature = None
+                    self._dirty = True
 
     def _image_canvas_size(self) -> tuple[int, int]:
         vh = self._viewport_height()
@@ -4371,7 +4373,6 @@ class NodeSeekTUI:
                     elif self.view == "post" and self.current_post is not None:
                         self.post_render_width = 0
                         self._last_body_signature = None
-                        self._prefetch_post_inline_images(self.current_post)
                         self._dirty = True
             return
 
@@ -4384,7 +4385,6 @@ class NodeSeekTUI:
                 elif self.view == "post" and self.current_post is not None:
                     self.post_render_width = 0
                     self._last_body_signature = None
-                    self._prefetch_post_inline_images(self.current_post)
                     self._dirty = True
             return
 
@@ -4884,7 +4884,7 @@ class NodeSeekTUI:
             self.post_line_floor_map = []
             self.post_line_image_map = []
             self.post_line_author_map = []
-            self._post_inline_placements = []
+            self._clear_inline_images()
             self.post_render_width = width
             return
 
@@ -4900,7 +4900,7 @@ class NodeSeekTUI:
         author_map: list[tuple[int, int, int | None, str] | None] = []
         placements: list[tuple[int, int, PostImage, EncodedImage]] = []
         placed_img_ids: set[int] = set()
-        needs_prefetch = False
+        targets: dict[InlineImageKey, PostImage] = {}
         thin = f"  {t.divider}{'─' * max(10, width - 4)}{RESET}"
 
         def add_line(
@@ -5070,10 +5070,14 @@ class NodeSeekTUI:
                             is_last_card = (
                                 m_i + 1 >= len(rendered) or rendered[m_i + 1].image is not rl.image
                             )
-                            if is_last_card and rl.image.index not in placed_img_ids:
+                            if (
+                                is_last_card and rl.image.index not in placed_img_ids
+                                and len(placed_img_ids) < MAX_INLINE_IMAGES and rl.image in floor.images
+                            ):
                                 placed_img_ids.add(rl.image.index)
                                 key = (rl.image.url, proto, max_cols, max_rows)
                                 err_key = (rl.image.url, proto)
+                                targets[key] = rl.image
                                 enc = self._inline_images.get(key)
                                 if enc is not None:
                                     start_idx = len(lines)
@@ -5086,13 +5090,12 @@ class NodeSeekTUI:
                                         idx,
                                         rl.image,
                                     )
-                                elif rl.image.index <= 12:
+                                else:
                                     add_line(
                                         f"       {t.muted}◌ 正在加载内联图片 #{rl.image.index}...{RESET}",
                                         idx,
                                         rl.image,
                                     )
-                                    needs_prefetch = True
                 else:
                     add_line(f"    {t.muted}（无文字内容）{RESET}", idx)
                 add_line("", idx)
@@ -5119,8 +5122,12 @@ class NodeSeekTUI:
             else:
                 self.post_scroll = 999999
             self._pending_scroll_to_last_floor = False
-        if needs_prefetch:
-            self._pending_inline_prefetch = detail
+        # A different page, filter, protocol or terminal size supersedes older
+        # encodings. Original image bytes can still be reused from the disk cache.
+        self._inline_targets = targets
+        self._inline_images = {k: v for k, v in self._inline_images.items() if k in targets}
+        error_keys = {k[:2] for k in targets}
+        self._inline_image_errors = {k: v for k, v in self._inline_image_errors.items() if k in error_keys}
 
     def _notify_badge(self) -> tuple[str, int]:
         t = self.theme
@@ -6953,8 +6960,7 @@ class NodeSeekTUI:
             self._last_body_signature = body_sig
             self._had_graphics_last_frame = bool(self._frame_graphics)
             self._dirty = False
-            pending_prefetch = self._pending_inline_prefetch
-            self._pending_inline_prefetch = None
+            pending_prefetch = self.current_post if self.view == "post" and self._inline_targets else None
             pending_viewer_reload = self._pending_viewer_reload
             self._pending_viewer_reload = False
 

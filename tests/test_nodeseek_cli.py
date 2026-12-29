@@ -1652,9 +1652,52 @@ class TestMarkdownAndNativeImages(unittest.TestCase):
         app.post_render_width = 0
         app.post_scroll = 0
         fake_out = io.StringIO()
-        with patch("sys.stdout", fake_out), patch("nodeseek_cli.tui.fetch_image", return_value=fake_fetched):
+        with (
+            patch("sys.stdout", fake_out),
+            patch("nodeseek_cli.tui.fetch_image", return_value=fake_fetched),
+            patch("nodeseek_cli.tui.threading.Thread") as worker,
+        ):
             app._render_frame()
+            job = worker.call_args.kwargs
+            job["target"](*job["args"])
         self.assertIn("正在加载内联图片", fake_out.getvalue())
+        self.assertEqual(len(app._inline_images), 1)
+
+    @patch("sys.stdout.isatty", return_value=True)
+    def test_image_prefetch_skips_hidden_floors_and_stale_pages(self, _isatty) -> None:
+        app = NodeSeekTUI()
+        app.view = "post"
+        app.image_protocol_mode = "iterm2"
+        floors = []
+        for index in range(1, 16):
+            img = PostImage(index=index, url=f"https://cdn.example/{index}.png")
+            floors.append(PostFloor(
+                floor=f"#{index - 1}", author="test", time_str="", content=f"![image]({img.url})",
+                is_op=index == 1, images=[img],
+            ))
+        post = PostDetail(post_id=11, page=1, title="Images", author="test", category="daily", link="", floors=floors)
+        app.current_post = post
+        app.post_only_op = True
+        app._build_post_lines(100)
+        self.assertEqual(list(app._inline_targets.values()), floors[0].images)
+        app.post_only_op = False
+        app._build_post_lines(100)
+        self.assertEqual(len(app._inline_targets), 12)
+        with patch("nodeseek_cli.tui.threading.Thread") as workers, patch("nodeseek_cli.tui.fetch_image") as fetch:
+            app._prefetch_post_inline_images(post)
+            app._prefetch_post_inline_images(post)
+            self.assertEqual(workers.call_count, 3)
+            app.view = "list"
+            for call in workers.call_args_list:
+                call.kwargs["target"](*call.kwargs["args"])
+            fetch.assert_not_called()
+            self.assertFalse(app._inline_image_loading)
+            self.assertFalse(app._inline_targets)
+            app.view = "post"
+            app.image_protocol_mode = "off"
+            app._build_post_lines(100)
+            app._prefetch_post_inline_images(post)
+            self.assertEqual(workers.call_count, 3)
 
 
 class TestEditPostAndComment(unittest.TestCase):
