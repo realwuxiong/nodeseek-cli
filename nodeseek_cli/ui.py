@@ -5,9 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-import textwrap
 import unicodedata
-from typing import Callable, Iterable
+from typing import Callable
 
 from nodeseek_cli.client import CheckinResult
 from nodeseek_cli.markdown_render import (

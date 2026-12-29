@@ -336,8 +336,7 @@ class TestCheckinAndConfig(unittest.TestCase):
 
     def test_mask_and_save_config(self) -> None:
         masked = mask_cookie("session=abcdefghijkl; smac=1234")
-        self.assertIn("session=abcd...ijkl", masked)
-        self.assertIn("smac=12***", masked)
+        self.assertEqual(masked, "session=***; smac=***")
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"

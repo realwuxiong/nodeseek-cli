@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from nodeseek_cli import __version__
-from nodeseek_cli.config import Config, append_cli_log, get_cache_dir, load_config
+from nodeseek_cli.config import Config, append_cli_log, get_cache_dir, load_config, write_private_file
 from nodeseek_cli.transport import build_opener
 
 DEFAULT_REPO = "realwuxiong/nodeseek-cli"
@@ -177,12 +177,11 @@ def _load_update_cache(cache_path: Path | None = None) -> dict[str, Any] | None:
 def _save_update_cache(info: UpdateInfo, cache_path: Path | None = None) -> None:
     p = cache_path or get_update_cache_path()
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "checked_ts": time.time(),
             "info": asdict(info),
         }
-        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_private_file(p, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     except OSError:
         pass
 

@@ -16,7 +16,7 @@ import termios
 import threading
 import time
 import tty
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,15 +39,13 @@ from nodeseek_cli.client import (
     NodeSeekError,
 )
 from nodeseek_cli.config import (
-    MAX_TOTAL_LOG_BYTES,
     append_checkin_history,
     append_cli_log,
-    clear_config,
-    extract_headers_from_curl,
     format_byte_size,
     load_checkin_history,
     load_config,
     mask_cookie,
+    parse_login_input,
     save_config,
     save_list_cache,
 )
@@ -70,7 +68,6 @@ from nodeseek_cli.markdown_render import (
     render_markdown_lines,
 )
 from nodeseek_cli.parsers import (
-    CATEGORY_LABELS,
     POSTABLE_CATEGORIES,
     POST_RANK_OPTIONS,
     AccountDashboard,
@@ -95,7 +92,6 @@ from nodeseek_cli.parsers import (
     normalize_category,
     normalize_post_rank,
     normalize_sort_by,
-    post_rank_label,
     sort_label,
 )
 from nodeseek_cli.ui import (
@@ -463,6 +459,17 @@ COMPOSE_SLASH_COMMANDS: list[SlashCommand] = [
 ]
 
 
+def _looks_like_credentials(text: str) -> bool:
+    """Recognize common accidental login pastes before sending text to the forum."""
+    text = text.lstrip()
+    if re.match(r"^(?:cookie\s*:|(?:session|cf_clearance)\s*=)", text, re.I):
+        return True
+    return bool(
+        re.match(r"^curl(?:\.exe)?\s", text, re.I)
+        and re.search(r"(?:\s-b|\s--cookie[= ]|cookie\s*:)", text, re.I)
+    )
+
+
 def match_slash_commands(text: str, commands: list[SlashCommand] | None = None) -> list[SlashCommand]:
     """Return slash commands matching the current input buffer."""
     if not text.startswith("/"):
@@ -783,7 +790,7 @@ class NodeSeekTUI:
         self.sort_by: str = norm_sort or self.cfg.effective_sort_by()
 
         # Navigation & data state
-        self.view: str = "list"  # "list" | "post" | "notifications" | "message_thread" | "help" | "history" | "login" | "status" | "autocheckin"
+        self._view = "list"
         self.prev_view: str = "list"
         self._post_return_view: str = "list"
         self._pending_target_floor: int | None = None
@@ -917,7 +924,6 @@ class NodeSeekTUI:
         self.input_text: str = ""
         self.cursor_pos: int = 0
         self.cmd_popup_idx: int = 0
-        self.input_history: list[str] = []
 
         # Status / toast / async spinner
         self.status_msg: str = "正在加载最新帖子..."
@@ -934,6 +940,20 @@ class NodeSeekTUI:
 
         # Terminal size
         self.cols, self.rows = self._get_size()
+
+    @property
+    def view(self) -> str:
+        return self._view
+
+    @view.setter
+    def view(self, value: str) -> None:
+        # Navigation (including a delayed background result) must never turn a
+        # login paste into a search term, private message or public comment.
+        if self._view == "login" and value != "login":
+            self.input_text = ""
+            self.cursor_pos = 0
+            self.cmd_popup_idx = 0
+        self._view = value
 
     @staticmethod
     def _get_size() -> tuple[int, int]:
@@ -1821,7 +1841,7 @@ class NodeSeekTUI:
                         self.post_render_width = 0
                         self._pending_target_floor = None
                         self._pending_scroll_to_last_floor = False
-                        self.status_msg = f"主站触发验证，仅显示 RSS 摘要（输入 /login 更新 Cookie 查看完整评论）"
+                        self.status_msg = "主站触发验证，仅显示 RSS 摘要（输入 /login 更新 Cookie 查看完整评论）"
                         self.status_level = "warn"
                         self._dirty = True
                 else:
@@ -1863,7 +1883,7 @@ class NodeSeekTUI:
                 )
             else:
                 self._set_status(
-                    f"已开启「只看楼主」，本页暂无楼主发言（输入 /op next 自动查找后续页，或按 ←/→ 翻页）",
+                    "已开启「只看楼主」，本页暂无楼主发言（输入 /op next 自动查找后续页，或按 ←/→ 翻页）",
                     "warn",
                 )
         else:
@@ -2046,6 +2066,9 @@ class NodeSeekTUI:
 
     def check_update_async(self, *, silent: bool = False) -> None:
         if silent:
+            if not self.cfg.effective_update_check():
+                return
+
             def bg_task() -> None:
                 try:
                     info = check_for_updates(cfg=self.cfg, use_cache=True, timeout=6)
@@ -2897,28 +2920,42 @@ class NodeSeekTUI:
         if not text:
             self._set_status("未输入内容，已取消登录配置。", "warn")
             return
-        cookie = ""
-        ua = ""
-        if "curl " in text.lower() or "-h " in text.lower() or " -b " in text.lower():
-            cookie, ua = extract_headers_from_curl(text)
+        cookie, ua = parse_login_input(text, base_url=self.cfg.base_url)
         if not cookie:
-            # Treat raw text as Cookie string (strip optional "Cookie:" prefix)
-            cleaned = re.sub(r"^cookie\s*:\s*", "", text, flags=re.I).strip().strip("'\"")
-            if "=" in cleaned:
-                cookie = cleaned
-        if not cookie:
-            self._set_status("无法识别 Cookie，请粘贴完整的 Copy as cURL 或 Cookie 字符串。", "err")
+            self._set_status("无法识别凭证，请粘贴主站同源请求的 Copy as cURL 或 Cookie 字符串。", "err")
             return
 
-        self.cfg.cookie = cookie
-        if ua:
-            self.cfg.user_agent = ua
-        save_config(self.cfg)
-        self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+        cfg = replace(self.cfg, cookie=cookie, user_agent=ua or self.cfg.user_agent)
+        try:
+            save_config(cfg)
+        except OSError:
+            self._set_status("登录信息保存失败，请检查配置目录权限。", "err")
+            return
+        self.cfg = cfg
+        self._reset_session()
         self.view = self.prev_view if self.prev_view in ("list", "post") else "list"
         self.login_status = LoginStatus(logged_in=False, state="checking", message="正在验证登录状态...")
         self._set_status(f"Cookie 已保存（{mask_cookie(cookie)}），正在验证登录态...", "info")
         self.check_login_async(announce=True)
+
+    def _reset_session(self) -> None:
+        with self._lock:
+            self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+            self._list_req_id += 1
+            self._lottery_req_id += 1
+            self._op_scan_req_id += 1
+            self._post_lotteries_cache.clear()
+            self._like_confirm_cid = None
+            self.dashboard = None
+            self.unread_counts = UnreadCounts()
+            self._unread_initialized = False
+            self._pending_bell = False
+            self.notify_at_me = []
+            self.notify_replies = []
+            self.notify_conversations = []
+            self.current_thread = None
+            self.thread_rendered_lines = []
+            self.thread_render_width = 0
 
     # ── Input & Command Handling ─────────────────────────────────
 
@@ -2946,6 +2983,12 @@ class NodeSeekTUI:
             self.input_text = ""
             self.cursor_pos = 0
             self._save_login_input(raw)
+            return
+
+        if _looks_like_credentials(raw):
+            self.input_text = ""
+            self.cursor_pos = 0
+            self._set_status("疑似登录凭证，已取消发送。请先输入 /login 再粘贴。", "warn")
             return
 
         # Compose view input handling
@@ -3087,7 +3130,6 @@ class NodeSeekTUI:
                     return
                 raw = chosen.name
 
-            self.input_history.append(raw)
             self.input_text = ""
             self.cursor_pos = 0
             self.cmd_popup_idx = 0
@@ -3095,7 +3137,6 @@ class NodeSeekTUI:
             return
 
         # Non-slash plain text input:
-        self.input_history.append(raw)
         if raw.lower() in ("exit", "quit") and self.view not in ("post", "compose", "login", "message_thread"):
             self.input_text = ""
             self.cursor_pos = 0
@@ -3370,20 +3411,22 @@ class NodeSeekTUI:
             return
 
         if cmd == "/logout":
-            clear_config()
-            self.cfg = load_config()
-            self.client = NodeSeekClient(self.cfg, timeout=self.timeout)
+            cfg = replace(self.cfg, cookie="")
+            try:
+                save_config(cfg)
+            except OSError:
+                self._set_status("清除 Cookie 失败，请检查配置目录权限。", "err")
+                return
+            had_env = bool(os.environ.pop("NODESEEK_COOKIE", ""))
+            self.cfg = cfg
+            self._reset_session()
             self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="未登录")
-            self.dashboard = None
-            self.unread_counts = UnreadCounts()
-            self._unread_initialized = False
-            self.notify_at_me = []
-            self.notify_replies = []
-            self.notify_conversations = []
-            self.current_thread = None
             if self.view in ("status", "notifications", "message_thread"):
                 self.view = "list"
-            self._set_status("已清除本地 Cookie 并退出登录状态。", "ok")
+            if had_env:
+                self._set_status("已退出。下次启动前请在终端取消 NODESEEK_COOKIE 环境变量。", "warn")
+            else:
+                self._set_status("已清除本地 Cookie，其他偏好已保留。", "ok")
             return
 
         if cmd in ("/theme", "/t"):
@@ -4318,7 +4361,7 @@ class NodeSeekTUI:
 
         if kind == "paste":
             pasted = str(payload)
-            if self.view == "login":
+            if self.view == "login" or re.match(r"^\s*/(?:login|auth)\s", self.input_text, re.I):
                 # Keep full cURL/Cookie single-lined cleanly in input box and let user hit Enter or save immediately!
                 cleaned = re.sub(r"\\\r?\n", " ", pasted).replace("\r", " ").replace("\n", " ").strip()
                 self.input_text = (
@@ -4326,6 +4369,8 @@ class NodeSeekTUI:
                 )
                 self.cursor_pos += len(cleaned)
                 self._set_status("已粘贴内容，按 Enter 确认保存（Esc 取消）", "info")
+            elif _looks_like_credentials(pasted):
+                self._set_status("疑似登录凭证，已取消粘贴。请先输入 /login 再粘贴。", "warn")
             elif self.view == "compose" and self.compose_focus == "body" and ("\n" in pasted or "\r" in pasted):
                 pasted_lines = pasted.replace("\r\n", "\n").replace("\r", "\n").split("\n")
                 self.compose_body_lines.extend(pasted_lines)
@@ -6501,7 +6546,7 @@ class NodeSeekTUI:
             f"  {t.divider}{'─' * max(10, w - 4)}{RESET}",
             f"  {BOLD}方式一（推荐，自动提取 Cookie + User-Agent）：{RESET}",
             f"    1. 在浏览器打开 {t.blue}https://www.nodeseek.com{RESET} 并登录",
-            f"    2. 按 {t.yellow}F12 -> Network{RESET}，刷新页面后右键任意 nodeseek.com 请求",
+            f"    2. 按 {t.yellow}F12 -> Network{RESET}，刷新后右键主站页面请求",
             f"    3. 选择 {t.green}Copy -> Copy as cURL (bash){RESET}",
             f"    4. 直接在下方输入框 {t.yellow}粘贴（支持多行粘贴）后按 Enter{RESET} 保存",
             "",
@@ -6599,7 +6644,7 @@ class NodeSeekTUI:
         if self.view == "login":
             title = " 粘贴 Cookie 或 Copy as cURL 后回车保存 "
             right_tag = " [Esc 取消] "
-            placeholder = "直接粘贴 Cookie 或 cURL 命令..."
+            placeholder = "粘贴 Cookie 或 cURL 命令（输入已隐藏）..."
         elif self.view == "autocheckin":
             title = " 后台自动签到管理（按 Space 一键开关） "
             right_tag = " [Space 开关 · Tab 切模式 · Esc 返回] "
@@ -6666,14 +6711,19 @@ class NodeSeekTUI:
             cursor_col = 1 + prompt_w + 1  # border(1) + prompt_w + 1-indexed
         else:
             # Horizontal scroll so cursor stays visible inside text_box_w
-            prefix = self.input_text[: self.cursor_pos]
+            text = self.input_text
+            if self.view == "login" or _looks_like_credentials(text):
+                text = "*" * len(text)
+            elif match := re.match(r"^\s*/(?:login|auth)\s+", text, re.I):
+                text = match.group() + "*" * (len(text) - match.end())
+            prefix = text[: self.cursor_pos]
             prefix_w = display_width(prefix)
             start_idx = 0
             if prefix_w > text_box_w - 1:
                 acc = 0
                 start_idx = self.cursor_pos
                 while start_idx > 0:
-                    cw = char_width(self.input_text[start_idx - 1])
+                    cw = char_width(text[start_idx - 1])
                     if acc + cw > text_box_w - 2:
                         break
                     acc += cw
@@ -6681,7 +6731,7 @@ class NodeSeekTUI:
 
             vis_chars: list[str] = []
             vis_w = 0
-            for ch in self.input_text[start_idx:]:
+            for ch in text[start_idx:]:
                 cw = char_width(ch)
                 if vis_w + cw > text_box_w:
                     break
@@ -6689,7 +6739,7 @@ class NodeSeekTUI:
                 vis_w += cw
             vis_text = "".join(vis_chars)
             pad_right = max(0, text_box_w - vis_w)
-            vis_prefix_w = display_width(self.input_text[start_idx : self.cursor_pos])
+            vis_prefix_w = display_width(text[start_idx : self.cursor_pos])
             text_color = t.yellow if self.input_text.startswith("/") else t.text
             shown = f"{text_color}{vis_text}{RESET}{' ' * pad_right}" if text_color else f"{vis_text}{' ' * pad_right}"
             cursor_col = 1 + prompt_w + vis_prefix_w + 1

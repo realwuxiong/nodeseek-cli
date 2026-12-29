@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from collections import Counter
 from pathlib import Path
@@ -52,9 +53,11 @@ from nodeseek_cli.config import (
     load_config,
     load_list_cache,
     mask_cookie,
+    mask_url,
     parse_cookie_map,
     save_config,
     save_list_cache,
+    valid_cookie,
 )
 from nodeseek_cli.images import (
     ImageRenderError,
@@ -81,6 +84,7 @@ from nodeseek_cli.parsers import (
     post_rank_label,
     sort_label,
 )
+from nodeseek_cli.transport import http_origin, valid_header_value
 from nodeseek_cli.ui import (
     Style,
     paint,
@@ -979,7 +983,7 @@ def cmd_comment(args: argparse.Namespace) -> int:
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
     elif res.status == "success":
         loc = f"{cfg.base_url}{res.redirect}{res.redirect_hash}" if res.redirect else f"{cfg.base_url}/post-{post_id}-1"
-        print(paint(f"✓ 评论发布成功！", Style.GREEN, Style.BOLD))
+        print(paint("✓ 评论发布成功！", Style.GREEN, Style.BOLD))
         print(f"  链接: {paint(loc, Style.BLUE)}")
     elif res.status == "unauthorized":
         print(paint(f"✗ 评论失败: {res.message}", Style.RED, Style.BOLD), file=sys.stderr)
@@ -2163,6 +2167,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
 
 def cmd_config_set(args: argparse.Namespace) -> int:
     cfg = load_config()
+    old_base_url = cfg.base_url
     changed = False
 
     has_explicit_flag = any(
@@ -2177,6 +2182,8 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             getattr(args, "bell", False),
             getattr(args, "no_bell", False),
             getattr(args, "notify_interval", None) is not None,
+            args.image_protocol is not None,
+            args.update_check is not None,
         ]
     )
 
@@ -2226,44 +2233,83 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             val = int(args.notify_interval)
             cfg.notify_interval = 0 if val <= 0 else max(15, min(3600, val))
             changed = True
-        if getattr(args, "image_protocol", None) is not None:
+        if args.image_protocol is not None:
             cfg.image_protocol = args.image_protocol
+            changed = True
+        if args.update_check is not None:
+            cfg.update_check = args.update_check
             changed = True
 
     if not changed:
         print(paint("未做任何修改。", Style.DIM))
         return 0
 
+    if (cfg.cookie and not valid_cookie(cfg.cookie)) or not valid_header_value(cfg.user_agent):
+        print("错误：Cookie 或 User-Agent 格式异常，请重新输入。", file=sys.stderr)
+        return 1
+    try:
+        destination = http_origin(cfg.base_url)
+        http_origin(cfg.rss_url)
+        if "?" in cfg.base_url or "#" in cfg.base_url:
+            raise ValueError
+        if args.base_url is not None and cfg.effective_cookie() and http_origin(old_base_url) != destination:
+            if os.environ.get("NODESEEK_COOKIE", "").strip():
+                print("错误：切换主站前请先取消 NODESEEK_COOKIE 环境变量。", file=sys.stderr)
+                return 1
+            if args.cookie is None:
+                print("错误：不能把现有 Cookie 转给不同来源的主站。请同时指定 --cookie '' 清除旧凭证。", file=sys.stderr)
+                return 1
+    except ValueError:
+        print("错误：请使用有效的 HTTP(S) 地址，主站地址不能带账号密码、查询参数或片段。", file=sys.stderr)
+        return 1
+
     path = save_config(cfg)
     print(paint(f"✓ 配置已保存到 {path}（权限 600）", Style.GREEN))
-    _print_cookie_diagnostics(cfg.cookie)
+    if args.cookie is not None or not has_explicit_flag:
+        _print_cookie_diagnostics(cfg.cookie)
     return 0
+
+
+def _read_curl_input() -> str:
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    hidden = original.copy()
+    hidden[3] &= ~termios.ECHO
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, hidden)
+        print("请在浏览器登录，复制主站请求为 cURL (bash)，粘贴后按 Ctrl+D 提交（输入已隐藏）。", flush=True)
+        return sys.stdin.read()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, original)
+        print()
 
 
 def cmd_config_import_curl(args: argparse.Namespace) -> int:
     if args.file:
         try:
             curl_text = Path(args.file).read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             print(paint(f"错误: 读取文件失败: {exc}", Style.RED), file=sys.stderr)
             return 1
     else:
-        if sys.stdin.isatty():
-            print("请在浏览器打开 https://www.nodeseek.com 登录后，按 F12 -> Network，")
-            print("右键任意 nodeseek.com 请求 ->「复制为 cURL (bash)」，然后粘贴到下方，最后按 Ctrl+D 提交：")
         try:
-            curl_text = sys.stdin.read()
+            curl_text = _read_curl_input()
         except KeyboardInterrupt:
             print("\n已取消。")
             return 1
+        except (OSError, termios.error):
+            print("错误：无法安全读取终端输入，可改用文件或标准输入管道。", file=sys.stderr)
+            return 1
 
-    cookie, ua = extract_headers_from_curl(curl_text)
+    cfg = load_config()
+    cookie, ua = extract_headers_from_curl(curl_text, base_url=cfg.base_url)
     if not cookie:
-        print(paint("错误: 未能从输入内容中解析到 Cookie 请求头。", Style.RED), file=sys.stderr)
+        print(paint("错误: 请确认 cURL 地址与配置的主站同源，并包含有效的 Cookie。", Style.RED), file=sys.stderr)
         print("请确认粘贴的是完整的「Copy as cURL」命令，且包含 `-H 'cookie: ...'` 或 `-b '...'`。", file=sys.stderr)
         return 1
 
-    cfg = load_config()
     cfg.cookie = cookie
     if ua:
         cfg.user_agent = ua
@@ -2272,7 +2318,7 @@ def cmd_config_import_curl(args: argparse.Namespace) -> int:
     print(paint(f"✓ 已从 cURL 导入配置并保存到 {path}", Style.GREEN))
     _print_cookie_diagnostics(cookie)
     if ua:
-        print(f"  User-Agent: {ua[:80]}{'...' if len(ua) > 80 else ''}")
+        print("  User-Agent 已导入")
     return 0
 
 
@@ -2295,24 +2341,26 @@ def _print_cookie_diagnostics(cookie: str) -> None:
 def cmd_config_show(args: argparse.Namespace) -> int:
     cfg = load_config()
     path = get_config_path()
-    env_cookie = bool(os.environ.get("NODESEEK_COOKIE"))
+    env_cookie = bool(os.environ.get("NODESEEK_COOKIE", "").strip())
     eff_cookie = cfg.effective_cookie()
+    ua = cfg.effective_user_agent()
 
     data = {
         "config_path": str(path),
         "exists": path.exists(),
         "cookie_masked": mask_cookie(eff_cookie),
         "cookie_source": "env:NODESEEK_COOKIE" if env_cookie else ("config" if cfg.cookie else "none"),
-        "user_agent": cfg.effective_user_agent(),
-        "proxy": cfg.effective_proxy() or "(未设置)",
+        "user_agent": ua if valid_header_value(ua) else "(格式异常)",
+        "proxy": mask_url(cfg.effective_proxy(), proxy=True),
         "random_checkin": cfg.random_checkin,
         "sort_by": cfg.effective_sort_by(),
         "theme": cfg.effective_theme(),
         "image_protocol": cfg.effective_image_protocol(),
         "notify_bell": cfg.effective_notify_bell(),
         "notify_interval": cfg.effective_notify_interval(),
-        "rss_url": cfg.rss_url,
-        "base_url": cfg.base_url,
+        "update_check": cfg.effective_update_check(),
+        "rss_url": mask_url(cfg.rss_url),
+        "base_url": mask_url(cfg.base_url),
     }
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -2328,6 +2376,7 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     print(f"  默认排序  : {sort_label(data['sort_by'])} ({data['sort_by']})")
     print(f"  界面主题  : {data['theme']}")
     print(f"  图片协议  : {data['image_protocol']}")
+    print(f"  启动查更新: {'开' if data['update_check'] else '关'}")
     ni = data["notify_interval"]
     ni_txt = f"每 {ni} 秒" if ni > 0 else "已关闭"
     print(f"  通知提醒  : 响铃={'开' if data['notify_bell'] else '关'} · 自动检测={ni_txt}")
@@ -2665,6 +2714,10 @@ def build_parser() -> argparse.ArgumentParser:
     bell_cfg.add_argument("--bell", action="store_true", help="开启新通知终端响铃提醒")
     bell_cfg.add_argument("--no-bell", action="store_true", help="关闭新通知终端响铃提醒")
     p_cfg_set.add_argument("--notify-interval", type=int, help="TUI 后台检测未读通知间隔秒数（0 关闭，最小 15）")
+    p_cfg_set.add_argument(
+        "--update-check", action=argparse.BooleanOptionalAction,
+        help="启动 TUI 时是否在后台访问 GitHub 检查更新（默认关闭）",
+    )
     p_cfg_set.add_argument(
         "--image-protocol",
         choices=SUPPORTED_PROTOCOLS,

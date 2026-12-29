@@ -14,7 +14,6 @@ from pathlib import Path
 from nodeseek_cli.config import (
     MAX_TOTAL_LOG_BYTES,
     Config,
-    format_byte_size,
     get_log_path,
     get_total_log_bytes,
     load_checkin_history,

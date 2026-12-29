@@ -26,7 +26,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from nodeseek_cli.config import Config, get_cache_dir
+from nodeseek_cli.config import Config, get_cache_dir, write_private_file
 from nodeseek_cli.transport import build_opener, http_origin, read_bounded
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024      # 15 MiB per image download limit
@@ -240,7 +240,7 @@ def _enforce_image_cache_limit(cache_dir: Path, max_bytes: int = MAX_IMAGE_CACHE
     files: list[tuple[float, int, Path]] = []
     total = 0
     for p in cache_dir.iterdir():
-        if not p.is_file():
+        if p.suffix != ".bin" or not p.is_file():
             continue
         try:
             st = p.stat()
@@ -323,8 +323,7 @@ def fetch_image(
 
     if use_cache:
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(data)
+            write_private_file(cache_path, data)
             _enforce_image_cache_limit(cache_dir)
         except OSError:
             pass

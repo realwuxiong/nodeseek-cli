@@ -6,10 +6,14 @@ import json
 import os
 import re
 import shlex
-from dataclasses import asdict, dataclass
+import tempfile
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+from nodeseek_cli.transport import http_origin, valid_header_value
 
 DEFAULT_RSS_URL = "https://rss.nodeseek.com/"
 DEFAULT_BASE_URL = "https://www.nodeseek.com"
@@ -52,9 +56,9 @@ def get_list_cache_path() -> Path:
 
 @dataclass
 class Config:
-    cookie: str = ""
+    cookie: str = field(default="", repr=False)
     user_agent: str = DEFAULT_USER_AGENT
-    proxy: str = ""
+    proxy: str = field(default="", repr=False)
     random_checkin: bool = True
     rss_url: str = DEFAULT_RSS_URL
     base_url: str = DEFAULT_BASE_URL
@@ -66,6 +70,7 @@ class Config:
     notify_bell: bool = True  # Ring terminal bell (\a) when new notifications arrive
     notify_interval: int = 60  # Background unread poll interval in seconds (0 disables)
     image_protocol: str = "auto"  # "auto" | "kitty" | "iterm2" | "sixel" | "off"
+    update_check: bool = False  # Opt in to background GitHub requests on TUI startup
 
     def effective_cookie(self) -> str:
         return os.environ.get("NODESEEK_COOKIE", "").strip() or self.cookie.strip()
@@ -93,12 +98,10 @@ class Config:
         return "replyTime"
 
     def effective_notify_bell(self) -> bool:
-        env_val = os.environ.get("NODESEEK_NOTIFY_BELL", "").strip().lower()
-        if env_val in ("0", "false", "no", "off"):
-            return False
-        if env_val in ("1", "true", "yes", "on"):
-            return True
-        return bool(self.notify_bell)
+        return _env_bool("NODESEEK_NOTIFY_BELL", self.notify_bell)
+
+    def effective_update_check(self) -> bool:
+        return _env_bool("NODESEEK_UPDATE_CHECK", self.update_check)
 
     def effective_notify_interval(self) -> int:
         env_val = os.environ.get("NODESEEK_NOTIFY_INTERVAL", "").strip()
@@ -121,13 +124,22 @@ class Config:
         return val if val in ("auto", "kitty", "iterm2", "sixel", "off") else "auto"
 
 
+def _env_bool(key: str, default: bool) -> bool:
+    value = os.environ.get(key, "").strip().lower()
+    if value in ("0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
 def load_config(path: Path | None = None) -> Config:
     cfg_path = path or get_config_path()
     if not cfg_path.exists():
         return Config()
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return Config()
     if not isinstance(data, dict):
         return Config()
@@ -165,18 +177,31 @@ def load_config(path: Path | None = None) -> Config:
         notify_bell=raw_notify_bell,
         notify_interval=raw_notify_interval,
         image_protocol=raw_img_proto if raw_img_proto in ("auto", "kitty", "iterm2", "sixel", "off") else "auto",
+        update_check=data.get("update_check") is True,
     )
+
+
+def write_private_file(path: Path, data: bytes) -> None:
+    """Publish a complete owner-only file without exposing partial writes."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def _write_json(path: Path, data: Any) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    write_private_file(path, text.encode("utf-8"))
 
 
 def save_config(cfg: Config, path: Path | None = None) -> Path:
     cfg_path = path or get_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    content = json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n"
-    cfg_path.write_text(content, encoding="utf-8")
-    try:
-        os.chmod(cfg_path, 0o600)
-    except OSError:
-        pass
+    _write_json(cfg_path, asdict(cfg))
     return cfg_path
 
 
@@ -202,78 +227,105 @@ def parse_cookie_map(cookie_str: str) -> dict[str, str]:
 def mask_cookie(cookie_str: str) -> str:
     if not cookie_str.strip():
         return "(未设置)"
-    pairs = []
-    for key, val in parse_cookie_map(cookie_str).items():
-        if len(val) <= 8:
-            masked = val[:2] + "***"
-        else:
-            masked = f"{val[:4]}...{val[-4:]}"
-        pairs.append(f"{key}={masked}")
-    if not pairs:
+    if not valid_cookie(cookie_str):
         return "(格式异常)"
-    return "; ".join(pairs)
+    return "; ".join(f"{key}=***" for key in parse_cookie_map(cookie_str))
 
 
-def extract_headers_from_curl(curl_text: str) -> tuple[str, str]:
-    """Extract (cookie, user_agent) from a browser 'Copy as cURL' command."""
-    # Join shell line continuations
-    normalized = re.sub(r"\\\r?\n", " ", curl_text).strip()
-    if not normalized:
-        return "", ""
-
+def mask_url(value: str, *, proxy: bool = False) -> str:
+    """Hide userinfo, query strings and proxy paths in human and JSON diagnostics."""
+    if not value:
+        return "(未设置)"
+    if not valid_header_value(value):
+        return "(格式异常)"
     try:
-        tokens = shlex.split(normalized)
+        parts = urlsplit(value if "://" in value else "//" + value)
+        if not parts.hostname:
+            return "(格式异常)"
     except ValueError:
-        tokens = []
+        return "(格式异常)"
+    prefix = f"{parts.scheme}://" if parts.scheme else ""
+    auth = "***@" if "@" in parts.netloc else ""
+    host = parts.netloc.rsplit("@", 1)[-1]
+    path = "" if proxy else parts.path
+    return prefix + auth + host + path + ("?***" if parts.query else "")
+
+
+def valid_cookie(cookie: str) -> bool:
+    if not valid_header_value(cookie):
+        return False
+    parts = [part.strip() for part in cookie.split(";") if part.strip()]
+    return bool(parts) and all(
+        "=" in part and re.fullmatch(r"[!#$%&'*+\-.^_\x60|~a-zA-Z0-9]+", part.split("=", 1)[0].strip())
+        for part in parts
+    )
+
+
+def extract_headers_from_curl(curl_text: str, *, base_url: str | None = None) -> tuple[str, str]:
+    """Read only explicit cURL Cookie/UA arguments, never execute or expand them."""
+    normalized = re.sub(r"(?:\\|\^|\x60)\r?\n", " ", curl_text).strip()
+    if normalized.lower().startswith(("curl.exe ", "curl ^")):
+        normalized = normalized.replace('^"', '"')
+    try:
+        tokens = iter(shlex.split(normalized))
+    except ValueError:
+        return "", ""
 
     cookie = ""
     user_agent = ""
-
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("-H", "--header") and i + 1 < len(tokens):
-            header = tokens[i + 1]
-            if ":" in header:
-                name, value = header.split(":", 1)
-                low = name.strip().lower()
-                val = value.strip()
-                if low == "cookie" and val:
-                    cookie = val
-                elif low == "user-agent" and val:
-                    user_agent = val
-            i += 2
+    for token in tokens:
+        if token in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-e", "--referer"):
+            next(tokens, None)
             continue
-        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
-            val = tokens[i + 1].strip()
-            if val:
-                cookie = val
-            i += 2
+        if token in ("-H", "--header", "-b", "--cookie", "-A", "--user-agent", "--url"):
+            opt, value = token, next(tokens, "")
+        elif token.startswith(("--header=", "--cookie=", "--user-agent=", "--url=")):
+            opt, value = token.split("=", 1)
+        elif token.startswith(("-H", "-b", "-A")):
+            opt, value = token[:2], token[2:]
+        elif token.lower().startswith(("https://", "http://")):
+            opt, value = "--url", token
+        else:
             continue
-        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
-            val = tokens[i + 1].strip()
-            if val:
-                user_agent = val
-            i += 2
+
+        if opt == "--url":
+            if base_url is not None:
+                try:
+                    if http_origin(value) != http_origin(base_url):
+                        return "", ""
+                except ValueError:
+                    return "", ""
             continue
-        i += 1
+        if opt in ("-H", "--header"):
+            name, sep, value = value.partition(":")
+            if not sep:
+                continue
+            opt = name.strip().lower()
+            if opt not in ("cookie", "user-agent"):
+                continue
+        if opt in ("-b", "--cookie", "cookie"):
+            cookie = value.strip()
+        elif opt in ("-A", "--user-agent", "user-agent"):
+            user_agent = value.strip()
 
-    # Fallback regex for PowerShell / Windows cmd curl copies if shlex missed headers
-    if not cookie:
-        m = re.search(r"""(?:cookie|-b)\s*[:= ]\s*["']?([^"'\r\n]+)["']?""", normalized, re.I)
-        if m and "=" in m.group(1):
-            cookie = m.group(1).strip()
-    if not user_agent:
-        m = re.search(r"""user-agent\s*:\s*([^"'\r\n]+)""", normalized, re.I)
-        if m:
-            user_agent = m.group(1).strip()
-
+    if not valid_cookie(cookie) or not valid_header_value(user_agent):
+        return "", ""
     return cookie, user_agent
+
+
+def parse_login_input(text: str, *, base_url: str) -> tuple[str, str]:
+    """A missing cURL cookie must not turn a URL query or request body into a Cookie."""
+    text = text.strip()
+    if re.match(r"^(?:curl(?:\.exe)?\s|-(?:H|b|A)|--(?:cookie|header|user-agent))", text, re.I):
+        return extract_headers_from_curl(text, base_url=base_url)
+    raw = re.sub(r"^cookie\s*:\s*", "", text, flags=re.I).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1]
+    return (raw, "") if valid_cookie(raw) else ("", "")
 
 
 def append_checkin_history(record: dict[str, Any], path: Path | None = None) -> None:
     hist_path = path or get_history_path()
-    hist_path.parent.mkdir(parents=True, exist_ok=True)
     history = load_checkin_history(hist_path)
     entry = {
         "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -281,11 +333,7 @@ def append_checkin_history(record: dict[str, Any], path: Path | None = None) -> 
     }
     history.insert(0, entry)
     history = history[:50]
-    hist_path.write_text(json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    try:
-        os.chmod(hist_path, 0o600)
-    except OSError:
-        pass
+    _write_json(hist_path, history)
     enforce_total_log_limit(
         log_path=hist_path.parent / "nodeseek.log" if path is not None else None,
         history_path=hist_path,
@@ -423,7 +471,7 @@ def append_cli_log(
 ) -> Path:
     """Append a single line to the local CLI log file while enforcing the 20 MiB total cap."""
     log_path = path or get_log_path()
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     ts = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S +0800")
     clean_msg = " ".join(str(message).splitlines()).strip()
     line = f"{ts} [{category}] [{status}] {clean_msg}\n"
@@ -433,12 +481,10 @@ def append_cli_log(
     if len(line_bytes) > max_total_bytes:
         line_bytes = line_bytes[: max(0, max_total_bytes - 1)] + b"\n"
 
-    with log_path.open("ab") as fh:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(log_path, flags, 0o600), "ab") as fh:
+        os.fchmod(fh.fileno(), 0o600)
         fh.write(line_bytes)
-    try:
-        os.chmod(log_path, 0o600)
-    except OSError:
-        pass
 
     enforce_total_log_limit(
         max_total_bytes=max_total_bytes,
@@ -476,18 +522,17 @@ def load_checkin_history(path: Path | None = None) -> list[dict[str, Any]]:
     try:
         data = json.loads(hist_path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
 
 
 def save_list_cache(items: list[dict[str, Any]], path: Path | None = None) -> None:
     cache_path = path or get_list_cache_path()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "items": items,
     }
-    cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_json(cache_path, payload)
 
 
 def load_list_cache(path: Path | None = None) -> list[dict[str, Any]]:
@@ -498,5 +543,5 @@ def load_list_cache(path: Path | None = None) -> list[dict[str, Any]]:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         items = data.get("items", []) if isinstance(data, dict) else []
         return items if isinstance(items, list) else []
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
