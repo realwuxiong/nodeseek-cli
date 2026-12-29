@@ -132,6 +132,22 @@ from nodeseek_cli.updater import (
 )
 
 
+def setUpModule() -> None:
+    """Keep the TUI tests away from the developer's account and last post list."""
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    env = patch.dict(os.environ, {
+        "HOME": home.name,
+        "XDG_CONFIG_HOME": str(Path(home.name) / "config"),
+        "XDG_CACHE_HOME": str(Path(home.name) / "cache"),
+    })
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    for key in list(os.environ):
+        if key.startswith("NODESEEK_"):
+            del os.environ[key]
+
+
 SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
 <rss xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
   <channel>
