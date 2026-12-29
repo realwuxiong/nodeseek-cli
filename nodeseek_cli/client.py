@@ -1202,21 +1202,33 @@ class NodeSeekClient:
         return login_st, dash
 
 
-def parse_comment_response(http_status: int, body: str) -> CommentResult:
-    """Parse NodeSeek /api/content/new-comment JSON response."""
-    payload: dict[str, Any] | None = None
+def _operation_response(http_status: int, body: str) -> tuple[dict[str, Any] | None, str]:
+    """Keep response bodies out of status lines, check-in history and logs."""
     try:
         parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
+    except (ValueError, RecursionError):
+        parsed = None
+    payload = parsed if isinstance(parsed, dict) else None
+    message = (payload.get("message") or payload.get("msg")) if payload else None
+    if isinstance(message, str):
+        text = " ".join(message.split())
+        text = "".join(ch for ch in text if ch.isprintable())
+        if text:
+            return payload, text[:500]
+    return payload, f"HTTP {http_status}"
 
-    message = ""
-    if payload is not None:
-        message = str(payload.get("message") or payload.get("msg") or "").strip()
-    if not message:
-        message = body.strip()[:200] or f"HTTP {http_status}"
+
+def _integer(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def parse_comment_response(http_status: int, body: str) -> CommentResult:
+    """Parse NodeSeek /api/content/new-comment JSON response."""
+    payload, message = _operation_response(http_status, body)
 
     low_msg = message.lower()
     if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
@@ -1227,7 +1239,7 @@ def parse_comment_response(http_status: int, body: str) -> CommentResult:
             raw=payload,
         )
 
-    if payload is not None and payload.get("success") is True:
+    if 200 <= http_status < 300 and payload is not None and payload.get("success") is True:
         return CommentResult(
             status="success",
             message=message if message != f"HTTP {http_status}" else "评论发布成功",
@@ -1247,19 +1259,7 @@ def parse_comment_response(http_status: int, body: str) -> CommentResult:
 
 def parse_create_post_response(http_status: int, body: str) -> CreatePostResult:
     """Parse NodeSeek /api/content/new-discussion JSON response."""
-    payload: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
-
-    message = ""
-    if payload is not None:
-        message = str(payload.get("message") or payload.get("msg") or "").strip()
-    if not message:
-        message = body.strip()[:200] or f"HTTP {http_status}"
+    payload, message = _operation_response(http_status, body)
 
     low_msg = message.lower()
     if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
@@ -1270,7 +1270,7 @@ def parse_create_post_response(http_status: int, body: str) -> CreatePostResult:
             raw=payload,
         )
 
-    if payload is not None and payload.get("success") is True:
+    if 200 <= http_status < 300 and payload is not None and payload.get("success") is True:
         redirect = str(payload.get("redirect") or "")
         redirect_hash = str(payload.get("redirectHash") or "")
         post_id: int | None = None
@@ -1309,19 +1309,7 @@ def parse_edit_response(
     comment_id: int | None = None,
 ) -> EditResult:
     """Parse NodeSeek /api/content/edit-discussion or /api/content/edit-comment JSON response."""
-    payload: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
-
-    message = ""
-    if payload is not None:
-        message = str(payload.get("message") or payload.get("msg") or "").strip()
-    if not message:
-        message = body.strip()[:200] or f"HTTP {http_status}"
+    payload, message = _operation_response(http_status, body)
 
     low_msg = message.lower()
     if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
@@ -1335,7 +1323,7 @@ def parse_edit_response(
             raw=payload,
         )
 
-    if payload is not None and payload.get("success") is True:
+    if 200 <= http_status < 300 and payload is not None and payload.get("success") is True:
         default_ok = "帖子修改成功" if target == "post" else "评论修改成功"
         return EditResult(
             status="success",
@@ -1360,62 +1348,28 @@ def parse_edit_response(
 
 def parse_checkin_response(http_status: int, body: str, *, random_mode: bool = True) -> CheckinResult:
     """Parse NodeSeek /api/attendance JSON response into CheckinResult."""
-    payload: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
+    payload, message = _operation_response(http_status, body)
 
-    message = ""
-    if payload is not None:
-        message = str(payload.get("message") or payload.get("msg") or "").strip()
-    if not message:
-        message = body.strip()[:200] or f"HTTP {http_status}"
-
-    gain_val = payload.get("gain") if payload else None
-    current_val = payload.get("current") if payload else None
-    gain = int(gain_val) if isinstance(gain_val, (int, float)) else None
-    current = int(current_val) if isinstance(current_val, (int, float)) else None
-    success_flag = payload.get("success") if payload else None
-
+    gain = _integer(payload.get("gain")) if payload else None
+    current = _integer(payload.get("current")) if payload else None
     low_msg = message.lower()
-    if "已完成签到" in message or "重复" in message or "already" in low_msg:
-        return CheckinResult(
-            status="already",
-            message=message,
-            gain=gain,
-            current=current,
-            random_mode=random_mode,
-            http_status=http_status,
-            raw=payload,
-        )
-
-    if http_status in (401, 404) or "user not found" in low_msg or "unauthorized" in low_msg or "未登录" in message:
-        return CheckinResult(
-            status="unauthorized",
-            message=f"Cookie 无效或已过期（{message}）",
-            gain=gain,
-            current=current,
-            random_mode=random_mode,
-            http_status=http_status,
-            raw=payload,
-        )
-
-    if success_flag is True or (http_status == 200 and (gain is not None or "鸡腿" in message)):
-        return CheckinResult(
-            status="success",
-            message=message or "签到成功",
-            gain=gain,
-            current=current,
-            random_mode=random_mode,
-            http_status=http_status,
-            raw=payload,
-        )
+    if http_status in (401, 403, 404) or "user not found" in low_msg or "unauthorized" in low_msg or "未登录" in message:
+        status = "unauthorized"
+        message = f"Cookie 无效或已过期（{message}）"
+    elif "已完成签到" in message or "重复" in message or "already" in low_msg:
+        status = "already"
+    elif 200 <= http_status < 300 and payload is not None and (
+        payload.get("success") is True
+        or ("success" not in payload and (gain is not None or "签到成功" in message))
+    ):
+        status = "success"
+        if message == f"HTTP {http_status}":
+            message = "签到成功"
+    else:
+        status = "error"
 
     return CheckinResult(
-        status="error",
+        status=status,
         message=message,
         gain=gain,
         current=current,
@@ -1427,29 +1381,20 @@ def parse_checkin_response(http_status: int, body: str, *, random_mode: bool = T
 
 def parse_freelike_quota_response(http_status: int, body: str) -> FreeLikeQuota:
     """Parse NodeSeek /api/progress/today?scope=freelike JSON response."""
-    payload: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
-
-    if http_status in (401, 403):
-        msg = (payload or {}).get("message") or f"HTTP {http_status}"
+    payload, msg = _operation_response(http_status, body)
+    if http_status in (401, 403) or "未登录" in msg or "unauthorized" in msg.lower():
         raise AuthRequiredError(f"Cookie 无效或已过期，无法查询免费投喂额度（{msg}）。")
+    if not 200 <= http_status < 300 or payload is None or payload.get("success", True) is not True:
+        raise NodeSeekError(f"查询免费投喂鸡腿额度失败（{msg}）")
 
-    if payload is None or payload.get("success") is False:
-        msg = str((payload or {}).get("message") or body.strip()[:200] or f"HTTP {http_status}")
-        if "未登录" in msg or "unauthorized" in msg.lower():
-            raise AuthRequiredError(f"Cookie 无效或已过期（{msg}）。")
-        raise NodeSeekError(f"查询免费投喂鸡腿额度失败（HTTP {http_status}）: {msg}")
-
-    max_free = payload.get("maxFreeLike")
-    used = payload.get("freeLikeUsed")
+    # Never infer a free tip from incomplete or malformed counters.
+    max_free = _integer(payload.get("maxFreeLike"))
+    used = _integer(payload.get("freeLikeUsed"))
+    if max_free is None or used is None or min(max_free, used) < 0:
+        raise NodeSeekError("免费投喂额度数据不完整，无法确认剩余次数。")
     return FreeLikeQuota(
-        max_free_like=int(max_free) if isinstance(max_free, (int, float)) else 0,
-        free_like_used=int(used) if isinstance(used, (int, float)) else 0,
+        max_free_like=max_free,
+        free_like_used=used,
         http_status=http_status,
         raw=payload,
     )
@@ -1464,24 +1409,10 @@ def parse_like_response(
     was_free: bool | None = None,
 ) -> LikeResult:
     """Parse NodeSeek /api/statistics/like JSON response into LikeResult."""
-    payload: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        payload = None
+    payload, message = _operation_response(http_status, body)
 
-    message = ""
-    if payload is not None:
-        message = str(payload.get("message") or payload.get("msg") or "").strip()
-    if not message:
-        message = body.strip()[:200] or f"HTTP {http_status}"
-
-    current_val = payload.get("current") if payload else None
-    coin_val = payload.get("coin") if payload else None
-    current = int(current_val) if isinstance(current_val, (int, float)) else None
-    coin = int(coin_val) if isinstance(coin_val, (int, float)) else None
+    current = _integer(payload.get("current")) if payload else None
+    coin = _integer(payload.get("coin")) if payload else None
 
     low_msg = message.lower()
     if http_status in (401, 403) or "未登录" in message or "unauthorized" in low_msg or "user not found" in low_msg:
@@ -1497,7 +1428,7 @@ def parse_like_response(
             raw=payload,
         )
 
-    if payload is not None and payload.get("success") is True:
+    if 200 <= http_status < 300 and payload is not None and payload.get("success") is True:
         return LikeResult(
             status="success",
             message=message if message != f"HTTP {http_status}" else "投喂鸡腿成功",

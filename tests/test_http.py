@@ -11,11 +11,59 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from nodeseek_cli.client import AuthRequiredError, CloudflareChallengeError, NodeSeekClient, NodeSeekError
+from nodeseek_cli.client import (
+    AuthRequiredError,
+    CloudflareChallengeError,
+    NodeSeekClient,
+    NodeSeekError,
+    parse_checkin_response,
+    parse_comment_response,
+    parse_create_post_response,
+    parse_edit_response,
+    parse_freelike_quota_response,
+    parse_like_response,
+)
 from nodeseek_cli.config import Config
 from nodeseek_cli.transport import _RedirectHandler, http_origin
 from nodeseek_cli.images import ImageRenderError, fetch_image
 from nodeseek_cli.updater import _http_get_bytes
+
+
+class TestAPIResponses(unittest.TestCase):
+    def test_http_errors_cannot_report_a_successful_write(self) -> None:
+        for parse in (
+            parse_checkin_response,
+            parse_comment_response,
+            parse_create_post_response,
+            parse_edit_response,
+            parse_like_response,
+        ):
+            with self.subTest(operation=parse.__name__):
+                body = '{"success":true,"details":"sensitive"}'
+                self.assertEqual(parse(500, body).status, "error")
+                self.assertNotIn("sensitive", parse(200, body).message)
+                self.assertEqual(parse(500, "<html>sensitive</html>").message, "HTTP 500")
+
+    def test_rejected_checkin_is_not_success_even_if_it_mentions_drumsticks(self) -> None:
+        for body in (
+            '{"success":false,"message":"未能获得鸡腿"}',
+            '{"success":false,"gain":0}',
+            '{"message":"鸡腿服务暂停"}',
+            '{"gain":true}',
+        ):
+            self.assertEqual(parse_checkin_response(200, body).status, "error")
+        self.assertEqual(parse_checkin_response(200, '{"gain":5}').status, "success")
+        self.assertEqual(parse_checkin_response(200, '{"success":true}').message, "签到成功")
+        self.assertEqual(parse_checkin_response(403, "{}").status, "unauthorized")
+
+    def test_invalid_quota_cannot_authorize_an_unconfirmed_tip(self) -> None:
+        valid = '{"success":true,"maxFreeLike":3,"freeLikeUsed":0}'
+        self.assertTrue(parse_freelike_quota_response(200, valid).is_free)
+        with self.assertRaises(NodeSeekError):
+            parse_freelike_quota_response(500, valid)
+        for used in (None, -1, 0.5, False, "0"):
+            with self.subTest(used=used), self.assertRaises(NodeSeekError):
+                parse_freelike_quota_response(200, json.dumps({"maxFreeLike": 3, "freeLikeUsed": used}))
 
 
 class TestHTTP(unittest.TestCase):
